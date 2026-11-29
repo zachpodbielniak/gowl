@@ -94,7 +94,7 @@ Programs that ask for the inhibitor themselves (a VM viewer, a remote desktop) g
 
 ** A buffer before the first configure
 
-gowl's nested output (=gowl-decor.c=, the libdecor frame) deliberately does not wait for the parent's first configure and renders at once.  Connected directly that race is won, because the configure is fast; through gowl-hop's extra hop it is lost, and committing a buffer to an xdg surface that never acked a configure is a protocol error the compositor kills the program for.  gowl-hop therefore holds such a buffer back (the commit goes up with no buffer attached) and commits it as soon as a configure is acked -- by the program, or by gowl-hop itself when the configure arrives first, in which case the program's own ack of it goes nowhere.  This makes any program with that race (over any slow link) work behind gowl-hop; the race itself is gowl-decor's to fix.
+gowl's nested output (=gowl-decor.c=, the libdecor frame) used to render before the parent's first configure had been acked; committing a buffer to an xdg surface that never acked a configure is a protocol error the compositor kills the program for.  gowl-decor now creates its output from the frame's first configure (=tests/test-decor-configure.sh= reads the wire to hold it there), but older gowl builds and other programs still have the race.  gowl-hop therefore holds such a buffer back (the commit goes up with no buffer attached) and commits it as soon as a configure is acked -- by the program, or by gowl-hop itself when the configure arrives first, in which case the program's own ack of it goes nowhere.  This makes any program with that race (over any slow link) work behind gowl-hop.
 
 * How it works
 

@@ -40,8 +40,11 @@ GowlDecor *gowl_decor_new(GowlCompositor *compositor,
  * gowl_decor_setup:
  * @decor: a GowlDecor from gowl_decor_new()
  *
- * Creates the libdecor-managed surface, decorates it, maps the frame,
- * and creates a wlr_output from the surface.  Call this after
+ * Creates the libdecor-managed surface, decorates it and maps the
+ * frame.  The wlr_output that renders into the surface is created
+ * later, by the frame's first configure, once libdecor has acked it:
+ * a buffer committed before that ack is a protocol error on the
+ * parent.  Until then the session has no output.  Call this after
  * wlr_backend_start() returns.
  *
  * Returns: %TRUE on success.

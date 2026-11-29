@@ -34,7 +34,8 @@ struct _GowlDecor {
 	struct wlr_output      *output;
 	int                     width;
 	int                     height;
-	gboolean                configured;
+	gboolean                configured;        /* first configure handled */
+	gboolean                failed;            /* output creation failed */
 };
 
 /* ===== Registry listener (bind parent wl_compositor) ===== */
@@ -87,6 +88,42 @@ static struct libdecor_interface libdecor_iface = {
 /* ===== Frame callbacks ===== */
 
 /*
+ * decor_create_output:
+ * @decor: the GowlDecor whose frame has just acked its first configure
+ *
+ * Creates the wlr_output that renders into the decorated surface.
+ * Unlike wlr_wl_output_create(), wlr_wl_output_create_from_surface()
+ * does NOT create its own xdg_toplevel (libdecor owns that one) and
+ * does NOT wait for a configure either -- which is why the caller
+ * must be the configure handler and never the setup path.
+ *
+ * Runs inside the dispatch of the parent display (wlroots' event
+ * source reading it), so it makes requests only; it never reads or
+ * roundtrips that display.
+ *
+ * Returns: %TRUE when the output exists afterwards.
+ */
+static gboolean
+decor_create_output(GowlDecor *decor)
+{
+	decor->output = wlr_wl_output_create_from_surface(
+		decor->wl_backend, decor->surface);
+	if (decor->output == NULL) {
+		/* No output means no screen.  Ending the session says so;
+		 * a nested compositor showing nothing would not. */
+		g_warning("gowl-decor: failed to create output from surface");
+		decor->failed = TRUE;
+		gowl_compositor_quit(decor->compositor);
+		return FALSE;
+	}
+
+	g_message("gowl-decor: decorated output %s created after the "
+	          "first configure (%dx%d)", decor->output->name,
+	          decor->width, decor->height);
+	return TRUE;
+}
+
+/*
  * frame_configure_cb:
  *
  * Called when the parent compositor configures the window (resize,
@@ -119,7 +156,8 @@ frame_configure_cb(struct libdecor_frame *frame,
 	        width, height, (void *)decor->output,
 	        decor->width, decor->height);
 
-	/* Commit decoration state */
+	/* Commit decoration state.  This is what acks the configure
+	 * (xdg_surface.ack_configure) on the parent. */
 	state = libdecor_state_new(width, height);
 	libdecor_frame_commit(frame, state, configuration);
 	libdecor_state_free(state);
@@ -130,6 +168,18 @@ frame_configure_cb(struct libdecor_frame *frame,
 
 		decor->width = width;
 		decor->height = height;
+
+		/* First configure: only now may the content surface carry
+		 * a buffer, so only now does the output exist.  Creating
+		 * it emits new_output, and gowl's handler enables the
+		 * output, which attaches and commits a buffer on this
+		 * surface at once; before the ack above, that commit is
+		 * the protocol error "xdg_surface has never been
+		 * configured" and the parent drops the connection.  See
+		 * gowl_decor_setup().  The mode commit below then sizes
+		 * the new output to this configure. */
+		if (decor->output == NULL && !decor->failed)
+			decor_create_output(decor);
 
 		if (decor->output != NULL) {
 			wlr_output_state_init(&ostate);
@@ -384,27 +434,22 @@ gowl_decor_setup(GowlDecor *decor)
 	parent = wlr_wl_backend_get_remote_display(decor->wl_backend);
 	wl_display_flush(parent);
 
-	g_debug("gowl-decor: frame mapped, awaiting initial configure");
-
-	/* Create a wlr_output that renders to our decorated surface.
-	 * Unlike wlr_wl_output_create(), this does NOT create its own
-	 * xdg_toplevel — it reuses our libdecor-managed surface. */
-	decor->output = wlr_wl_output_create_from_surface(
-		decor->wl_backend, decor->surface);
-	if (decor->output == NULL) {
-		g_warning("gowl-decor: failed to create output from surface");
-		libdecor_frame_unref(decor->frame);
-		decor->frame = NULL;
-		wl_surface_destroy(decor->surface);
-		decor->surface = NULL;
-		return FALSE;
-	}
-
-	g_debug("gowl-decor: wlr_output created from surface: %s",
-	        decor->output->name);
-
-	g_message("gowl-decor: decorated output created (%dx%d)",
-	          decor->width, decor->height);
+	/* The output is NOT created here.  wlroots' surface-backed output
+	 * neither waits for a configure nor knows it should, and gowl's
+	 * new_output handler commits a buffer on the surface immediately
+	 * -- before the parent's first configure has even been read, let
+	 * alone acked.  The parent answers that commit with "xdg_surface
+	 * has never been configured" and drops the connection, so the
+	 * nested session died at start: always against a slow link
+	 * (gowl-hop, waypipe, a loaded host), and against a local headless
+	 * gowl too.  frame_configure_cb() creates the output once libdecor
+	 * has acked, so the first buffer always follows the first ack.
+	 * Until then the session has no output, which every part of gowl
+	 * already copes with (all monitors unplugged looks the same).  An
+	 * output that cannot be created then ends the session, since the
+	 * undecorated fallback in the compositor's start-up is past. */
+	g_debug("gowl-decor: frame mapped, output deferred to the "
+	        "first configure");
 	return TRUE;
 }
 
@@ -424,8 +469,11 @@ gowl_decor_destroy(GowlDecor *decor)
 		decor->ctx = NULL;
 	}
 
-	/* The surface is owned by the wlr_output — destroying the
-	 * output will destroy the surface. */
+	/* Once the output exists it owns the surface and destroying the
+	 * output destroys it.  A session that ends before its first
+	 * configure never handed the surface over, so free it here. */
+	if (decor->output == NULL && decor->surface != NULL)
+		wl_surface_destroy(decor->surface);
 	decor->surface = NULL;
 	decor->output = NULL;
 

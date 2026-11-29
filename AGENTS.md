@@ -71,6 +71,14 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   kind, the default, maximize/snap memory, switching the module off giving
   every window back, the focus policy, dock settings saved, and the dock's
   visibility
+- `test-stage` -- Staged windows (`src/core/gowl-stage.c`, `docs/stage.org`)
+  with a real Wayland client in a headless compositor: staging leaves the
+  monitor and layout counts alone and takes the window off every tag and
+  the focus; frame callbacks keep arriving while staged; a screenshot is
+  the stage's size and holds what the client drew; a click lands at
+  window-local coordinates and the seat's pointer focus goes back;
+  presenting puts it on the selected monitor's tags, focused; a pid named
+  before its window maps makes it map staged
 - `test-interactive-resize` -- A real Wayland client that can hold
   its acks: while it holds, fifty resize motion events send ONE
   configure (the old core sent fifty, plus one per commit); when it

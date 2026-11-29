@@ -1765,6 +1765,87 @@ gboolean   gowl_compositor_deliver_button      (GowlCompositor  *self,
                                                 gdouble          y);
 
 /**
+ * GowlStagePointerKind:
+ * @GOWL_STAGE_POINTER_MOTION: move to (x, y)
+ * @GOWL_STAGE_POINTER_BUTTON: press or release @button where the pointer is
+ * @GOWL_STAGE_POINTER_AXIS: turn the wheel where the pointer is
+ *
+ * One step of gowl_compositor_stage_pointer().
+ */
+typedef enum {
+	GOWL_STAGE_POINTER_MOTION,
+	GOWL_STAGE_POINTER_BUTTON,
+	GOWL_STAGE_POINTER_AXIS
+} GowlStagePointerKind;
+
+/**
+ * GowlStagePointerEvent:
+ * @kind: what happens
+ * @x: window-local x (motion; and the first event of a call)
+ * @y: window-local y
+ * @button: a linux/input-event-codes.h button (button)
+ * @pressed: press or release (button)
+ * @horizontal: the horizontal wheel (axis)
+ * @value: scroll distance in surface pixels, positive down/right (axis)
+ * @value120: the same in wheel notches times 120, 0 for smooth (axis)
+ *
+ * A pointer event for a staged window.
+ */
+typedef struct {
+	GowlStagePointerKind kind;
+	gdouble              x;
+	gdouble              y;
+	guint32              button;
+	gboolean             pressed;
+	gboolean             horizontal;
+	gdouble              value;
+	gint32               value120;
+} GowlStagePointerEvent;
+
+/* Staged windows: gowl-stage.c (see docs/stage.org) */
+void       gowl_compositor_set_stage_limits   (GowlCompositor *self,
+                                               guint           max_windows,
+                                               gint            refresh_mhz);
+gboolean   gowl_compositor_stage_available    (GowlCompositor *self);
+void       gowl_compositor_stage_pid          (GowlCompositor *self,
+                                               pid_t           pid,
+                                               gint            width,
+                                               gint            height);
+gboolean   gowl_compositor_stage_client       (GowlCompositor *self,
+                                               GowlClient     *client,
+                                               gint            width,
+                                               gint            height,
+                                               GError        **error);
+gboolean   gowl_compositor_present_client     (GowlCompositor *self,
+                                               GowlClient     *client,
+                                               GowlMonitor    *monitor);
+gboolean   gowl_compositor_client_is_staged   (GowlCompositor *self,
+                                               GowlClient     *client);
+GList     *gowl_compositor_get_staged_clients (GowlCompositor *self);
+gboolean   gowl_compositor_get_stage_info     (GowlCompositor *self,
+                                               GowlClient     *client,
+                                               gint           *width,
+                                               gint           *height,
+                                               gboolean       *ready,
+                                               const gchar   **note);
+gboolean   gowl_compositor_resize_staged      (GowlCompositor *self,
+                                               GowlClient     *client,
+                                               gint            width,
+                                               gint            height);
+gboolean   gowl_compositor_stage_ready        (GowlCompositor *self,
+                                               GowlClient     *client,
+                                               const gchar    *note);
+GBytes    *gowl_compositor_screenshot_staged  (GowlCompositor  *self,
+                                               GowlClient      *client,
+                                               gint            *width,
+                                               gint            *height,
+                                               GError         **error);
+gboolean   gowl_compositor_stage_pointer      (GowlCompositor              *self,
+                                               GowlClient                  *client,
+                                               const GowlStagePointerEvent *events,
+                                               guint                        n_events);
+
+/**
  * gowl_compositor_await_x11_key:
  * @self: a #GowlCompositor
  * @keycode: an evdev keycode just sent to an X11 window through the seat

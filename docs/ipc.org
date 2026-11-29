@@ -330,11 +330,11 @@ The window object:
  "border":2, "focused":true, "visible":true,
  "floating":false, "fullscreen":false, "urgent":false,
  "sticky":false, "pinned":false, "below":false, "minimized":false,
- "embedded":false, "overlay":false, "xwayland":false, "opacity":1.0,
+ "embedded":false, "overlay":false, "staged":false, "xwayland":false, "opacity":1.0,
  "parent":null, "mine":true}
 #+end_src
 
-=tags= is the window's tags, the ones it returns to while =minimized=. =pinned= is =sticky= *and* floating (the state that actually shows it on every tag). =parent= is the window this one is a dialog of (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=), or null. =mine= is whether the window's process is the caller or descends from it. =embedded= windows live inside Emacs buffers under =cmacs --gowl=; =overlay= windows belong to the scratchpad or dropdown.
+=tags= is the window's tags, the ones it returns to while =minimized=. =pinned= is =sticky= *and* floating (the state that actually shows it on every tag). =parent= is the window this one is a dialog of (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=), or null. =mine= is whether the window's process is the caller or descends from it. =embedded= windows live inside Emacs buffers under =cmacs --gowl=; =overlay= windows belong to the scratchpad or dropdown; =staged= windows run on no screen (see [[file:stage.org][Staged windows]]) and are also =embedded=, so =windows.list= leaves them out unless =embedded= is true -- =stage.list= lists them.
 
 | Method                   | Parameters                                                               | Result          |
 |--------------------------+--------------------------------------------------------------------------+-----------------|
@@ -363,7 +363,13 @@ The window object:
 | =window.process=         | =id?=                                                                    | ={pid, ppid, comm, cmdline, cwd}= |
 | =window.type_text=       | =id?=, =text=                                                            | ={sent}=        |
 | =window.send_key=        | =id?=, =key= (="Ctrl+c"=, ="Return"=)                                     | ={ok}=          |
-| =window.screenshot=      | =id?=, =path= (absolute)                                                 | ={path, width, height}= |
+| =window.screenshot=      | =id?=, =path= (absolute): a staged window is a render of its own stage, popups and GPU buffers included | ={path, width, height}= |
+| =stage.list=             |                                                                          | =[window]=, each with =stage={width, height, ready, note}= |
+| =window.stage=           | =id?=, =width?=, =height?= (64..4000; default its size)                   | window + =stage=: off the screen, still running |
+| =window.present=         | =id= (staged), =monitor?=                                                | window: on that output's tags, focused |
+| =window.stage_ready=     | =id= (staged), =note?=                                                   | window + =stage=: nothing moves; emits =window.stage_ready= |
+| =window.stage_resize=    | =id= (staged), =width=, =height=                                         | window + =stage= |
+| =window.pointer=         | =id= (staged), =steps= (=[{type: move/down/up/click/scroll, x?, y?, button?, count?, dx?, dy?}]=, window pixels) | ={events}=: one gesture, the real cursor untouched |
 
 *** Layout
 
@@ -429,7 +435,7 @@ The monitor object:
 
 | Method           | Parameters | Result |
 |------------------+------------+--------|
-| =spawn=          | =argv= (array) or =command= (split like a shell, without one unless =shell=), =shell?=, =cwd?=, =env?= (a null value unsets), =monitor?=, =tags?=/=tag?=, =floating?=, =x?=, =y?=, =width?=, =height?=, =relative_to?= (default area), =units?= | ={pid}= |
+| =spawn=          | =argv= (array) or =command= (split like a shell, without one unless =shell=), =shell?=, =cwd?=, =env?= (a null value unsets), =monitor?=, =tags?=/=tag?=, =floating?=, =stage?= (its first window opens staged; =width=/=height= size the stage), =x?=, =y?=, =width?=, =height?=, =relative_to?= (default area), =units?= | ={pid, staged?}= |
 | =session.lock=   |            | ={ok}=: the same lock Super+Shift+l takes |
 | =session.locked= |            | =true= or =false= |
 | =outputs.power=  | =value?= (toggle) | whether the outputs are now on |
@@ -461,6 +467,10 @@ Methods that act on the screen -- focus, typing, keys, screenshots, viewing tags
 | =window.changed=   | a window's geometry or state changed               | ={id, changed[], window}=                |
 | =window.minimized= | a window was minimized                             | ={id}=                                   |
 | =window.restored=  | a minimized window came back                       | ={id}=                                   |
+| =window.staged=    | a window went onto a stage                         | ={id, window}=                           |
+| =window.presented= | a staged window was put on a monitor               | ={id, window}=                           |
+| =window.stage_ready= | the program driving a staged window says it is done | ={id, note?, window}=                  |
+| =window.stage_closed= | a staged window closed                          | ={id}=                                   |
 | =tags.changed=     | an output views other tags, from any source        | ={monitor, active, previous, occupied, urgent}= |
 | =layout.changed=   | an output's layout changed                         | ={monitor, layout, symbol, previous}=    |
 | =monitor.changed=  | an output's geometry, window area, scale, transform, enabled, mfact or nmaster changed | ={name, monitor}= |

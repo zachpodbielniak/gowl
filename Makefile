@@ -168,6 +168,7 @@ LIB_SRCS := \
 	src/core/gowl-input-remap-core.c \
 	src/core/gowl-input-remap-pad.c \
 	src/core/gowl-client-input.c \
+	src/core/gowl-stage.c \
 	src/core/gowl-xwayland-sync.c \
 	src/macro/gowl-macro.c \
 	src/gabbrev/gowl-gabbrev.c \
@@ -834,6 +835,10 @@ $(OUTDIR)/test-interactive-resize: $(OBJDIR)/tests/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-interactive-resize.o: xdg-shell-client-protocol.h
 $(OUTDIR)/test-interactive-resize: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-interactive-resize.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+$(OUTDIR)/test-stage: $(OBJDIR)/tests/xdg-shell-protocol.o
+$(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h
+$(OUTDIR)/test-stage: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-stage.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 # The floating desktop's state machine, file format, placement and app
 # catalog, compiled straight into the test the way the remap engine is:
 # no compositor, every transition driven from a plain struct.

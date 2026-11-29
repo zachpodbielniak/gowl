@@ -1,0 +1,121 @@
+#+title: Staged windows
+#+description: Windows that run in the session but on no screen: drivable, capturable, presented when ready
+#+authors: Zach Podbielniak
+#+categories: gowl compositor stage agents
+#+created: 2026-11-29T13:00:00-05:00
+#+updated: 2026-11-29T13:00:00-05:00
+#+version: 0.1
+
+* Staged windows
+:PROPERTIES:
+:CUSTOM_ID: stage
+:END:
+** Overview
+:PROPERTIES:
+:CUSTOM_ID: stage-overview
+:END:
+A /staged/ window lives in the running session -- its clipboard, fonts, portals, GPU and the program's own state are the session's -- but is shown on no physical monitor. A program, typically an AI agent, can watch it, click it and type into it while you keep working, and when the work is done the window is /presented/: moved onto a real monitor and focused.
+
+The intended loop:
+
+1. An agent opens a program staged (=spawn= with =stage: true=, or stages a window that is already open).
+2. It drives the program: =window.screenshot= to look, =window.pointer= to click, drag and scroll, =window.type_text= and =window.send_key= to type. Your pointer, your keyboard focus and your screens are not touched.
+3. It says it is done: =window.stage_ready= with a sentence for you. Nothing moves.
+4. Whatever shows your notifications (under cmacs, a bar toast) asks you; you present it, peek at it, or close it.
+
+** How it works
+:PROPERTIES:
+:CUSTOM_ID: stage-how
+:END:
+Hiding a window the ordinary ways -- a tag nobody views, a hidden scratchpad, minimize -- disables its scene node. A disabled node is on no output, so the program is sent no frame callbacks and stops drawing; a capture of it is a picture of the last thing it drew, and a toolkit that animates or loads lazily simply stops.
+
+So each staged window gets an output of its own:
+
+- gowl adds a *headless backend* of its own to the multi-backend at startup (in every session: on DRM, nested and headless alike).
+- Staging a window creates a headless output from it, *sized to the window*, at the stage refresh (30 Hz by default), with a scene output over a cell of the layout plane far from any monitor.
+- The output is *never added to the output layout* and is *never a monitor*. That one decision is what keeps it out of everything that walks outputs: the cursor cannot reach it, no bar, wallpaper or effect is drawn on it, no client is told about it as a =wl_output=, screenshots of the desktop do not include it, and no monitor loop in gowl or its modules has to know it exists.
+- The window is borderless on its cell, on no tag, and marked =embedded= -- the flag the core already reads as "not mine to tile, focus, animate or list" -- so it never takes the focus, never tiles, and is left off taskbars and the window list.
+
+The cells are inside X11's 16-bit coordinate range on purpose: an X11 window is configured at absolute coordinates. Up to 98 cells exist; the default limit is 16 at once.
+
+What that buys:
+
+| Need | How the stage gives it |
+|------+------------------------|
+| The program keeps running and drawing | the stage output sends frame callbacks like any output, only when something is damaged or a frame is asked for |
+| A capture | a render of the stage output: the window, its popups and subsurfaces, from SHM or DMA-BUF buffers alike |
+| Input | the pointer is hit-tested against the window's own scene tree, so popups and subsurfaces take clicks; keys go through the targeted delivery the broadcast module uses |
+| Invisible | not in the layout, not a monitor, not on a tag, not focusable |
+| Presenting | the stage output is destroyed and the window placed on a monitor's current tags, as if it had mapped there |
+
+** Dialogs
+:PROPERTIES:
+:CUSTOM_ID: stage-dialogs
+:END:
+A dialog whose parent is staged (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=) is staged too, on its own stage, at its own size -- so a staged program that opens a file chooser or an error box does not throw it onto your screen. =stage.list= shows each with its =parent=.
+
+** Input
+:PROPERTIES:
+:CUSTOM_ID: stage-input
+:END:
+*Pointer.* =window.pointer= (C: =gowl_compositor_stage_pointer()=) plays a list of steps in window-local pixels -- =0,0= is the top-left of what a capture shows. Every step of one call happens inside one pointer focus, so a press, some moves and a release in one call are a drag the program sees whole; a press in one call and the release in another are two gestures with a leave between them. The seat's pointer is handed back to the surface it was on, where it was, and the real cursor never moves.
+
+#+begin_src json
+{"method":"window.pointer","params":{"id":42,"steps":[
+  {"type":"click","x":120,"y":64},
+  {"type":"down","x":200,"y":300},{"type":"move","x":400,"y":300},{"type":"up"},
+  {"type":"scroll","x":300,"y":400,"dy":3}]}}
+#+end_src
+
+=click= takes =count= (2 for a double click) and =button= (=left=, =right=, =middle=). =scroll= takes =dx=/=dy= in wheel notches.
+
+*Keyboard.* =window.type_text= and =window.send_key= already target one window. For their length the seat's keyboard focus is lent to the staged window and then handed back with the real held keys and modifiers; your focused window sees a brief leave and enter. Refused while a launcher or the lock screen holds the keyboard.
+
+** Limits and caveats
+:PROPERTIES:
+:CUSTOM_ID: stage-limits
+:END:
+- *Fullscreen* requests from a staged window are refused, at its size: it has no screen to fill. So are client-initiated moves and resizes, which would grab your real pointer.
+- *X11* windows stage and capture, and pointer input reaches them (Xwayland gives a click to the window under its pointer). Keys to an X11 window move X focus, as the broadcast module's do.
+- The program is not told it is hidden: it is not =suspended= and it is not =activated=.
+- =GOWL_STAGE=0= in the environment turns staging off for the session.
+- =gowl_compositor_set_stage_limits()= sets the number of stages (1..98) and their refresh.
+
+** Methods and events
+:PROPERTIES:
+:CUSTOM_ID: stage-wire
+:END:
+See [[file:ipc.org::#wire-protocol-methods][the wire protocol]]: =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer=, and =spawn= with =stage: true=; events =window.staged=, =window.presented=, =window.stage_ready=, =window.stage_closed=. The compositor's =stage-changed= signal carries the same four (="staged"=, ="presented"=, ="ready"=, ="closed"=) with the ready note.
+
+** From C
+:PROPERTIES:
+:CUSTOM_ID: stage-c
+:END:
+#+begin_src c
+/* Open a program staged at 1280x800, and present it when it is done. */
+GPid pid;
+
+g_spawn_async (NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, &pid, NULL);
+gowl_compositor_stage_pid (compositor, (pid_t) pid, 1280, 800);
+
+/* ... later, on the compositor's thread ... */
+gowl_compositor_present_client (compositor, client, NULL);
+#+end_src
+
+| Function | What it does |
+|----------+--------------|
+| =gowl_compositor_stage_available()= | whether this session can stage |
+| =gowl_compositor_stage_pid()= | the next window of a pid (or a descendant, a few levels down) maps staged |
+| =gowl_compositor_stage_client()= | take a mapped window off the screen |
+| =gowl_compositor_present_client()= | onto a monitor's current tags, focused |
+| =gowl_compositor_stage_ready()= | the driving program is done; emits ="ready"= |
+| =gowl_compositor_resize_staged()= | resize the window and its stage |
+| =gowl_compositor_screenshot_staged()= | render its stage (=gowl_compositor_screenshot_client()= does this for a staged window) |
+| =gowl_compositor_stage_pointer()= | pointer events, window-local, one gesture |
+| =gowl_compositor_get_staged_clients()=, =gowl_compositor_get_stage_info()= | what is staged, its size, ready state and note |
+
+** Tests
+:PROPERTIES:
+:CUSTOM_ID: stage-tests
+:END:
+=test-stage= runs a real Wayland client in a real headless compositor: staging leaves the monitor and layout counts alone and takes the window off every tag and the focus; frame callbacks keep arriving while staged; a screenshot is the stage's size and holds what the client drew; a click lands at window-local coordinates and the seat's pointer focus goes back; presenting puts it on the selected monitor's tags, focused; and a pid named before its window maps makes it map staged.

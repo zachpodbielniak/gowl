@@ -645,6 +645,18 @@ struct _GowlCompositor {
 	 * consumed on first match.  Orthogonal to prefloat. */
 	GArray  *pretag_pids;
 
+	/* Staged windows (gowl-stage.c): a headless backend of our own,
+	 * added to the multi-backend, whose outputs are never in the
+	 * layout.  Each staged window gets one output sized to it, so it
+	 * keeps painting, can be captured and clicked, and is on no
+	 * screen anybody is looking at.  stage_pids is a GArray of
+	 * GowlStagePidEntry, consumed on the pid's first map. */
+	struct wlr_backend *stage_backend;
+	GList   *stages;
+	GArray  *stage_pids;
+	guint    stage_max;
+	gint     stage_refresh_mhz;
+
 	/* Key intercept callback (embedder hook) */
 	GowlKeyInterceptFunc key_intercept_func;
 	gpointer             key_intercept_data;
@@ -1069,6 +1081,11 @@ struct _GowlClient {
 	 * modules and the idle manager leave alone or take up. */
 	guint    rule_flags;
 	gboolean isembedded;     /* externally managed (skip arrange) */
+	/* On a stage (gowl-stage.c): also isembedded, on no tag, and
+	 * positioned where only its own headless output looks.  `stage'
+	 * is the GowlStage that owns that output, NULL otherwise. */
+	gboolean isstaged;
+	gpointer stage;
 	/* Mapped down the X11 override-redirect (unmanaged) path.  Decided
 	 * once in on_client_map from the surface's override_redirect bit
 	 * and held until unmap: an X client may change that bit at any
@@ -1494,4 +1511,21 @@ void     gowl_foreign_toplevel_client_activated (GowlClient *c, gboolean activat
 void     gowl_foreign_toplevel_client_fullscreen(GowlClient *c, gboolean fullscreen);
 void     gowl_foreign_toplevel_client_monitor   (GowlClient *c, GowlMonitor *old_mon,
                                                  GowlMonitor *new_mon);
+/* Staged windows: gowl-stage.c */
+void     gowl_stage_init                   (GowlCompositor *self);
+void     gowl_stage_fini                   (GowlCompositor *self);
+gboolean gowl_stage_owns_output            (GowlCompositor *self,
+                                            struct wlr_output *output);
+gboolean gowl_stage_claim_on_map           (GowlCompositor *self, GowlClient *c,
+                                            GowlClient *parent);
+void     gowl_stage_place_claimed          (GowlCompositor *self, GowlClient *c);
+void     gowl_stage_client_unmapped        (GowlCompositor *self, GowlClient *c);
+void     gowl_compositor_emit_stage_changed(GowlCompositor *self, GowlClient *c,
+                                            const gchar *what, const gchar *note);
+/* Render a scene output once and read its pixels back (shared by the
+ * output screenshot and the stage capture): gowl-compositor.c. */
+GBytes  *gowl_compositor_read_scene_output (GowlCompositor *self,
+                                            struct wlr_scene_output *so,
+                                            gint *width, gint *height,
+                                            GError **error);
 #endif /* GOWL_CORE_PRIVATE_H */

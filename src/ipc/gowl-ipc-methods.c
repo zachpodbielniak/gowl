@@ -56,6 +56,7 @@
 #include <json-glib/json-glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <linux/input-event-codes.h>
 #include <stdlib.h>
 #include <math.h>
 #include <sys/types.h>
@@ -467,6 +468,8 @@ add_window(GowlCompositor *self, JsonBuilder *b, GowlClient *c,
 	json_builder_add_boolean_value(b, c->isembedded);
 	json_builder_set_member_name(b, "overlay");
 	json_builder_add_boolean_value(b, c->isoverlay);
+	json_builder_set_member_name(b, "staged");
+	json_builder_add_boolean_value(b, c->isstaged);
 	json_builder_set_member_name(b, "xwayland");
 	json_builder_add_boolean_value(b, gowl_client_get_xwayland(c));
 	json_builder_set_member_name(b, "opacity");
@@ -1690,6 +1693,295 @@ m_window_screenshot(GowlIpc *ipc, const GowlIpcCaller *caller,
 	return screenshot_result(rgba, w, h, path, error);
 }
 
+/* ── stage.* and the staged-window methods (gowl-stage.c) ─────────── */
+
+/* A staged window by explicit id: staging methods never default to the
+ * focused window, which is by definition not the staged one. */
+static GowlClient *
+param_staged(GowlCompositor *self, JsonObject *p, GError **error)
+{
+	GowlClient *c = param_window(self, p, "id", FALSE, error);
+
+	if (c != NULL && !c->isstaged) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
+		            "window %u is not staged", c->id);
+		return NULL;
+	}
+	return c;
+}
+
+/* A window with its stage: what window.* returns, plus `stage'. */
+static JsonNode *
+staged_node(GowlCompositor *self, GowlClient *c)
+{
+	JsonNode *n = window_node(self, c, NULL);
+	JsonObject *o = json_node_get_object(n);
+	JsonObject *st = json_object_new();
+	const gchar *note = NULL;
+	gboolean ready = FALSE;
+	gint w = 0, h = 0;
+
+	gowl_compositor_get_stage_info(self, c, &w, &h, &ready, &note);
+	json_object_set_int_member(st, "width", w);
+	json_object_set_int_member(st, "height", h);
+	json_object_set_boolean_member(st, "ready", ready);
+	if (note != NULL)
+		json_object_set_string_member(st, "note", note);
+	else
+		json_object_set_null_member(st, "note");
+	json_object_set_object_member(o, "stage", st);
+	return n;
+}
+
+static JsonNode *
+m_stage_list(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
+             gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	GList *staged, *l;
+	JsonArray *a;
+	JsonNode *n;
+
+	(void)ipc; (void)caller; (void)p;
+	if (self == NULL)
+		return NULL;
+	a = json_array_new();
+	staged = gowl_compositor_get_staged_clients(self);
+	for (l = staged; l != NULL; l = l->next)
+		json_array_add_element(a, staged_node(self, (GowlClient *)l->data));
+	g_list_free(staged);
+	n = json_node_new(JSON_NODE_ARRAY);
+	json_node_take_array(n, a);
+	return n;
+}
+
+static JsonNode *
+m_window_stage(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
+               gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	GowlClient *c;
+	GError *local = NULL;
+
+	(void)ipc; (void)caller;
+	if (self == NULL)
+		return NULL;
+	c = param_window(self, p, "id", TRUE, error);
+	if (c == NULL)
+		return NULL;
+	if (!gowl_compositor_stage_client(self, c,
+	        (gint)json_object_get_int_member_with_default(p, "width", 0),
+	        (gint)json_object_get_int_member_with_default(p, "height", 0),
+	        &local)) {
+		g_set_error_literal(error, GOWL_IPC_ERROR,
+		                    GOWL_IPC_ERROR_INVALID_PARAMS, local->message);
+		g_error_free(local);
+		return NULL;
+	}
+	return staged_node(self, c);
+}
+
+static JsonNode *
+m_window_present(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
+                 gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	GowlMonitor *m = NULL;
+	GowlClient *c;
+
+	(void)ipc; (void)caller;
+	if (self == NULL)
+		return NULL;
+	c = param_staged(self, p, error);
+	if (c == NULL)
+		return NULL;
+	if (json_object_has_member(p, "monitor")) {
+		m = param_monitor(self, p, "monitor", error);
+		if (m == NULL)
+			return NULL;
+	}
+	gowl_compositor_present_client(self, c, m);
+	return window_node(self, c, NULL);
+}
+
+static JsonNode *
+m_window_stage_ready(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
+                     gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	GowlClient *c;
+
+	(void)ipc; (void)caller;
+	if (self == NULL)
+		return NULL;
+	c = param_staged(self, p, error);
+	if (c == NULL)
+		return NULL;
+	gowl_compositor_stage_ready(self, c,
+		json_object_get_string_member_with_default(p, "note", NULL));
+	return staged_node(self, c);
+}
+
+static JsonNode *
+m_window_stage_resize(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
+                      gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	GowlClient *c;
+
+	(void)ipc; (void)caller;
+	if (self == NULL)
+		return NULL;
+	c = param_staged(self, p, error);
+	if (c == NULL)
+		return NULL;
+	gowl_compositor_resize_staged(self, c,
+		(gint)json_object_get_int_member(p, "width"),
+		(gint)json_object_get_int_member(p, "height"));
+	return staged_node(self, c);
+}
+
+/*
+ * The high-level steps of window.pointer, each expanded into the
+ * GowlStagePointerEvents it is: "move", "down", "up", "click" (down and
+ * up), "scroll" (one wheel event per non-zero axis, in notches).
+ */
+static gboolean
+pointer_step(JsonObject *step, GArray *out, GError **error)
+{
+	const gchar *type = json_object_get_string_member_with_default(
+		step, "type", NULL);
+	GowlStagePointerEvent ev;
+	guint32 button = BTN_LEFT;
+	const gchar *bname;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.kind = GOWL_STAGE_POINTER_MOTION;
+	ev.x = json_object_get_double_member_with_default(step, "x", -1.0);
+	ev.y = json_object_get_double_member_with_default(step, "y", -1.0);
+	bname = json_object_get_string_member_with_default(step, "button", "left");
+	if (g_strcmp0(bname, "right") == 0)
+		button = BTN_RIGHT;
+	else if (g_strcmp0(bname, "middle") == 0)
+		button = BTN_MIDDLE;
+	else if (g_strcmp0(bname, "left") != 0) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
+		            "button must be left, right or middle, not %s", bname);
+		return FALSE;
+	}
+	if (type == NULL) {
+		g_set_error_literal(error, GOWL_IPC_ERROR,
+		                    GOWL_IPC_ERROR_INVALID_PARAMS,
+		                    "every step needs a 'type'");
+		return FALSE;
+	}
+
+	/* A step that names a point moves there first. */
+	if (ev.x >= 0.0 && ev.y >= 0.0)
+		g_array_append_val(out, ev);
+
+	if (g_strcmp0(type, "move") == 0) {
+		if (ev.x < 0.0 || ev.y < 0.0) {
+			g_set_error_literal(error, GOWL_IPC_ERROR,
+			                    GOWL_IPC_ERROR_INVALID_PARAMS,
+			                    "a move needs x and y");
+			return FALSE;
+		}
+	} else if (g_strcmp0(type, "down") == 0 || g_strcmp0(type, "up") == 0
+	           || g_strcmp0(type, "click") == 0) {
+		gint64 count = json_object_get_int_member_with_default(step, "count", 1);
+		gint64 i;
+
+		ev.kind = GOWL_STAGE_POINTER_BUTTON;
+		ev.button = button;
+		for (i = 0; i < CLAMP(count, 1, 3); i++) {
+			if (g_strcmp0(type, "up") != 0) {
+				ev.pressed = TRUE;
+				g_array_append_val(out, ev);
+			}
+			if (g_strcmp0(type, "down") != 0) {
+				ev.pressed = FALSE;
+				g_array_append_val(out, ev);
+			}
+		}
+	} else if (g_strcmp0(type, "scroll") == 0) {
+		gdouble dx = json_object_get_double_member_with_default(step, "dx", 0.0);
+		gdouble dy = json_object_get_double_member_with_default(step, "dy", 0.0);
+
+		ev.kind = GOWL_STAGE_POINTER_AXIS;
+		if (dy != 0.0) {
+			ev.horizontal = FALSE;
+			ev.value = dy * 15.0;
+			ev.value120 = (gint32)(dy * 120.0);
+			g_array_append_val(out, ev);
+		}
+		if (dx != 0.0) {
+			ev.horizontal = TRUE;
+			ev.value = dx * 15.0;
+			ev.value120 = (gint32)(dx * 120.0);
+			g_array_append_val(out, ev);
+		}
+	} else {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
+		            "unknown step type %s", type);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static JsonNode *
+m_window_pointer(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
+                 gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	g_autoptr(GArray) events = NULL;
+	JsonArray *steps;
+	GowlClient *c;
+	JsonObject *o;
+	JsonNode *n;
+	guint i, len;
+
+	(void)ipc; (void)caller;
+	if (self == NULL || refuse_locked(self, error))
+		return NULL;
+	c = param_staged(self, p, error);
+	if (c == NULL)
+		return NULL;
+	steps = json_object_get_array_member(p, "steps");
+	len = json_array_get_length(steps);
+	if (len == 0 || len > 256) {
+		g_set_error_literal(error, GOWL_IPC_ERROR,
+		                    GOWL_IPC_ERROR_INVALID_PARAMS,
+		                    "steps must hold 1..256 steps");
+		return NULL;
+	}
+	events = g_array_new(FALSE, TRUE, sizeof(GowlStagePointerEvent));
+	for (i = 0; i < len; i++) {
+		JsonNode *e = json_array_get_element(steps, i);
+
+		if (!JSON_NODE_HOLDS_OBJECT(e)) {
+			g_set_error(error, GOWL_IPC_ERROR,
+			            GOWL_IPC_ERROR_INVALID_PARAMS,
+			            "steps[%u] is not an object", i);
+			return NULL;
+		}
+		if (!pointer_step(json_node_get_object(e), events, error))
+			return NULL;
+	}
+	if (!gowl_compositor_stage_pointer(self, c,
+	        (const GowlStagePointerEvent *)(gpointer)events->data,
+	        events->len)) {
+		g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_FAILED,
+		                    "the pointer could not be delivered");
+		return NULL;
+	}
+	o = json_object_new();
+	json_object_set_int_member(o, "events", events->len);
+	n = json_node_new(JSON_NODE_OBJECT);
+	json_node_take_object(n, o);
+	return n;
+}
+
 /* ── layout.* ────────────────────────────────────────────────────── */
 
 static JsonNode *
@@ -2655,9 +2947,29 @@ m_spawn(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	 * grandchild's pid -- the one whose window will map -- and nothing
 	 * needs to wait on it, which matters because nothing here may
 	 * block and no GLib main loop is promised to be turning. */
+	if (json_object_get_boolean_member_with_default(p, "stage", FALSE)
+	    && !gowl_compositor_stage_available(self)) {
+		g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_FAILED,
+		                    "staging is not available in this session");
+		return NULL;
+	}
+
 	if (!g_spawn_async(cwd, argv, envp, G_SPAWN_SEARCH_PATH, NULL, NULL,
 	                   &pid, error))
 		return NULL;
+
+	/* Staged: no tag, no monitor, no float box -- the stage is all. */
+	if (json_object_get_boolean_member_with_default(p, "stage", FALSE)) {
+		gowl_compositor_stage_pid(self, (pid_t)pid,
+			(gint)json_object_get_int_member_with_default(p, "width", 0),
+			(gint)json_object_get_int_member_with_default(p, "height", 0));
+		o = json_object_new();
+		json_object_set_int_member(o, "pid", pid);
+		json_object_set_boolean_member(o, "staged", TRUE);
+		n = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(n, o);
+		return n;
+	}
 
 	if (tags != 0 || m != NULL) {
 		gint idx = -1;
@@ -2858,6 +3170,30 @@ format_event(GowlIpc *ipc, const gchar *word, const gchar *args,
 		*out_name = g_strdup("window.removed");
 		json_object_set_int_member(o, "id", atoi(f[0]));
 		g_hash_table_remove(st->windows, GUINT_TO_POINTER((guint)atoi(f[0])));
+	} else if (g_strcmp0(word, "stage") == 0 && nf >= 2) {
+		/* stage staged|presented|ready|closed ID (gowl-stage.c) */
+		GowlClient *c = client_find(self, (guint)atoi(f[1]));
+		const gchar *what = f[0];
+
+		if (g_strcmp0(what, "ready") == 0)
+			*out_name = g_strdup("window.stage_ready");
+		else if (g_strcmp0(what, "closed") == 0)
+			*out_name = g_strdup("window.stage_closed");
+		else
+			*out_name = g_strdup_printf("window.%s", what);
+		json_object_set_int_member(o, "id", atoi(f[1]));
+		if (c != NULL) {
+			const gchar *note = NULL;
+			gboolean ready = FALSE;
+
+			if (gowl_compositor_get_stage_info(self, c, NULL, NULL,
+			                                   &ready, &note)
+			    && note != NULL)
+				json_object_set_string_member(o, "note", note);
+			if (g_strcmp0(what, "closed") != 0)
+				json_object_set_member(o, "window",
+				                       window_node(self, c, NULL));
+		}
 	} else if (g_strcmp0(word, "client-minimized") == 0 && nf >= 1) {
 		*out_name = g_strdup("window.minimized");
 		json_object_set_int_member(o, "id", atoi(f[0]));
@@ -3445,7 +3781,36 @@ static const GowlIpcParam p_spawn[] = {
 	P_MON, P_TAGS, P_TAG,
 	{ "floating", GOWL_IPC_PARAM_BOOL, FALSE,
 	  "float its first window (implied by width/height)" },
+	{ "stage", GOWL_IPC_PARAM_BOOL, FALSE,
+	  "open its first window staged: on no screen, drivable, presented "
+	  "later with window.present (width/height size the stage)" },
 	P_BOX,
+	P_END
+};
+static const GowlIpcParam p_stage[] = {
+	P_WIN_DEF,
+	{ "width", GOWL_IPC_PARAM_INT, FALSE, "stage width, 64..4000" },
+	{ "height", GOWL_IPC_PARAM_INT, FALSE, "stage height, 64..4000" },
+	P_END
+};
+static const GowlIpcParam p_present[] = { P_WIN(TRUE), P_MON, P_END };
+static const GowlIpcParam p_stage_ready[] = {
+	P_WIN(TRUE),
+	{ "note", GOWL_IPC_PARAM_STRING, FALSE,
+	  "what is ready, in a sentence, for the person" },
+	P_END
+};
+static const GowlIpcParam p_stage_resize[] = {
+	P_WIN(TRUE),
+	{ "width", GOWL_IPC_PARAM_INT, TRUE, "stage width, 64..4000" },
+	{ "height", GOWL_IPC_PARAM_INT, TRUE, "stage height, 64..4000" },
+	P_END
+};
+static const GowlIpcParam p_pointer[] = {
+	P_WIN(TRUE),
+	{ "steps", GOWL_IPC_PARAM_ARRAY, TRUE,
+	  "[{type: move|down|up|click|scroll, x, y, button: left|right|middle, "
+	  "count, dx, dy}] in window pixels, delivered as one gesture" },
 	P_END
 };
 static const GowlIpcParam p_power[] = { P_TOGGLE, P_END };
@@ -3527,6 +3892,19 @@ static const MethodDef method_defs[] = {
 	  "{ok}", m_window_send_key },
 	{ "window.screenshot", "Save a window as a PNG", p_win_shot,
 	  "{path, width, height}", m_window_screenshot },
+
+	{ "stage.list", "The staged windows: on no screen, still running",
+	  p_none, "[window + stage{width, height, ready, note}]", m_stage_list },
+	{ "window.stage", "Take a window off the screen onto a stage",
+	  p_stage, "window + stage", m_window_stage },
+	{ "window.present", "Put a staged window on a monitor and focus it",
+	  p_present, "window", m_window_present },
+	{ "window.stage_ready", "Say a staged window is ready to be shown",
+	  p_stage_ready, "window + stage", m_window_stage_ready },
+	{ "window.stage_resize", "Resize a staged window", p_stage_resize,
+	  "window + stage", m_window_stage_resize },
+	{ "window.pointer", "Click, drag or scroll in a staged window",
+	  p_pointer, "{events}", m_window_pointer },
 
 	{ "layout.list", "The layouts there are", p_none, "[{name, symbol}]",
 	  m_layout_list },

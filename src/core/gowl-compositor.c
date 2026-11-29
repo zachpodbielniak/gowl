@@ -88,6 +88,7 @@ enum {
 	SIGNAL_POINTER_CONFINE_CHANGED,
 	SIGNAL_MODULE_EVENT,
 	SIGNAL_IPC_CHANGED,
+	SIGNAL_STAGE_CHANGED,
 	N_SIGNALS
 };
 
@@ -671,6 +672,9 @@ gowl_compositor_finalize(GObject *object)
 			self->wlr_kb_group = NULL;
 		}
 
+		/* Stage outputs before the backend that owns them. */
+		gowl_stage_fini(self);
+
 		if (self->backend != NULL)
 			wlr_backend_destroy(self->backend);
 
@@ -1155,6 +1159,29 @@ gowl_compositor_class_init(GowlCompositorClass *klass)
 	 * ready for display.  The client has already been inserted
 	 * into the compositor's client list and assigned a monitor.
 	 */
+	/**
+	 * GowlCompositor::stage-changed:
+	 * @compositor: the compositor
+	 * @client: the window
+	 * @what: "staged", "presented", "ready" or "closed"
+	 * @note: (nullable): the ready note, for "ready"
+	 *
+	 * A window went onto a stage, off it, was marked ready by the
+	 * program driving it, or closed while staged (gowl-stage.c).
+	 */
+	compositor_signals[SIGNAL_STAGE_CHANGED] =
+		g_signal_new("stage-changed",
+		             G_TYPE_FROM_CLASS(klass),
+		             G_SIGNAL_RUN_LAST,
+		             0,
+		             NULL, NULL,
+		             NULL,
+		             G_TYPE_NONE,
+		             3,
+		             G_TYPE_OBJECT,
+		             G_TYPE_STRING,
+		             G_TYPE_STRING);
+
 	compositor_signals[SIGNAL_CLIENT_ADDED] =
 		g_signal_new("client-added",
 		             G_TYPE_FROM_CLASS(klass),
@@ -2819,6 +2846,10 @@ gowl_compositor_get_focused_client(GowlCompositor *self)
 		GList *link;
 		for (link = self->fstack; link != NULL; link = link->next) {
 			GowlClient *client = link->data;
+			/* A staged window is never the focused one: it
+			 * gets keys only for the length of a delivery. */
+			if (client->isstaged)
+				continue;
 			if (!client->isoverlay || client->overlay_visible)
 				return client;
 		}
@@ -3986,55 +4017,49 @@ gowl_compositor_zoom_client(
 }
 
 /**
- * gowl_compositor_screenshot_output:
+ * gowl_compositor_emit_stage_changed:
+ * @self: the compositor
+ * @c: the window
+ * @what: what happened
+ * @note: (nullable): the ready note
+ *
+ * Emits #GowlCompositor::stage-changed for gowl-stage.c, which cannot
+ * see this file's signal table.
+ */
+void
+gowl_compositor_emit_stage_changed(
+	GowlCompositor *self,
+	GowlClient     *c,
+	const gchar    *what,
+	const gchar    *note
+){
+	g_signal_emit(self, compositor_signals[SIGNAL_STAGE_CHANGED], 0,
+	              c, what, note);
+}
+
+/**
+ * gowl_compositor_read_scene_output:
  * @self: a #GowlCompositor
- * @output_name: (nullable): output name, or %NULL for focused monitor
- * @width: (out): receives the screenshot width
- * @height: (out): receives the screenshot height
+ * @so: the scene output to render
+ * @width: (out): receives the width
+ * @height: (out): receives the height
  * @error: (nullable): return location for a #GError
  *
- * Captures a screenshot of the specified output by reading back
- * pixels from the output's framebuffer.
+ * Renders @so once with full damage and reads the pixels back: a CPU
+ * read for SHM-backed buffers, a texture read otherwise.  Shared by
+ * the output screenshot and the stage capture (gowl-stage.c), whose
+ * outputs are scene outputs with no #GowlMonitor.
  *
- * Returns: (transfer full) (nullable): a #GBytes containing RGBA
- *   pixel data (4 bytes per pixel, row-major), or %NULL on error
+ * Returns: (transfer full) (nullable): the pixels, 4 bytes each
  */
 GBytes *
-gowl_compositor_screenshot_output(
-	GowlCompositor  *self,
-	const gchar     *output_name,
-	gint            *width,
-	gint            *height,
-	GError         **error
+gowl_compositor_read_scene_output(
+	GowlCompositor           *self,
+	struct wlr_scene_output  *so,
+	gint                     *width,
+	gint                     *height,
+	GError                  **error
 ){
-	GowlMonitor *mon;
-
-	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), NULL);
-
-	/* Find the target output */
-	if (output_name != NULL) {
-		GList *l;
-
-		mon = NULL;
-		for (l = self->monitors; l != NULL; l = l->next) {
-			GowlMonitor *m = GOWL_MONITOR(l->data);
-			if (g_strcmp0(m->wlr_output->name, output_name) == 0) {
-				mon = m;
-				break;
-			}
-		}
-	} else {
-		mon = self->selmon;
-	}
-
-	if (mon == NULL || mon->wlr_output == NULL) {
-		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-		                    "No output found for screenshot");
-		return NULL;
-	}
-
-	/* Render the scene to a buffer via wlr_scene_output_build_state
-	 * and read back pixels with wlr_buffer_begin_data_ptr_access. */
 	{
 		struct wlr_output_state state;
 		struct wlr_buffer *buffer;
@@ -4043,7 +4068,7 @@ gowl_compositor_screenshot_output(
 		size_t stride, size;
 		guint8 *pixels;
 
-		if (mon->scene_output == NULL) {
+		if (so == NULL) {
 			if (width != NULL)  *width  = 0;
 			if (height != NULL) *height = 0;
 			g_set_error_literal(error, G_IO_ERROR,
@@ -4057,9 +4082,9 @@ gowl_compositor_screenshot_output(
 		/* Force full damage so build_state always produces a buffer,
 		 * even when the scene hasn't changed since the last frame.
 		 * Required for recording (repeated captures). */
-		wlr_damage_ring_add_whole(&mon->scene_output->damage_ring);
+		wlr_damage_ring_add_whole(&so->damage_ring);
 
-		if (!wlr_scene_output_build_state(mon->scene_output,
+		if (!wlr_scene_output_build_state(so,
 		                                   &state, NULL)) {
 			wlr_output_state_finish(&state);
 			if (width != NULL)  *width  = 0;
@@ -4137,6 +4162,58 @@ gowl_compositor_screenshot_output(
 }
 
 /**
+ * gowl_compositor_screenshot_output:
+ * @self: a #GowlCompositor
+ * @output_name: (nullable): output name, or %NULL for focused monitor
+ * @width: (out): receives the screenshot width
+ * @height: (out): receives the screenshot height
+ * @error: (nullable): return location for a #GError
+ *
+ * Captures a screenshot of the specified output by reading back
+ * pixels from the output's framebuffer.
+ *
+ * Returns: (transfer full) (nullable): a #GBytes containing RGBA
+ *   pixel data (4 bytes per pixel, row-major), or %NULL on error
+ */
+GBytes *
+gowl_compositor_screenshot_output(
+	GowlCompositor  *self,
+	const gchar     *output_name,
+	gint            *width,
+	gint            *height,
+	GError         **error
+){
+	GowlMonitor *mon;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), NULL);
+
+	/* Find the target output */
+	if (output_name != NULL) {
+		GList *l;
+
+		mon = NULL;
+		for (l = self->monitors; l != NULL; l = l->next) {
+			GowlMonitor *m = GOWL_MONITOR(l->data);
+			if (g_strcmp0(m->wlr_output->name, output_name) == 0) {
+				mon = m;
+				break;
+			}
+		}
+	} else {
+		mon = self->selmon;
+	}
+
+	if (mon == NULL || mon->wlr_output == NULL) {
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                    "No output found for screenshot");
+		return NULL;
+	}
+
+	return gowl_compositor_read_scene_output(self, mon->scene_output,
+	                                         width, height, error);
+}
+
+/**
  * gowl_compositor_screenshot_client:
  * @self: a #GowlCompositor
  * @client: the #GowlClient to capture
@@ -4166,6 +4243,12 @@ gowl_compositor_screenshot_client(
 
 	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), NULL);
 	g_return_val_if_fail(GOWL_IS_CLIENT(client), NULL);
+
+	/* A staged window has an output of its own: render that, which
+	 * takes in its popups and subsurfaces and any kind of buffer. */
+	if (client->isstaged)
+		return gowl_compositor_screenshot_staged(self, client,
+		                                         width, height, error);
 
 	surface = gowl_client_get_wlr_surface(client);
 	if (surface == NULL || surface->buffer == NULL) {
@@ -4644,6 +4727,10 @@ gowl_compositor_start(
 		                    "Failed to create wlr_backend");
 		return FALSE;
 	}
+
+	/* 2b. The stage: a headless backend of our own beside it, before
+	 * start (gowl-stage.c). */
+	gowl_stage_init(self);
 
 	/* 3. Create the scene graph with layer trees */
 	self->scene = wlr_scene_create();
@@ -5815,8 +5902,10 @@ resize_client(
 	prev_geom = c->geom;
 
 	c->geom = geo;
-	if (!c->isoverlay && (interact || c->isfloating || c->isfullscreen
-	    || !gowl_layout_allows_overflow(self, c->mon)))
+	/* A staged window is on a cell no monitor covers, on purpose. */
+	if (!c->isoverlay && !c->isstaged
+	    && (interact || c->isfloating || c->isfullscreen
+	        || !gowl_layout_allows_overflow(self, c->mon)))
 		applybounds(c, bbox);
 
 	/* A scene-effect provider may own presentation, while the client
@@ -6118,7 +6207,7 @@ setmon(
 		/* Assign tags of target monitor -- except to a hidden
 		 * overlay, which is on no tag wherever it is. */
 		c->tags = newtags ? newtags : m->tagset[m->seltags];
-		if (c->isoverlay && !c->overlay_visible)
+		if ((c->isoverlay && !c->overlay_visible) || c->isstaged)
 			c->tags = 0;
 		setfullscreen(self, c, c->isfullscreen);
 		setfloating(self, c, c->isfloating);
@@ -8340,6 +8429,11 @@ on_new_output(struct wl_listener *listener, void *data)
 
 	self = wl_container_of(listener, self, new_output);
 	wlr_output = (struct wlr_output *)data;
+
+	/* A stage output is gowl-stage.c's and nobody else's: never a
+	 * monitor, never in the layout. */
+	if (gowl_stage_owns_output(self, wlr_output))
+		return;
 
 #ifdef GOWL_HAVE_LIBDECOR
 	/* Detect nested Wayland mode from the first Wayland output.
@@ -14731,7 +14825,8 @@ on_client_request_move(struct wl_listener *listener, void *data)
 	c = wl_container_of(listener, c, request_move);
 	(void)data;
 
-	if (c->compositor != NULL)
+	/* A staged window's drag would grab the person's real pointer. */
+	if (c->compositor != NULL && !c->isstaged)
 		begin_interactive(c->compositor, c, GOWL_CURSOR_MODE_MOVE, 0);
 }
 
@@ -14753,7 +14848,7 @@ on_client_request_resize(struct wl_listener *listener, void *data)
 	c = wl_container_of(listener, c, request_resize);
 	event = (struct wlr_xdg_toplevel_resize_event *)data;
 
-	if (c->compositor != NULL)
+	if (c->compositor != NULL && !c->isstaged)
 		begin_interactive(c->compositor, c,
 		                  GOWL_CURSOR_MODE_RESIZE, event->edges);
 }
@@ -15122,6 +15217,10 @@ on_client_map(struct wl_listener *listener, void *data)
 		}
 	}
 
+	/* Staged windows are claimed before setmon too, so they get no tag
+	 * and never the focus (gowl-stage.c). */
+	gowl_stage_claim_on_map(self, c, parent);
+
 	/* Resolve placement hints BEFORE setmon can run a layout. An overlay
 	 * must never spend even one configure as a tile and squeeze neighbours. */
 	if (self->prefloat_hints != NULL) {
@@ -15260,6 +15359,9 @@ on_client_map(struct wl_listener *listener, void *data)
 		}
 	}
 
+	/* A claimed staged window gets its output now that setmon is done. */
+	gowl_stage_place_claimed(self, c);
+
 	/* Classification and placement happened before the first arrange. */
 	if (has_hint && mapped_hint.on_mapped != NULL)
 		mapped_hint.on_mapped(self, c, mapped_hint.user_data);
@@ -15318,6 +15420,9 @@ on_client_unmap(struct wl_listener *listener, void *data)
 
 	/* Let effects release surface resources before unmapping. */
 	gowl_effects_client_event(self, c, GOWL_SCENE_EFFECT_UNMAP, NULL, FALSE);
+
+	/* A staged window takes its stage with it. */
+	gowl_stage_client_unmapped(self, c);
 
 	g_signal_emit(self, compositor_signals[SIGNAL_CLIENT_REMOVED], 0, c);
 	if (self->ipc != NULL && !c->isembedded)
@@ -15530,6 +15635,18 @@ on_client_fullscreen(struct wl_listener *listener, void *data)
 	 * keybind and wins.  Refusing means re-sending the windowed
 	 * configure, or the client keeps drawing at fullscreen size.
 	 */
+	/* A staged window has no screen to fill: say no, at its size. */
+	if (want && c->isstaged) {
+#ifdef GOWL_HAVE_XWAYLAND
+		if (client_is_x11(c))
+			wlr_xwayland_surface_set_fullscreen(c->xwayland_surface,
+			                                    false);
+		else
+#endif
+			wlr_xdg_toplevel_set_fullscreen(c->xdg_toplevel, false);
+		return;
+	}
+
 	if (want && c->fullscreen_denied) {
 		g_debug("%s asked for fullscreen again; the user said no",
 		        c->app_id != NULL ? c->app_id : "a window");

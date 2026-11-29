@@ -390,6 +390,9 @@ endif
 all: gowl-msg
 all: gowl-lock
 
+# gowl-hop, the live-migrating proxy: its rules live with it.
+include tools/gowl-hop/hop.mk
+
 # gowl-lock: the screen lock, as a program of its own -- what i3lock is
 # to i3.  Links no libgowl: a Wayland client holding the session through
 # ext-session-lock-v1, so the desktop stays hidden even if it crashes.

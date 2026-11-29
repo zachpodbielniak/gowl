@@ -1,0 +1,891 @@
+/*
+ * gowl - GObject Wayland Compositor
+ * Copyright (C) 2026  Zach Podbielniak
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*
+ * test-hop: gowl-hop end to end.
+ *
+ * Two PRIVATE headless gowls, A and B, each with its own runtime
+ * directory (so neither can be confused with a live session's sockets),
+ * gowl-hop in a third, and hop-test-client behind it.  Everything is a
+ * separate process, as in real use; the test drives the compositors
+ * over their wire protocol and gowl-hop over its CLI.
+ *
+ *   /hop/migrate          on A, typed into, moved to B: the same pid,
+ *                         mapped on B with its colour, A empty, typing
+ *                         reaches the same process, `list' shows it
+ *   /hop/animated         frame callbacks keep coming after the move,
+ *                         and the subsurface is rebuilt where it was;
+ *                         then back to A
+ *   /hop/target-dies      B killed in the middle of the rebuild: the
+ *                         migration fails and the program is still on
+ *                         A, still typing; a later migration works
+ *   /hop/detached         A dies: the program waits, detached, and a
+ *                         migration to B brings it back
+ *   /hop/unreachable      a target that is not there: refused, nothing
+ *                         moves
+ *
+ * Skips itself when the binaries are not built.
+ */
+
+#include <glib.h>
+#include <glib/gstdio.h>
+#include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
+#include <json-glib/json-glib.h>
+#include <cairo.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef GOWL_HOP_TEST_BIN_DIR
+#define GOWL_HOP_TEST_BIN_DIR "build/release"
+#endif
+
+#define TEST_COLOR (0x3366ccu)
+
+typedef struct {
+	gchar *dir;
+	GPid   pid;
+} Proc;
+
+/* ------------------------------------------------------------ helpers */
+
+static gchar *
+bin(
+	const gchar *name
+){
+	return g_build_filename(GOWL_HOP_TEST_BIN_DIR, name, NULL);
+}
+
+static gboolean
+have_binaries(void)
+{
+	static const gchar *const names[] = { "gowl", "gowl-hop", "hop-test-client",
+	                                      NULL };
+	guint i;
+
+	for (i = 0; names[i] != NULL; i++) {
+		g_autofree gchar *p = bin(names[i]);
+
+		if (!g_file_test(p, G_FILE_TEST_IS_EXECUTABLE))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * spawn:
+ * @argv: the program
+ * @env: its environment
+ * @log: (nullable): where stdout and stderr go
+ *
+ * Returns: the pid, or 0.
+ */
+static GPid
+spawn(
+	gchar      **argv,
+	gchar      **env,
+	const gchar *log
+){
+	g_autoptr(GError) error = NULL;
+	GPid pid;
+	gint fd;
+
+	fd = log != NULL ? open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+	                 : -1;
+	pid = 0;
+	if (!g_spawn_async_with_fds(NULL, argv, env, G_SPAWN_DO_NOT_REAP_CHILD,
+	                            NULL, NULL, &pid, -1, fd, fd, &error)) {
+		g_printerr("spawn %s: %s\n", argv[0], error->message);
+		pid = 0;
+	}
+	if (fd >= 0)
+		close(fd);
+	return pid;
+}
+
+/*
+ * reap:
+ * @pid: a child
+ * @ms: how long to wait
+ * @status: (out) (optional): its wait status
+ *
+ * Returns: TRUE when it exited in time.
+ */
+static gboolean
+reap(
+	GPid  pid,
+	gint  ms,
+	gint *status
+){
+	gint i;
+	gint st;
+
+	for (i = 0; i < ms / 20; i++) {
+		pid_t r;
+
+		r = waitpid(pid, &st, WNOHANG);
+		if (r == pid) {
+			if (status != NULL)
+				*status = st;
+			return TRUE;
+		}
+		g_usleep(20000);
+	}
+	return FALSE;
+}
+
+static void
+stop(
+	GPid pid
+){
+	if (pid <= 0)
+		return;
+	kill(pid, SIGTERM);
+	if (!reap(pid, 3000, NULL)) {
+		kill(pid, SIGKILL);
+		reap(pid, 2000, NULL);
+	}
+}
+
+static gchar **
+base_env(
+	const gchar *runtime
+){
+	gchar **env;
+
+	env = g_get_environ();
+	env = g_environ_setenv(env, "XDG_RUNTIME_DIR", runtime, TRUE);
+	env = g_environ_unsetenv(env, "WAYLAND_DISPLAY");
+	env = g_environ_unsetenv(env, "WAYLAND_SOCKET");
+	env = g_environ_unsetenv(env, "DISPLAY");
+	env = g_environ_unsetenv(env, "GOWL_SOCKET");
+	env = g_environ_unsetenv(env, "GOWL_MCP_SOCKET");
+	return env;
+}
+
+static gboolean
+wait_path(
+	const gchar *path,
+	gint         ms
+){
+	gint i;
+
+	for (i = 0; i < ms / 50; i++) {
+		if (g_file_test(path, G_FILE_TEST_EXISTS))
+			return TRUE;
+		g_usleep(50000);
+	}
+	return FALSE;
+}
+
+/*
+ * comp_start:
+ * @c: (out caller-allocates): the compositor
+ *
+ * A headless gowl in a fresh runtime directory: pixman, one output,
+ * a keyboard on the seat (so typing has somewhere to go), no systemd.
+ */
+static gboolean
+comp_start(
+	Proc *c
+){
+	g_autofree gchar *gowl = bin("gowl");
+	g_autofree gchar *conf = NULL;
+	g_autofree gchar *log = NULL;
+	g_autofree gchar *sock = NULL;
+	g_autofree gchar *way = NULL;
+	g_auto(GStrv) env = NULL;
+	gchar *argv[5];
+
+	/* short: a socket path must fit in 108 bytes */
+	c->dir = g_dir_make_tmp("hop-XXXXXX", NULL);
+	if (c->dir == NULL)
+		return FALSE;
+	conf = g_build_filename(c->dir, "gowl.yaml", NULL);
+	g_file_set_contents(conf, "modules: {}\n", -1, NULL);
+	log = g_build_filename(c->dir, "gowl.log", NULL);
+	env = base_env(c->dir);
+	env = g_environ_setenv(env, "WLR_BACKENDS", "headless", TRUE);
+	env = g_environ_setenv(env, "WLR_HEADLESS_OUTPUTS", "1", TRUE);
+	env = g_environ_setenv(env, "WLR_RENDERER", "pixman", TRUE);
+	env = g_environ_setenv(env, "WLR_LIBINPUT_NO_DEVICES", "1", TRUE);
+	env = g_environ_setenv(env, "GOWL_DISABLE_SYSTEMD", "1", TRUE);
+	env = g_environ_setenv(env, "GOWL_SEAT_KEYBOARD", "always", TRUE);
+	env = g_environ_setenv(env, "GOWL_OUTPUT_SIZE", "800x600", TRUE);
+	env = g_environ_setenv(env, "LD_LIBRARY_PATH", GOWL_HOP_TEST_BIN_DIR, TRUE);
+	argv[0] = gowl;
+	argv[1] = (gchar *)"--no-c-config";
+	argv[2] = (gchar *)"--config";
+	argv[3] = conf;
+	argv[4] = NULL;
+	c->pid = spawn(argv, env, log);
+	if (c->pid == 0)
+		return FALSE;
+	sock = g_build_filename(c->dir, "gowl.sock", NULL);
+	way = g_build_filename(c->dir, "wayland-0", NULL);
+	return wait_path(sock, 5000) && wait_path(way, 5000);
+}
+
+static gchar *
+comp_display(
+	Proc *c
+){
+	return g_build_filename(c->dir, "wayland-0", NULL);
+}
+
+static void
+rm_tree(
+	const gchar *dir
+){
+	g_autoptr(GDir) d = NULL;
+	const gchar *name;
+
+	if (dir == NULL)
+		return;
+	d = g_dir_open(dir, 0, NULL);
+	while (d != NULL && (name = g_dir_read_name(d)) != NULL) {
+		g_autofree gchar *p = g_build_filename(dir, name, NULL);
+
+		if (g_file_test(p, G_FILE_TEST_IS_DIR)
+		    && !g_file_test(p, G_FILE_TEST_IS_SYMLINK))
+			rm_tree(p);
+		else
+			g_unlink(p);
+	}
+	g_rmdir(dir);
+}
+
+static void
+proc_free(
+	Proc *p
+){
+	stop(p->pid);
+	p->pid = 0;
+	if (g_getenv("GOWL_HOP_TEST_KEEP") == NULL)
+		rm_tree(p->dir);
+	else
+		g_printerr("kept %s\n", p->dir);
+	g_clear_pointer(&p->dir, g_free);
+}
+
+/*
+ * rpc:
+ * @c: a compositor
+ * @method: a wire-protocol method
+ * @params: (nullable): its params as JSON text
+ *
+ * Returns: (transfer full) (nullable): the result.
+ */
+static JsonNode *
+rpc(
+	Proc        *c,
+	const gchar *method,
+	const gchar *params
+){
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketAddress) addr = NULL;
+	g_autoptr(GSocketConnection) conn = NULL;
+	g_autoptr(GDataInputStream) in = NULL;
+	g_autofree gchar *path = g_build_filename(c->dir, "gowl.sock", NULL);
+	g_autofree gchar *line = NULL;
+
+	addr = g_unix_socket_address_new(path);
+	g_socket_client_set_timeout(client, 5);
+	conn = g_socket_client_connect(client, G_SOCKET_CONNECTABLE(addr), NULL,
+	                               NULL);
+	if (conn == NULL)
+		return NULL;
+	line = g_strdup_printf("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"%s\""
+	                       "%s%s}\n", method, params != NULL ? ",\"params\":" : "",
+	                       params != NULL ? params : "");
+	if (!g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(conn)),
+	                               line, strlen(line), NULL, NULL, NULL))
+		return NULL;
+	in = g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(conn)));
+	for (;;) {
+		g_autofree gchar *reply = NULL;
+		g_autoptr(JsonParser) parser = json_parser_new();
+		JsonObject *o;
+
+		reply = g_data_input_stream_read_line(in, NULL, NULL, NULL);
+		if (reply == NULL)
+			return NULL;
+		if (!json_parser_load_from_data(parser, reply, -1, NULL))
+			continue;
+		o = json_node_get_object(json_parser_get_root(parser));
+		if (!json_object_has_member(o, "id"))
+			continue;
+		if (!json_object_has_member(o, "result"))
+			return NULL;
+		return json_node_copy(json_object_get_member(o, "result"));
+	}
+}
+
+/*
+ * find_window:
+ * @c: a compositor
+ * @app_id: an app id
+ * @geom: (out caller-allocates) (optional): x, y, width, height, border
+ *
+ * Returns: the window id, or -1.
+ */
+static gint64
+find_window(
+	Proc        *c,
+	const gchar *app_id,
+	gint64      *geom
+){
+	g_autoptr(JsonNode) r = rpc(c, "windows.list", NULL);
+	JsonArray *a;
+	guint i;
+
+	if (r == NULL || !JSON_NODE_HOLDS_ARRAY(r))
+		return -1;
+	a = json_node_get_array(r);
+	for (i = 0; i < json_array_get_length(a); i++) {
+		JsonObject *w = json_array_get_object_element(a, i);
+
+		if (g_strcmp0(json_object_get_string_member(w, "app_id"), app_id) != 0)
+			continue;
+		if (geom != NULL) {
+			geom[0] = json_object_get_int_member(w, "x");
+			geom[1] = json_object_get_int_member(w, "y");
+			geom[2] = json_object_get_int_member(w, "width");
+			geom[3] = json_object_get_int_member(w, "height");
+			geom[4] = json_object_get_int_member(w, "border");
+		}
+		return json_object_get_int_member(w, "id");
+	}
+	return -1;
+}
+
+static gint64
+wait_window(
+	Proc        *c,
+	const gchar *app_id,
+	gint64      *geom
+){
+	gint i;
+
+	for (i = 0; i < 100; i++) {
+		gint64 id = find_window(c, app_id, geom);
+
+		if (id >= 0)
+			return id;
+		g_usleep(50000);
+	}
+	return -1;
+}
+
+static gboolean
+type_into(
+	Proc        *c,
+	gint64       id,
+	const gchar *text
+){
+	g_autofree gchar *esc = g_strescape(text, NULL);
+	g_autofree gchar *params = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT
+	                                           ",\"text\":\"%s\"}", id, esc);
+	g_autoptr(JsonNode) r = rpc(c, "window.type_text", params);
+
+	return r != NULL;
+}
+
+static gboolean
+file_contains(
+	const gchar *path,
+	const gchar *needle,
+	gint         ms
+){
+	gint i;
+
+	for (i = 0; i < ms / 50; i++) {
+		g_autofree gchar *text = NULL;
+
+		if (g_file_get_contents(path, &text, NULL, NULL)
+		    && strstr(text, needle) != NULL)
+			return TRUE;
+		g_usleep(50000);
+	}
+	return FALSE;
+}
+
+/*
+ * pixel:
+ * @c: a compositor
+ * @x: output x
+ * @y: output y
+ *
+ * Returns: the 0xRRGGBB on its output at (@x, @y), or 0xffffffff.
+ */
+static guint32
+pixel(
+	Proc *c,
+	gint  x,
+	gint  y
+){
+	g_autofree gchar *path = g_build_filename(c->dir, "shot.png", NULL);
+	g_autofree gchar *params = g_strdup_printf("{\"path\":\"%s\"}", path);
+	g_autoptr(JsonNode) r = rpc(c, "monitor.screenshot", params);
+	cairo_surface_t *s;
+	guint32 v;
+
+	if (r == NULL)
+		return 0xffffffffu;
+	s = cairo_image_surface_create_from_png(path);
+	if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS
+	    || x >= cairo_image_surface_get_width(s)
+	    || y >= cairo_image_surface_get_height(s)) {
+		cairo_surface_destroy(s);
+		return 0xffffffffu;
+	}
+	cairo_surface_flush(s);
+	v = *(guint32 *)(cairo_image_surface_get_data(s)
+	                 + y * cairo_image_surface_get_stride(s) + x * 4);
+	cairo_surface_destroy(s);
+	return v & 0xffffffu;
+}
+
+/*
+ * wait_pixel:
+ *
+ * The first frame after a move may still be in flight.
+ */
+static gboolean
+wait_pixel(
+	Proc   *c,
+	gint    x,
+	gint    y,
+	guint32 want
+){
+	gint i;
+
+	for (i = 0; i < 40; i++) {
+		if (pixel(c, x, y) == want)
+			return TRUE;
+		g_usleep(50000);
+	}
+	g_printerr("pixel (%d,%d) is %06x, wanted %06x\n", x, y, pixel(c, x, y),
+	           want);
+	return FALSE;
+}
+
+/*
+ * hop_start:
+ * @h: (out caller-allocates): gowl-hop's runtime directory and pid
+ * @on: the compositor to start on
+ * @client_args: (nullable): extra hop-test-client arguments
+ * @extra: (nullable): extra environment, "NAME=VALUE"
+ *
+ * Starts `gowl-hop run -n t' with the test client writing to
+ * h->dir/out.txt.
+ */
+static gboolean
+hop_start(
+	Proc               *h,
+	Proc               *on,
+	const gchar *const *client_args,
+	const gchar        *extra
+){
+	g_autofree gchar *hop = bin("gowl-hop");
+	g_autofree gchar *tc = bin("hop-test-client");
+	g_autofree gchar *display = comp_display(on);
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *log = NULL;
+	g_autofree gchar *sock = NULL;
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_auto(GStrv) env = NULL;
+	guint i;
+
+	h->dir = g_dir_make_tmp("hoph-XXXXXX", NULL);
+	out = g_build_filename(h->dir, "out.txt", NULL);
+	log = g_build_filename(h->dir, "hop.log", NULL);
+	env = base_env(h->dir);
+	if (extra != NULL) {
+		g_auto(GStrv) kv = g_strsplit(extra, "=", 2);
+
+		env = g_environ_setenv(env, kv[0], kv[1], TRUE);
+	}
+	g_ptr_array_add(argv, hop);
+	g_ptr_array_add(argv, (gpointer)"run");
+	g_ptr_array_add(argv, (gpointer)"-n");
+	g_ptr_array_add(argv, (gpointer)"t");
+	g_ptr_array_add(argv, (gpointer)"-d");
+	g_ptr_array_add(argv, display);
+	g_ptr_array_add(argv, (gpointer)"--");
+	g_ptr_array_add(argv, tc);
+	g_ptr_array_add(argv, (gpointer)"--out");
+	g_ptr_array_add(argv, out);
+	for (i = 0; client_args != NULL && client_args[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)client_args[i]);
+	g_ptr_array_add(argv, NULL);
+	h->pid = spawn((gchar **)argv->pdata, env, log);
+	sock = g_build_filename(h->dir, "gowl-hop", "t.sock", NULL);
+	return h->pid != 0 && wait_path(sock, 5000);
+}
+
+/*
+ * hop_cli:
+ * @h: the gowl-hop instance
+ * @out: (out) (optional): its stdout
+ * @...: arguments, NULL-terminated
+ *
+ * Returns: the CLI's exit status.
+ */
+static gint
+hop_cli(
+	Proc   *h,
+	gchar **out,
+	...
+){
+	g_autofree gchar *hop = bin("gowl-hop");
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_auto(GStrv) env = base_env(h->dir);
+	g_autofree gchar *err = NULL;
+	const gchar *a;
+	va_list ap;
+	gint status;
+
+	g_ptr_array_add(argv, hop);
+	va_start(ap, out);
+	while ((a = va_arg(ap, const gchar *)) != NULL)
+		g_ptr_array_add(argv, (gpointer)a);
+	va_end(ap);
+	g_ptr_array_add(argv, NULL);
+	if (!g_spawn_sync(NULL, (gchar **)argv->pdata, env, G_SPAWN_DEFAULT, NULL,
+	                  NULL, out, &err, &status, NULL))
+		return -1;
+	if (err != NULL && err[0] != '\0')
+		g_test_message("gowl-hop: %s", err);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/*
+ * client_pid:
+ * @h: the gowl-hop instance
+ *
+ * Returns: the test client's pid, from the first line of its output.
+ */
+static gint
+client_pid(
+	Proc *h
+){
+	g_autofree gchar *out = g_build_filename(h->dir, "out.txt", NULL);
+	g_autofree gchar *text = NULL;
+
+	if (!wait_path(out, 3000) || !g_file_get_contents(out, &text, NULL, NULL))
+		return -1;
+	if (!g_str_has_prefix(text, "pid "))
+		return -1;
+	return (gint)g_ascii_strtoll(text + 4, NULL, 10);
+}
+
+/* -------------------------------------------------------------- tests */
+
+static void
+test_migrate(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *list = NULL;
+	gint64 geom[5];
+	gint64 id;
+	gint pid;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	g_assert_true(hop_start(&h, &a, NULL, NULL));
+	out = g_build_filename(h.dir, "out.txt", NULL);
+
+	/* on A, and typing reaches it */
+	id = wait_window(&a, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	pid = client_pid(&h);
+	g_assert_cmpint(pid, >, 0);
+	g_assert_true(type_into(&a, id, "one\n"));
+	g_assert_true(file_contains(out, "one\n", 3000));
+
+	/* list sees it */
+	g_assert_cmpint(hop_cli(&h, &list, "list", NULL), ==, 0);
+	g_assert_nonnull(strstr(list, "attached"));
+
+	/* moved */
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", bdisp, NULL), ==, 0);
+
+	/* the same process, on B, with its picture, and A has nothing */
+	id = wait_window(&b, "hop-test", geom);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(find_window(&a, "hop-test", NULL), ==, -1);
+	g_assert_cmpint(kill(pid, 0), ==, 0);
+	g_assert_cmpint(client_pid(&h), ==, pid);
+	g_assert_true(wait_pixel(&b, (gint)(geom[0] + geom[2] / 2),
+	                         (gint)(geom[1] + geom[3] / 2), TEST_COLOR));
+
+	/* typing on B reaches the same process */
+	g_assert_true(type_into(&b, id, "two\n"));
+	g_assert_true(file_contains(out, "one\ntwo\n", 3000));
+
+	proc_free(&h);
+	proc_free(&b);
+	proc_free(&a);
+}
+
+static gboolean
+frames_advance(
+	const gchar *path
+){
+	g_autofree gchar *t1 = NULL;
+	g_autofree gchar *t2 = NULL;
+	gint i;
+
+	for (i = 0; i < 40; i++) {
+		g_clear_pointer(&t1, g_free);
+		g_clear_pointer(&t2, g_free);
+		if (g_file_get_contents(path, &t1, NULL, NULL)) {
+			g_usleep(200000);
+			if (g_file_get_contents(path, &t2, NULL, NULL)
+			    && g_ascii_strtoull(t2, NULL, 10) > g_ascii_strtoull(t1, NULL, 10))
+				return TRUE;
+		} else {
+			g_usleep(100000);
+		}
+	}
+	return FALSE;
+}
+
+static void
+test_animated(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *adisp = NULL;
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *frames = NULL;
+	gchar *args[5];
+	gint64 geom[5];
+	gint x0;
+	gint y0;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	frames = g_build_filename(a.dir, "frames", NULL);
+	args[0] = (gchar *)"--animate";
+	args[1] = (gchar *)"--subsurface";
+	args[2] = (gchar *)"--frames";
+	args[3] = frames;
+	args[4] = NULL;
+	g_assert_true(hop_start(&h, &a, (const gchar *const *)args, NULL));
+	g_assert_cmpint(wait_window(&a, "hop-test", NULL), >=, 0);
+	g_assert_true(frames_advance(frames));
+
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", bdisp, NULL), ==, 0);
+	g_assert_cmpint(wait_window(&b, "hop-test", geom), >=, 0);
+
+	/* frame callbacks survived the move */
+	g_assert_true(frames_advance(frames));
+
+	/* the subsurface is where it was: 8,8 into the window, 32x32 green */
+	x0 = (gint)(geom[0] + geom[4]);
+	y0 = (gint)(geom[1] + geom[4]);
+	g_assert_true(wait_pixel(&b, x0 + 8 + 16, y0 + 8 + 16, 0x00ff00u));
+
+	/* and back */
+	adisp = comp_display(&a);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", adisp, NULL), ==, 0);
+	g_assert_cmpint(wait_window(&a, "hop-test", geom), >=, 0);
+	g_assert_cmpint(find_window(&b, "hop-test", NULL), ==, -1);
+	g_assert_true(frames_advance(frames));
+	x0 = (gint)(geom[0] + geom[4]);
+	y0 = (gint)(geom[1] + geom[4]);
+	g_assert_true(wait_pixel(&a, x0 + 8 + 16, y0 + 8 + 16, 0x00ff00u));
+
+	proc_free(&h);
+	proc_free(&b);
+	proc_free(&a);
+}
+
+static void
+test_target_dies(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, c = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *hop = bin("gowl-hop");
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *cdisp = NULL;
+	g_autofree gchar *out = NULL;
+	g_auto(GStrv) env = NULL;
+	gchar *argv[6];
+	GPid mig;
+	gint status;
+	gint64 id;
+	gint pid;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	/* the rebuild pauses 1.5 s after making the objects on B */
+	g_assert_true(hop_start(&h, &a, NULL, "GOWL_HOP_TEST_STALL_MS=1500"));
+	out = g_build_filename(h.dir, "out.txt", NULL);
+	g_assert_cmpint(wait_window(&a, "hop-test", NULL), >=, 0);
+	pid = client_pid(&h);
+
+	/* start the move, then kill B under it */
+	bdisp = comp_display(&b);
+	env = base_env(h.dir);
+	argv[0] = hop;
+	argv[1] = (gchar *)"migrate";
+	argv[2] = (gchar *)"t";
+	argv[3] = (gchar *)"--to";
+	argv[4] = bdisp;
+	argv[5] = NULL;
+	mig = spawn(argv, env, NULL);
+	g_assert_cmpint(mig, >, 0);
+	g_usleep(500000);
+	stop(b.pid);
+	b.pid = 0;
+	g_assert_true(reap(mig, 10000, &status));
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), !=, 0);
+
+	/* still on A, still the same process, still typing */
+	id = find_window(&a, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(kill(pid, 0), ==, 0);
+	g_assert_true(type_into(&a, id, "after\n"));
+	g_assert_true(file_contains(out, "after\n", 3000));
+
+	/* and a migration that can succeed, does */
+	g_assert_true(comp_start(&c));
+	cdisp = comp_display(&c);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", cdisp, NULL), ==, 0);
+	id = wait_window(&c, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_true(type_into(&c, id, "moved\n"));
+	g_assert_true(file_contains(out, "after\nmoved\n", 3000));
+
+	proc_free(&h);
+	proc_free(&c);
+	proc_free(&b);
+	proc_free(&a);
+}
+
+static void
+test_detached(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *status = NULL;
+	gint64 id;
+	gint pid;
+	gint i;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	g_assert_true(hop_start(&h, &a, NULL, NULL));
+	out = g_build_filename(h.dir, "out.txt", NULL);
+	g_assert_cmpint(wait_window(&a, "hop-test", NULL), >=, 0);
+	pid = client_pid(&h);
+
+	/* A goes away under the program */
+	stop(a.pid);
+	a.pid = 0;
+	for (i = 0; i < 60; i++) {
+		g_clear_pointer(&status, g_free);
+		if (hop_cli(&h, &status, "status", "t", NULL) == 0
+		    && strstr(status, "\"detached\"") != NULL)
+			break;
+		g_usleep(50000);
+	}
+	g_assert_nonnull(strstr(status, "\"detached\""));
+	g_assert_cmpint(kill(pid, 0), ==, 0);
+
+	/* and comes back on B */
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", bdisp, NULL), ==, 0);
+	id = wait_window(&b, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_true(type_into(&b, id, "back\n"));
+	g_assert_true(file_contains(out, "back\n", 3000));
+
+	proc_free(&h);
+	proc_free(&b);
+	proc_free(&a);
+}
+
+static void
+test_unreachable(void)
+{
+	Proc a = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *nowhere = NULL;
+	g_autofree gchar *out = NULL;
+	gint64 id;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(hop_start(&h, &a, NULL, NULL));
+	out = g_build_filename(h.dir, "out.txt", NULL);
+	id = wait_window(&a, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	nowhere = g_build_filename(h.dir, "no-such-display", NULL);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", nowhere, NULL), ==, 1);
+	g_assert_cmpint(find_window(&a, "hop-test", NULL), ==, id);
+	g_assert_true(type_into(&a, id, "here\n"));
+	g_assert_true(file_contains(out, "here\n", 3000));
+	proc_free(&h);
+	proc_free(&a);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	g_test_add_func("/hop/migrate", test_migrate);
+	g_test_add_func("/hop/animated", test_animated);
+	g_test_add_func("/hop/target-dies", test_target_dies);
+	g_test_add_func("/hop/detached", test_detached);
+	g_test_add_func("/hop/unreachable", test_unreachable);
+	return g_test_run();
+}

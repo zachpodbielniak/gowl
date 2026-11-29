@@ -1,0 +1,185 @@
+#+title: gowl-hop: moving a running program to another compositor
+#+description: The live-migrating Wayland proxy: what it does, how it rebuilds a program's windows on another compositor, its control socket, its limits.
+#+authors: Zach Podbielniak
+#+categories: gowl tools wayland
+#+created: 2026-11-29T00:00:00-05:00
+#+updated: 2026-11-29T00:00:00-05:00
+#+version: 0.1.0
+
+* What it is
+
+=gowl-hop= runs a Wayland program behind a proxy of its own, and can move that program's windows -- live, the same process with all of its state -- from one compositor to another.  A program started on a headless gowl that an agent drives can be moved onto your desktop when it is ready, and moved back; a program on a compositor that crashes can be moved somewhere else instead of dying with it.
+
+#+begin_src sh
+gowl-hop run --display wayland-1 --name editor -- gnome-text-editor
+gowl-hop list
+gowl-hop migrate editor --to wayland-0
+#+end_src
+
+It is one process per program (or per group of processes that share one socket), and it is a *shadow compositor*, not a byte forwarder: it is a Wayland server to the program and a Wayland client of the compositor the program is on, and it keeps enough of a record of every object the program made to make all of them again on a different compositor.
+
+It links no libgowl and works with any compositor that offers the protocols the program uses; gowl is simply the one it is tested against.
+
+* Using it
+
+** Commands
+
+| Command | What it does |
+|---------+--------------|
+| =gowl-hop run [-d A] [-n ID] [-c B]... [-o S] -- CMD...= | start =CMD= on =A= (default =$WAYLAND_DISPLAY=) behind an instance named =ID= (default: gowl-hop's pid) |
+| =gowl-hop list [--json]= | every instance of this user: id, program pid, state, windows, display, command |
+| =gowl-hop status ID= | one instance's full status, as JSON |
+| =gowl-hop migrate ID --to B [-T MS]= | move every connection of =ID= to =B=; fails, changing nothing, after =MS= milliseconds (5000) |
+| =gowl-hop --help= / =--license= / =--version= | |
+
+A display is a socket name, relative to =$XDG_RUNTIME_DIR=, or an absolute path.  =migrate= resolves a name against the *caller's* runtime directory before sending it, so an agent's desktop running with a private runtime directory is reached by its absolute socket path.
+
+=run= options:
+
+- =--compat B= (repeatable): offer the program only globals =B= has as well, at the lower version.  Use it when the program is meant to move to =B= later: a program that never saw a protocol cannot depend on it.
+- =--orphan-timeout S=: how long to keep a program whose compositor went away, waiting for a =migrate= (30 s; =0= gives up at once, =-1= waits for ever).
+- =--debug= (or =GOWL_HOP_DEBUG=1=): log to stderr.
+
+The program gets gowl-hop's socket as =WAYLAND_DISPLAY= (an absolute path), =GDK_BACKEND=wayland=, =QT_QPA_PLATFORM=wayland=, =GOWL_HOP_ID=, and *no* =DISPLAY=: an X11 program on the compositor's Xwayland could never move (see [[*X11 programs][X11 programs]]).
+
+gowl-hop exits when the program has exited and no connection to its socket is left (a launcher may fork the process that draws and exit), with the program's exit status.
+
+** The control socket
+
+=$XDG_RUNTIME_DIR/gowl-hop/ID.sock=, in a 0700 directory: whoever can reach it can move the program's windows.  It speaks gowl's own wire dialect ([[file:ipc.org::*The wire protocol][ipc.org]]): JSON-RPC 2.0, one value per line, =jsonrpc= optional, a request without =id= is a notification, named params, gowl's error codes.
+
+| Method         | Params                          | Result |
+|----------------+---------------------------------+--------|
+| =rpc.discover= |                                 | ={protocol: "gowl-hop", version, server, methods[]}= |
+| =rpc.ping=     |                                 | ="pong"= |
+| =hop.status=   |                                 | ={id, pid, child_pid, command, socket, display, state, migrations, last_error, clients[{pid, objects}], windows[{title, app_id, client_pid}]}= |
+| =hop.migrate=  | =to= (string), =timeout_ms?= (int) | ={from, to, ms}= |
+
+=state= is =attached=, =detached= (the compositor went away; waiting for a migration) or =migrating=.  A failed =hop.migrate= answers =-32002 refused= when the target cannot take the program (a missing global, an older version) and =-32000 failed= when it could not be reached, died, or did not answer in time; =error.message= says which.
+
+#+begin_src sh
+printf '%s\n' '{"id":1,"method":"hop.migrate","params":{"to":"/run/user/1000/wayland-0"}}' \
+  | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/gowl-hop/editor.sock
+#+end_src
+
+* How it works
+
+** One connection per connection
+
+Each connection the program opens to gowl-hop's socket (a =HopClient=) gets a connection of its own to the compositor (a =HopConn=).  Multiplexing them onto one would let a protocol error by one kill all of them and would mix their object ids and round trips.  The compositor sees gowl-hop's pid for every window: the program is a child of gowl-hop, so "descendants of" finds it.
+
+** Generic forwarding
+
+Nothing in gowl-hop is a C function per Wayland message.  Every object is a =HopObject= with a libwayland *dispatcher* on both ends: a request arrives as an argument array (=wl_resource_set_dispatcher=), is recorded, and goes upstream with =wl_proxy_marshal_array_flags=; an event arrives the same way (=wl_proxy_add_dispatcher=) and goes to the program with =wl_resource_post_event_array=.  Objects in arguments are translated (resource <-> HopObject <-> proxy), new ids create the object on the other side, file descriptors are owned and duplicated by libwayland as it sends them.
+
+What a message *means* comes from a table generated at build time.  =hop-gen= (=tools/gowl-hop/hop-gen.c=, GLib's =GMarkupParser=) reads the same protocol XML =wayland-scanner= does and writes, for every request and event: is it a destructor, does it create an object, does it carry fds or objects, and -- for a request named =set_X= or =unset_X= -- which *setter slot* it fills (=set_maximized= and =unset_maximized= share one).  =struct wl_interface= carries none of this.  Names mislead sometimes; =hop-policy.c= corrects them by name at startup (=set_minimized= is an action, =wl_region.add= accumulates, =wl_shm_pool.resize= is state, =wl_subsurface.set_desync= shares =set_sync='s slot, =wl_surface.offset= is a delta and never replayed).
+
+** wl_display is gowl-hop's own
+
+A round trip through a proxy must mean what it means without one: after =wl_display_roundtrip()= a program expects every event its earlier requests caused (=wl_shm='s formats, an output's modes).  So gowl-hop answers the program's =wl_display.sync= only when the *compositor* answers a sync gowl-hop sent after forwarding everything before it, and serves the registry itself, from its own list of globals.  The test client checks exactly this: it exits with status 3 if =wl_shm='s formats are not there after its second round trip.
+
+libwayland-server has no way to replace one request of the display, so gowl-hop takes over the client's display resource the moment the client exists.  The display resource's own destructor (which clears libwayland's pointer to it) is replaced with it; to keep the client's teardown from queueing =delete_id= through that pointer, gowl-hop destroys every other resource of the client in the client's destroy signal, before libwayland walks the object map.  The comment at the top of =hop-server.c= has the details.
+
+** The record
+
+For every object: how it was made -- its parent, the creating request and its arguments (objects in them held by reference, fds kept open), or the global it was bound from -- and the requests that set its state, in order: the last call per setter slot, every call of an accumulating request.  A log that grows past 4096 calls makes its object unmovable, and a migration says so.
+
+The hand-written part (=hop-hooks.c=) is what is more than setters:
+
+| Interface    | What is kept |
+|--------------+--------------|
+| =wl_surface= | the *committed* buffer (attach is pending until commit), frame callbacks still waiting, the outputs it is on, its role, the stacking of its subsurfaces in the order asked (=place_above=/=below= name siblings, so their order across subsurfaces matters) |
+| =wl_buffer=  | whether the program considers it busy: a release is forwarded only for a buffer the program handed over and has not had back |
+| =xdg_surface= | configure serials (below) |
+| =wl_pointer=, =wl_keyboard=, =wl_touch= | the focus, so the old compositor's focus can leave before the new one enters |
+| =xdg_popup=  | dismissed at a migration |
+| =wp_presentation_feedback= | discarded at a migration |
+| =xdg_activation_token_v1= | a committed token is answered (with an empty token) and not rebuilt |
+| =zwp_locked_pointer_v1=, =zwp_confined_pointer_v1= | a oneshot constraint that ended is not rebuilt (it would take the pointer again) |
+
+** Ghosts
+
+Some objects may be destroyed while what they made lives on: a =wl_shm_pool= after its buffers are made (most programs do exactly that), a =wl_region= after it was set, an =xdg_positioner= after its popup, a manager object after its products.  Their records stay alive while another record refers to them, and a migration makes them again as *ghosts* -- created on the new compositor, given their state, used to make what refers to them, and destroyed again before the swap.  The ghostable ones are listed in =hop-hooks.c= (=ghost_hooks=); every object made by binding a global is ghostable.
+
+One consequence worth knowing: a region is rebuilt with its *final* contents, so a program that changes a region after setting it as a surface's input or opaque region gets the later contents on the new compositor.  Programs do not do this in practice.
+
+** Configure serials
+
+The program never sees a compositor's configure serial: gowl-hop gives each configure a serial of its own and keeps the map (serial -> connection, upstream serial, acked).  An ack is translated; an ack of a serial from a connection that is gone, or of one the rebuild already acked, goes nowhere.  Without this, an ack of the old compositor's last configure, arriving after the move, is a protocol error on the new one and the program dies.
+
+Input serials (=enter=, =button=, =key=) pass through untouched: the compositors ignore stale ones, which is what the protocol asks.
+
+** A migration
+
+All or nothing, synchronous, under one deadline:
+
+1. *Build*, for each connection of the program:
+   1. connect to the target and read its globals;
+   2. check that it offers every global the program bound, at least at the version bound (=-32002 refused= otherwise);
+   3. make every live object again in creation order (=hop_materialize=): its parent first, every object its creation names, then the creation, then its recorded state -- ghosts made on demand;
+   4. the ordered part, which no generic pass knows: each toplevel's first commit (without a buffer), a wait for the target's first configure of each, the acks, the subsurface stacking, then each surface's buffer, a full damage, its waiting frame callbacks and a commit -- *children before parents*, so that synchronized subsurface state lands;
+   5. ghosts destroyed, and a round trip that proves the target accepted all of it.
+
+   While this runs nothing the program sends is read: its record cannot change under the rebuild.  Events the target sends meanwhile (keymaps, configures, enters, output and seat information) are *held*.
+
+2. *Swap*, only when every connection built:
+   1. what the old compositor would have said on its way out: keyboard and pointer leave, touch cancel, each surface leaves its outputs, popups get =popup_done=, presentation feedback is discarded, buffers no one holds any more are released, frame callbacks of surfaces that do not come along are answered;
+   2. proxies exchanged; the old outputs are removed as globals and the target's added (programs handle output hotplug already); stable globals whose version dropped are re-announced at the new version;
+   3. the held events are delivered, configures with gowl-hop serials already marked acked;
+   4. the old connection is closed, and the old compositor sees the program disconnect.
+
+If anything in the build fails -- the target dies, sends a protocol error, or misses the deadline -- every new connection is thrown away and the program stays exactly where it was, still drawing, still typed into.  That is tested by killing the target in the middle of a rebuild.
+
+The buffer a surface shows is attached on the target as it is.  If the old compositor had already released it (wlroots releases shm buffers as soon as it has copied them), the program may be drawing into it at that moment; the target's eventual release of it is then not forwarded, since the program already has it.  The configure that follows the move makes the program draw anyway.
+
+** Globals
+
+A program is offered only what is on the allow list *and* what the compositor has, at the lower of the two versions (and, with =--compat=, what those compositors have too):
+
+- =wl_compositor=, =wl_subcompositor=, =wl_shm=, =wl_seat=, =wl_output=
+- =xdg_wm_base=, =zxdg_decoration_manager_v1=, =zxdg_output_manager_v1=
+- =wp_viewporter=, =wp_fractional_scale_manager_v1=, =wp_single_pixel_buffer_manager_v1=, =wp_presentation=
+- =wp_cursor_shape_manager_v1=, =zwp_relative_pointer_manager_v1=, =zwp_pointer_constraints_v1=
+- =xdg_activation_v1=, =wp_content_type_manager_v1=, =wp_tearing_control_manager_v1=, =zwp_idle_inhibit_manager_v1=
+
+=wl_output= belongs to one compositor and does not move; everything else on the list is *stable*: the program's object is rebuilt on the target.  The =wl_seat= global stays the same one; the target's keymap is sent, then its enters.
+
+Some interfaces are *never* offered, whatever the allow list says, because a program behind gowl-hop must not use them at all: reading other windows (=wlr-screencopy=, =wlr-export-dmabuf=, =ext-image-copy-capture=), other programs' clipboards (=wlr-data-control=, =ext-data-control=), synthesizing input (virtual pointer and keyboard, input-method, gowl's input-capture), taking the session (=ext-session-lock=), changing outputs (gamma, output management, output power), seeing other windows (=wlr-foreign-toplevel=, =ext-foreign-toplevel-list=, =ext-workspace=) and placing itself above them (=wlr-layer-shell=).
+
+** Detached
+
+When the compositor a program is on goes away, gowl-hop does not take the program with it: every connection is *detached*.  The records are kept, the program's requests keep being recorded (nothing is forwarded; its round trips are answered at once), the old outputs leave, and =hop.status= says =detached=.  A =migrate= to any compositor rebuilds everything from the records exactly as a normal migration does -- nothing in a rebuild reads the old compositor.  After =--orphan-timeout= without one, gowl-hop disconnects the program, as the compositor's exit would have.
+
+* Phases
+
+| Phase | What | State |
+|-------+------+-------|
+| 1 | the core of an shm client: the globals above, popups, subsurfaces, frame callbacks, focus, outputs | done, tested end to end |
+| 2 | GPU buffers: =linux-dmabuf= v5 with feedback, =linux-drm-syncobj= | not yet |
+| 3 | clipboard, drag and drop, text input | not yet |
+| 4 | X11 programs through =xwayland-satellite= | not yet |
+
+** X11 programs
+
+gowl's own Xwayland cannot move: its windows are the compositor's.  The plan is to run =xwayland-satellite= as the hopped client -- an X server that is itself an ordinary Wayland client -- so a whole X11 program group moves as one unit.
+
+* Limits
+
+- Popups are dismissed at a migration rather than rebuilt: a grab cannot move (its serial is the old compositor's), and a menu reopening on its own would be stranger than a closed one.
+- An activation token committed before a migration is answered with an empty token, which the target ignores.
+- The window opens on the target where the target puts new windows; nothing of its old placement moves (a compositor's placement is its own).
+- The program's windows belong to gowl-hop's pid as far as the compositor can tell.
+
+* Building and testing
+
+Built and installed with gowl (=make=, =make install=); the rules are in =tools/gowl-hop/hop.mk=, the tool's own build in =tools/gowl-hop/Makefile=.  Build dependencies, as Fedora packages: =glib2-devel=, =json-glib-devel=, =wayland-devel=, =wayland-protocols-devel=, =libxkbcommon-devel= and =cairo-devel= (the test client and the test), all already gowl's.
+
+=tests/test-hop.c= runs two *private* headless gowls (=WLR_BACKENDS=headless=, each with its own =XDG_RUNTIME_DIR=, so neither can touch a live session), gowl-hop in a third directory, and =tests/hop-test-client.c= behind it, each as a separate process:
+
+- =/hop/migrate=: on A and typed into; moved to B; the same pid, mapped on B with its colour, nothing left on A, typing reaches the same process, =list= shows it;
+- =/hop/animated=: frame callbacks keep coming after the move, and a subsurface is rebuilt where it was; then back to A;
+- =/hop/target-dies=: B is killed in the middle of the rebuild (=GOWL_HOP_TEST_STALL_MS= holds the rebuild open); the migration fails, the program is still on A and still typed into, and a later migration succeeds;
+- =/hop/detached=: A dies; the program waits, detached, and a migration to B brings it back;
+- =/hop/unreachable=: a target that is not there is refused and nothing moves.
+
+=GOWL_HOP_TEST_KEEP=1= keeps the runtime directories (logs included) for a failed run.

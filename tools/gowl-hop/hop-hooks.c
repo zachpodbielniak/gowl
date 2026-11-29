@@ -1,0 +1,1340 @@
+/*
+ * gowl-hop - live-migrating Wayland proxy
+ * Copyright (C) 2026  Zach Podbielniak
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*
+ * hop-hooks.c - the interfaces whose state is more than their setters.
+ *
+ * The generic record (creation + last setter calls) rebuilds most
+ * objects.  What it cannot rebuild, and what this file keeps:
+ *
+ *   wl_surface   the COMMITTED buffer (attach is pending state, applied
+ *                at commit), the frame callbacks waiting for done, the
+ *                outputs it is on, its role, the stacking of its
+ *                subsurfaces (place_above/below name siblings, so their
+ *                order across subsurfaces matters)
+ *   wl_buffer    whether the APPLICATION thinks it is busy: a release is
+ *                forwarded only for a buffer the application handed
+ *                over and has not had back, so the release the new
+ *                compositor sends for a buffer the rebuild attached is
+ *                not a second one
+ *   xdg_surface  configure serials: the application sees gowl-hop's own
+ *                serials, each mapped to (connection, upstream serial),
+ *                so an ack of an old compositor's configure is dropped
+ *                rather than sent to the new one as a protocol error
+ *   input        keyboard/pointer/touch focus, so the old compositor's
+ *                focus can be left before the new one enters
+ *   popups       dismissed at a migration (popup_done): a grab cannot
+ *                move, and a menu reopening on its own would be stranger
+ *   one-shots    presentation feedback (discarded), activation tokens
+ *                (answered), oneshot pointer constraints that ended
+ *
+ * And the order a rebuild must follow, which no generic pass knows:
+ * an xdg surface's first commit has no buffer; the buffer may only
+ * follow the compositor's first configure, acked; subsurfaces commit
+ * before their parents so that synchronized state is applied.
+ */
+
+#include "hop.h"
+
+#include <string.h>
+
+/* resolved by name at install time, so no header supplies a number */
+typedef struct {
+	gint surface_attach;
+	gint surface_frame;
+	gint surface_commit;
+	gint surface_damage;
+	gint surface_damage_buffer;
+	gint surface_enter;
+	gint surface_leave;
+	gint buffer_release;
+	gint callback_done;
+	gint wm_base_get_xdg_surface;
+	gint xdg_surface_get_toplevel;
+	gint xdg_surface_get_popup;
+	gint xdg_surface_ack_configure;
+	gint xdg_surface_configure;
+	gint popup_done;
+	gint subcompositor_get_subsurface;
+	gint subsurface_place_above;
+	gint subsurface_place_below;
+	gint pointer_enter;
+	gint pointer_leave;
+	gint pointer_frame;
+	gint keyboard_enter;
+	gint keyboard_leave;
+	gint touch_down;
+	gint touch_up;
+	gint touch_cancel;
+	gint feedback_discarded;
+	gint token_commit;
+	gint token_done;
+	gint locked_unlocked;
+	gint confined_unconfined;
+	gint toplevel_set_title;
+	gint toplevel_set_app_id;
+} HopOps;
+
+static HopOps ops;
+
+static HopIface *if_surface;
+static HopIface *if_buffer;
+static HopIface *if_callback;
+static HopIface *if_xdg_surface;
+static HopIface *if_xdg_toplevel;
+static HopIface *if_xdg_popup;
+static HopIface *if_subsurface;
+static HopIface *if_pointer;
+static HopIface *if_keyboard;
+static HopIface *if_touch;
+static HopIface *if_feedback;
+static HopIface *if_token;
+static HopIface *if_locked;
+static HopIface *if_confined;
+
+typedef enum {
+	ROLE_NONE = 0,
+	ROLE_TOPLEVEL,
+	ROLE_POPUP,
+	ROLE_SUBSURFACE
+} HopRole;
+
+/* one place_above/place_below, kept on the parent surface */
+typedef struct {
+	HopObject *sub;       /* the wl_subsurface (ref) */
+	HopObject *sibling;   /* the surface named (ref) */
+	guint      opcode;
+} HopStackOp;
+
+#define HOP_MAX_STACK_OPS (256)
+
+typedef struct {
+	HopObject *buffer;          /* committed (ref) */
+	HopObject *pending;         /* attached, not committed (ref) */
+	gboolean   pending_set;
+	GList     *frames;          /* wl_callback HopObject* (ref) */
+	GList     *outputs;         /* wl_output HopObject* (ref) */
+	HopRole    role;
+	HopObject *role_obj;        /* the xdg_surface or wl_subsurface */
+	HopObject *sub_parent;      /* subsurface: the parent surface (ref) */
+	GQueue     stack;           /* HopStackOp* */
+} HopSurface;
+
+typedef struct {
+	gboolean busy;              /* the application has not had it back */
+	gboolean on_next;           /* the rebuild attached it */
+} HopBuffer;
+
+typedef struct {
+	guint32 hop;
+	guint32 up;
+	guint   gen;
+	gboolean acked;
+} HopSerial;
+
+typedef struct {
+	HopObject *surface;         /* the wl_surface (ref) */
+	HopRole    role;
+	HopObject *role_obj;
+	GQueue     serials;         /* HopSerial* */
+	gboolean   next_configured;
+	guint32    next_serial;
+	guint32    next_acked;      /* acked by the rebuild on the new conn */
+	gboolean   has_next_acked;
+	guint      next_gen;        /* client->conn_gen the swap will set */
+} HopXdgSurface;
+
+typedef struct {
+	HopObject *focus;           /* the surface with the focus (ref) */
+	guint      touches;         /* touch points down */
+} HopFocus;
+
+typedef struct {
+	gboolean committed;
+	gboolean done;
+	gboolean defunct;           /* oneshot constraint that ended */
+} HopFlags;
+
+/* ---------------------------------------------------------------- */
+
+static HopSurface *
+surface_of(
+	HopObject *obj
+){
+	if (obj == NULL || obj->info != if_surface)
+		return NULL;
+	return (HopSurface *)hop_object_hook_data(obj, sizeof(HopSurface));
+}
+
+/* for an object known to be a wl_surface: never NULL */
+static HopSurface *
+surface_data(
+	HopObject *obj
+){
+	return (HopSurface *)hop_object_hook_data(obj, sizeof(HopSurface));
+}
+
+static void
+set_ref(
+	HopObject **slot,
+	HopObject  *obj
+){
+	g_return_if_fail(slot != NULL);
+	if (*slot == obj)
+		return;
+	if (obj != NULL)
+		hop_object_ref(obj);
+	if (*slot != NULL)
+		hop_object_unref(*slot);
+	*slot = obj;
+}
+
+static void
+stack_op_free(
+	gpointer data
+){
+	HopStackOp *op;
+
+	op = (HopStackOp *)data;
+	hop_object_unref(op->sub);
+	hop_object_unref(op->sibling);
+	g_free(op);
+}
+
+/*
+ * surface_after_request:
+ *
+ * attach is pending until commit; at commit the buffer becomes the
+ * one shown, and busy as far as the application knows.
+ */
+static void
+surface_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopSurface *s;
+
+	s = surface_data(obj);
+	if ((gint)opcode == ops.surface_attach) {
+		set_ref(&s->pending, args->obj[0]);
+		s->pending_set = TRUE;
+	} else if ((gint)opcode == ops.surface_frame && child != NULL) {
+		s->frames = g_list_append(s->frames, hop_object_ref(child));
+	} else if ((gint)opcode == ops.surface_commit && s->pending_set) {
+		set_ref(&s->buffer, s->pending);
+		set_ref(&s->pending, NULL);
+		s->pending_set = FALSE;
+		if (s->buffer != NULL && s->buffer->info == if_buffer) {
+			HopBuffer *b;
+
+			b = (HopBuffer *)hop_object_hook_data(s->buffer, sizeof(HopBuffer));
+			b->busy = TRUE;
+		}
+	}
+}
+
+static gboolean
+surface_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopSurface *s;
+	HopObject *out;
+
+	s = surface_data(obj);
+	out = args->obj[0];
+	if (out == NULL)
+		return TRUE;
+	if ((gint)opcode == ops.surface_enter) {
+		if (g_list_find(s->outputs, out) == NULL)
+			s->outputs = g_list_append(s->outputs, hop_object_ref(out));
+	} else if ((gint)opcode == ops.surface_leave) {
+		GList *l;
+
+		l = g_list_find(s->outputs, out);
+		if (l != NULL) {
+			s->outputs = g_list_delete_link(s->outputs, l);
+			hop_object_unref(out);
+		}
+	}
+	return TRUE;
+}
+
+/*
+ * surface_destroyed:
+ *
+ * Drops every reference the surface's state holds, so a destroyed
+ * surface does not keep buffers, callbacks or siblings alive.
+ */
+static void
+surface_destroyed(
+	HopObject *obj
+){
+	HopSurface *s;
+
+	s = surface_data(obj);
+	set_ref(&s->buffer, NULL);
+	set_ref(&s->pending, NULL);
+	set_ref(&s->sub_parent, NULL);
+	g_list_free_full(s->frames, (GDestroyNotify)hop_object_unref);
+	s->frames = NULL;
+	g_list_free_full(s->outputs, (GDestroyNotify)hop_object_unref);
+	s->outputs = NULL;
+	g_queue_clear_full(&s->stack, stack_op_free);
+	s->role_obj = NULL;
+}
+
+static const HopHooks surface_hooks = {
+	NULL, surface_after_request, surface_event, NULL,
+	surface_destroyed, NULL, FALSE, FALSE
+};
+
+/* ---------------------------------------------------------------- */
+
+/*
+ * callback_destroyed:
+ *
+ * A frame callback that fired (or that the application dropped) is no
+ * longer one the surface waits for.
+ */
+static void
+callback_destroyed(
+	HopObject *obj
+){
+	HopSurface *s;
+	GList *l;
+
+	s = surface_of(obj->parent);
+	if (s == NULL)
+		return;
+	l = g_list_find(s->frames, obj);
+	if (l != NULL) {
+		s->frames = g_list_delete_link(s->frames, l);
+		hop_object_unref(obj);
+	}
+}
+
+static const HopHooks callback_hooks = {
+	NULL, NULL, NULL, NULL, callback_destroyed, NULL, FALSE, TRUE
+};
+
+/* ---------------------------------------------------------------- */
+
+static gboolean
+buffer_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopBuffer *b;
+
+	(void)args;
+	if ((gint)opcode != ops.buffer_release)
+		return TRUE;
+	b = (HopBuffer *)hop_object_hook_data(obj, sizeof(HopBuffer));
+	if (!b->busy)
+		return FALSE;
+	b->busy = FALSE;
+	return TRUE;
+}
+
+static const HopHooks buffer_hooks = {
+	NULL, NULL, buffer_event, NULL, NULL, NULL, FALSE, FALSE
+};
+
+/* pools, regions and positioners are copied into what they make */
+static const HopHooks ghost_hooks = {
+	NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE
+};
+
+/* ---------------------------------------------------------------- */
+
+/* for an object known to be an xdg_surface: never NULL */
+static HopXdgSurface *
+xdg_data(
+	HopObject *obj
+){
+	return (HopXdgSurface *)hop_object_hook_data(obj, sizeof(HopXdgSurface));
+}
+
+/*
+ * wm_base_after_request:
+ *
+ * get_xdg_surface ties an xdg_surface to its wl_surface.
+ */
+static void
+wm_base_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopXdgSurface *x;
+
+	(void)obj;
+	if ((gint)opcode != ops.wm_base_get_xdg_surface || child == NULL)
+		return;
+	x = xdg_data(child);
+	set_ref(&x->surface, args->obj[1]);
+}
+
+static const HopHooks wm_base_hooks = {
+	NULL, wm_base_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE
+};
+
+/*
+ * xdg_surface_request:
+ *
+ * ack_configure carries a gowl-hop serial: translated to the upstream's,
+ * or dropped when it belongs to a connection that is gone or was already
+ * acked by a rebuild.
+ */
+static gboolean
+xdg_surface_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopXdgSurface *x;
+	HopSerial *hit;
+	GList *l;
+
+	if ((gint)opcode != ops.xdg_surface_ack_configure)
+		return TRUE;
+	x = xdg_data(obj);
+	hit = NULL;
+	for (l = x->serials.head; l != NULL; l = l->next) {
+		HopSerial *e;
+
+		e = (HopSerial *)l->data;
+		if (e->hop == args->v[0].u) {
+			hit = e;
+			break;
+		}
+	}
+	if (hit == NULL) {
+		hop_log("ack of unknown serial %u dropped\n", args->v[0].u);
+		return FALSE;
+	}
+	/* everything up to the acked one is settled */
+	while (x->serials.head != NULL && x->serials.head->data != hit)
+		g_free(g_queue_pop_head(&x->serials));
+	if (hit->gen != obj->client->conn_gen || hit->acked)
+		return FALSE;
+	hit->acked = TRUE;
+	args->v[0].u = hit->up;
+	return TRUE;
+}
+
+static void
+xdg_surface_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopXdgSurface *x;
+	HopSurface *s;
+
+	(void)args;
+	if (child == NULL)
+		return;
+	x = xdg_data(obj);
+	if ((gint)opcode == ops.xdg_surface_get_toplevel)
+		x->role = ROLE_TOPLEVEL;
+	else if ((gint)opcode == ops.xdg_surface_get_popup)
+		x->role = ROLE_POPUP;
+	else
+		return;
+	x->role_obj = child;
+	s = surface_of(x->surface);
+	if (s != NULL) {
+		s->role = x->role;
+		s->role_obj = obj;
+	}
+}
+
+/*
+ * xdg_surface_event:
+ *
+ * A configure gets a serial of gowl-hop's own.  One the rebuild already
+ * acked on this connection is recorded as acked, so the application's
+ * ack of it goes nowhere.
+ */
+static gboolean
+xdg_surface_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopXdgSurface *x;
+	HopSerial *e;
+
+	if ((gint)opcode != ops.xdg_surface_configure)
+		return TRUE;
+	x = xdg_data(obj);
+	e = g_new0(HopSerial, 1);
+	e->hop = hop_client_next_serial(obj->client);
+	e->up = args->v[0].u;
+	e->gen = obj->client->conn_gen;
+	e->acked = x->has_next_acked && x->next_gen == e->gen
+	           && e->up <= x->next_acked;
+	g_queue_push_tail(&x->serials, e);
+	/* an application that never acks must not grow this forever */
+	while (x->serials.length > 64)
+		g_free(g_queue_pop_head(&x->serials));
+	args->v[0].u = e->hop;
+	return TRUE;
+}
+
+static void
+xdg_surface_held_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopXdgSurface *x;
+
+	if ((gint)opcode != ops.xdg_surface_configure)
+		return;
+	x = xdg_data(obj);
+	x->next_configured = TRUE;
+	x->next_serial = args->v[0].u;
+}
+
+static void
+xdg_surface_destroyed(
+	HopObject *obj
+){
+	HopXdgSurface *x;
+	HopSurface *s;
+
+	x = xdg_data(obj);
+	s = surface_of(x->surface);
+	if (s != NULL && s->role_obj == obj) {
+		s->role_obj = NULL;
+		if (s->role == ROLE_POPUP)
+			s->role = ROLE_NONE;
+	}
+	set_ref(&x->surface, NULL);
+	g_queue_clear_full(&x->serials, g_free);
+	x->role_obj = NULL;
+}
+
+static const HopHooks xdg_surface_hooks = {
+	xdg_surface_request, xdg_surface_after_request, xdg_surface_event,
+	xdg_surface_held_event, xdg_surface_destroyed, NULL, FALSE, FALSE
+};
+
+/* ---------------------------------------------------------------- */
+
+/* popups are dismissed at a migration, never rebuilt */
+static const HopHooks popup_hooks = {
+	NULL, NULL, NULL, NULL, NULL, NULL, FALSE, TRUE
+};
+
+/* ---------------------------------------------------------------- */
+
+/*
+ * subcompositor_after_request:
+ *
+ * get_subsurface gives the surface its role and its parent.
+ */
+static void
+subcompositor_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopSurface *s;
+
+	(void)obj;
+	if ((gint)opcode != ops.subcompositor_get_subsurface || child == NULL)
+		return;
+	s = surface_of(args->obj[1]);
+	if (s == NULL)
+		return;
+	s->role = ROLE_SUBSURFACE;
+	s->role_obj = child;
+	set_ref(&s->sub_parent, args->obj[2]);
+}
+
+static const HopHooks subcompositor_hooks = {
+	NULL, subcompositor_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE
+};
+
+/*
+ * subsurface_parent:
+ * @sub: a wl_subsurface
+ *
+ * Returns: (transfer none) (nullable): the parent surface's state.
+ */
+static HopSurface *
+subsurface_parent(
+	HopObject *sub
+){
+	if (sub->create_args == NULL || sub->create_args->n < 3)
+		return NULL;
+	return surface_of(sub->create_args->obj[2]);
+}
+
+static void
+subsurface_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopSurface *p;
+	HopStackOp *op;
+
+	(void)child;
+	if ((gint)opcode != ops.subsurface_place_above
+	    && (gint)opcode != ops.subsurface_place_below)
+		return;
+	p = subsurface_parent(obj);
+	if (p == NULL || args->obj[0] == NULL)
+		return;
+	op = g_new0(HopStackOp, 1);
+	op->sub = hop_object_ref(obj);
+	op->sibling = hop_object_ref(args->obj[0]);
+	op->opcode = opcode;
+	g_queue_push_tail(&p->stack, op);
+	while (p->stack.length > HOP_MAX_STACK_OPS)
+		stack_op_free(g_queue_pop_head(&p->stack));
+}
+
+/*
+ * subsurface_destroyed:
+ *
+ * Its stacking ops leave the parent (which also breaks the reference
+ * cycle parent -> op -> subsurface -> parent).
+ */
+static void
+subsurface_destroyed(
+	HopObject *obj
+){
+	HopSurface *p;
+	HopSurface *s;
+	GList *l;
+	GList *next;
+
+	p = subsurface_parent(obj);
+	if (p != NULL) {
+		for (l = p->stack.head; l != NULL; l = next) {
+			HopStackOp *op;
+
+			next = l->next;
+			op = (HopStackOp *)l->data;
+			if (op->sub == obj) {
+				g_queue_delete_link(&p->stack, l);
+				stack_op_free(op);
+			}
+		}
+	}
+	if (obj->create_args != NULL && obj->create_args->n >= 2) {
+		s = surface_of(obj->create_args->obj[1]);
+		if (s != NULL && s->role_obj == obj) {
+			s->role_obj = NULL;
+			set_ref(&s->sub_parent, NULL);
+		}
+	}
+}
+
+static const HopHooks subsurface_hooks = {
+	NULL, subsurface_after_request, NULL, NULL, subsurface_destroyed, NULL,
+	FALSE, FALSE
+};
+
+/* ---------------------------------------------------------------- */
+
+static HopFocus *
+focus_of(
+	HopObject *obj
+){
+	return (HopFocus *)hop_object_hook_data(obj, sizeof(HopFocus));
+}
+
+static gboolean
+pointer_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	if ((gint)opcode == ops.pointer_enter)
+		set_ref(&focus_of(obj)->focus, args->obj[1]);
+	else if ((gint)opcode == ops.pointer_leave)
+		set_ref(&focus_of(obj)->focus, NULL);
+	return TRUE;
+}
+
+static gboolean
+keyboard_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	if ((gint)opcode == ops.keyboard_enter)
+		set_ref(&focus_of(obj)->focus, args->obj[1]);
+	else if ((gint)opcode == ops.keyboard_leave)
+		set_ref(&focus_of(obj)->focus, NULL);
+	return TRUE;
+}
+
+static gboolean
+touch_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopFocus *f;
+
+	f = focus_of(obj);
+	if ((gint)opcode == ops.touch_down) {
+		f->touches++;
+		set_ref(&f->focus, args->obj[2]);
+	} else if ((gint)opcode == ops.touch_up && f->touches > 0) {
+		f->touches--;
+	} else if ((gint)opcode == ops.touch_cancel) {
+		f->touches = 0;
+	}
+	return TRUE;
+}
+
+static void
+focus_destroyed(
+	HopObject *obj
+){
+	set_ref(&focus_of(obj)->focus, NULL);
+}
+
+static const HopHooks pointer_hooks = {
+	NULL, NULL, pointer_event, NULL, focus_destroyed, NULL, FALSE, FALSE
+};
+static const HopHooks keyboard_hooks = {
+	NULL, NULL, keyboard_event, NULL, focus_destroyed, NULL, FALSE, FALSE
+};
+static const HopHooks touch_hooks = {
+	NULL, NULL, touch_event, NULL, focus_destroyed, NULL, FALSE, FALSE
+};
+
+/* ---------------------------------------------------------------- */
+
+static HopFlags *
+flags_of(
+	HopObject *obj
+){
+	return (HopFlags *)hop_object_hook_data(obj, sizeof(HopFlags));
+}
+
+/* presentation feedback belongs to one compositor's frames */
+static const HopHooks feedback_hooks = {
+	NULL, NULL, NULL, NULL, NULL, NULL, FALSE, TRUE
+};
+
+static void
+token_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	(void)args;
+	(void)child;
+	if ((gint)opcode == ops.token_commit)
+		flags_of(obj)->committed = TRUE;
+}
+
+static gboolean
+token_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	(void)args;
+	if ((gint)opcode == ops.token_done)
+		flags_of(obj)->done = TRUE;
+	return TRUE;
+}
+
+static const HopHooks token_hooks = {
+	NULL, token_after_request, token_event, NULL, NULL, NULL, FALSE, FALSE
+};
+
+/*
+ * constraint_event:
+ *
+ * A oneshot lock or confinement that ended is defunct for good: built
+ * again on another compositor it would take the pointer again.
+ */
+static gboolean
+constraint_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	gboolean ended;
+
+	(void)args;
+	ended = (obj->info == if_locked && (gint)opcode == ops.locked_unlocked)
+	        || (obj->info == if_confined
+	            && (gint)opcode == ops.confined_unconfined);
+	/* lock_pointer/confine_pointer: (id, surface, pointer, region, lifetime) */
+	if (ended && obj->create_args != NULL && obj->create_args->n >= 5
+	    && obj->create_args->v[4].u == 1)
+		flags_of(obj)->defunct = TRUE;
+	return TRUE;
+}
+
+static const HopHooks constraint_hooks = {
+	NULL, NULL, constraint_event, NULL, NULL, NULL, FALSE, FALSE
+};
+
+/* ---------------------------------------------------------------- */
+
+/*
+ * op_of:
+ * @info: (nullable): an interface
+ * @name: a message
+ * @request: a request (TRUE) or an event
+ *
+ * Returns: the opcode; aborts when the table lacks it, which means
+ *   gowl-hop was built against protocol XML it does not understand.
+ */
+static gint
+op_of(
+	HopIface    *info,
+	const gchar *name,
+	gboolean     request
+){
+	HopMsgInfo *msgs;
+	guint n;
+	guint i;
+
+	if (info == NULL)
+		g_error("gowl-hop: protocol table lacks the interface for %s", name);
+	msgs = request ? info->requests : info->events;
+	n = request ? info->n_requests : info->n_events;
+	for (i = 0; i < n; i++) {
+		if (strcmp(msgs[i].name, name) == 0)
+			return (gint)i;
+	}
+	g_error("gowl-hop: %s has no %s %s", info->name,
+	        request ? "request" : "event", name);
+	return -1;
+}
+
+static HopIface *
+must(
+	const gchar *name
+){
+	HopIface *info;
+
+	info = hop_iface_by_name(name);
+	if (info == NULL)
+		g_error("gowl-hop: protocol table lacks %s", name);
+	return info;
+}
+
+static void
+set_hooks(
+	const gchar    *name,
+	const HopHooks *hooks
+){
+	HopIface *info;
+
+	info = hop_iface_by_name(name);
+	if (info != NULL)
+		info->hooks = hooks;
+}
+
+/**
+ * hop_hooks_install:
+ *
+ * Resolves the opcodes this file uses and installs the hooks.
+ */
+void
+hop_hooks_install(void)
+{
+	static gboolean done = FALSE;
+	HopIface *wm_base;
+	HopIface *subcomp;
+
+	if (done)
+		return;
+	done = TRUE;
+
+	if_surface = must("wl_surface");
+	if_buffer = must("wl_buffer");
+	if_callback = must("wl_callback");
+	if_xdg_surface = must("xdg_surface");
+	if_xdg_toplevel = must("xdg_toplevel");
+	if_xdg_popup = must("xdg_popup");
+	if_subsurface = must("wl_subsurface");
+	if_pointer = must("wl_pointer");
+	if_keyboard = must("wl_keyboard");
+	if_touch = must("wl_touch");
+	if_feedback = must("wp_presentation_feedback");
+	if_token = must("xdg_activation_token_v1");
+	if_locked = must("zwp_locked_pointer_v1");
+	if_confined = must("zwp_confined_pointer_v1");
+	wm_base = must("xdg_wm_base");
+	subcomp = must("wl_subcompositor");
+
+	ops.surface_attach = op_of(if_surface, "attach", TRUE);
+	ops.surface_frame = op_of(if_surface, "frame", TRUE);
+	ops.surface_commit = op_of(if_surface, "commit", TRUE);
+	ops.surface_damage = op_of(if_surface, "damage", TRUE);
+	ops.surface_damage_buffer = op_of(if_surface, "damage_buffer", TRUE);
+	ops.surface_enter = op_of(if_surface, "enter", FALSE);
+	ops.surface_leave = op_of(if_surface, "leave", FALSE);
+	ops.buffer_release = op_of(if_buffer, "release", FALSE);
+	ops.callback_done = op_of(if_callback, "done", FALSE);
+	ops.wm_base_get_xdg_surface = op_of(wm_base, "get_xdg_surface", TRUE);
+	ops.xdg_surface_get_toplevel = op_of(if_xdg_surface, "get_toplevel", TRUE);
+	ops.xdg_surface_get_popup = op_of(if_xdg_surface, "get_popup", TRUE);
+	ops.xdg_surface_ack_configure = op_of(if_xdg_surface, "ack_configure", TRUE);
+	ops.xdg_surface_configure = op_of(if_xdg_surface, "configure", FALSE);
+	ops.popup_done = op_of(if_xdg_popup, "popup_done", FALSE);
+	ops.subcompositor_get_subsurface = op_of(subcomp, "get_subsurface", TRUE);
+	ops.subsurface_place_above = op_of(if_subsurface, "place_above", TRUE);
+	ops.subsurface_place_below = op_of(if_subsurface, "place_below", TRUE);
+	ops.pointer_enter = op_of(if_pointer, "enter", FALSE);
+	ops.pointer_leave = op_of(if_pointer, "leave", FALSE);
+	ops.pointer_frame = op_of(if_pointer, "frame", FALSE);
+	ops.keyboard_enter = op_of(if_keyboard, "enter", FALSE);
+	ops.keyboard_leave = op_of(if_keyboard, "leave", FALSE);
+	ops.touch_down = op_of(if_touch, "down", FALSE);
+	ops.touch_up = op_of(if_touch, "up", FALSE);
+	ops.touch_cancel = op_of(if_touch, "cancel", FALSE);
+	ops.feedback_discarded = op_of(if_feedback, "discarded", FALSE);
+	ops.token_commit = op_of(if_token, "commit", TRUE);
+	ops.token_done = op_of(if_token, "done", FALSE);
+	ops.locked_unlocked = op_of(if_locked, "unlocked", FALSE);
+	ops.confined_unconfined = op_of(if_confined, "unconfined", FALSE);
+	ops.toplevel_set_title = op_of(if_xdg_toplevel, "set_title", TRUE);
+	ops.toplevel_set_app_id = op_of(if_xdg_toplevel, "set_app_id", TRUE);
+
+	set_hooks("wl_surface", &surface_hooks);
+	set_hooks("wl_callback", &callback_hooks);
+	set_hooks("wl_buffer", &buffer_hooks);
+	set_hooks("wl_shm_pool", &ghost_hooks);
+	set_hooks("wl_region", &ghost_hooks);
+	set_hooks("xdg_positioner", &ghost_hooks);
+	set_hooks("xdg_wm_base", &wm_base_hooks);
+	set_hooks("xdg_surface", &xdg_surface_hooks);
+	set_hooks("xdg_popup", &popup_hooks);
+	set_hooks("wl_subcompositor", &subcompositor_hooks);
+	set_hooks("wl_subsurface", &subsurface_hooks);
+	set_hooks("wl_pointer", &pointer_hooks);
+	set_hooks("wl_keyboard", &keyboard_hooks);
+	set_hooks("wl_touch", &touch_hooks);
+	set_hooks("wp_presentation_feedback", &feedback_hooks);
+	set_hooks("xdg_activation_token_v1", &token_hooks);
+	set_hooks("zwp_locked_pointer_v1", &constraint_hooks);
+	set_hooks("zwp_confined_pointer_v1", &constraint_hooks);
+}
+
+/**
+ * hop_hooks_skip_rebuild:
+ * @obj: an object
+ *
+ * Returns: TRUE when the generic rebuild must leave @obj alone: the
+ *   hooks rebuild it (frame callbacks), or it must not come back
+ *   (popups, presentation feedback, a committed activation token, a
+ *   oneshot constraint that ended).
+ */
+gboolean
+hop_hooks_skip_rebuild(
+	HopObject *obj
+){
+	const HopHooks *h;
+
+	h = obj->info->hooks;
+	if (h != NULL && h->custom_rebuild)
+		return TRUE;
+	if (obj->info == if_token && flags_of(obj)->committed)
+		return TRUE;
+	if ((obj->info == if_locked || obj->info == if_confined)
+	    && flags_of(obj)->defunct)
+		return TRUE;
+	return FALSE;
+}
+
+/* ---------------------------------------------------------------- */
+
+static gint
+surface_depth(
+	HopObject *obj
+){
+	HopSurface *s;
+	gint depth;
+
+	depth = 0;
+	s = surface_of(obj);
+	while (s != NULL && s->role == ROLE_SUBSURFACE && s->sub_parent != NULL
+	       && depth < 64) {
+		depth++;
+		s = surface_of(s->sub_parent);
+	}
+	return depth;
+}
+
+static gint
+deeper_first(
+	gconstpointer a,
+	gconstpointer b
+){
+	return surface_depth((HopObject *)b) - surface_depth((HopObject *)a);
+}
+
+static gboolean
+all_configured(
+	gpointer data
+){
+	GList *l;
+
+	for (l = (GList *)data; l != NULL; l = l->next) {
+		if (!xdg_data((HopObject *)l->data)->next_configured)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/**
+ * hop_hooks_rebuild:
+ * @client: a client
+ * @conn: the connection being built
+ * @mig: the migration
+ * @deadline: monotonic time (µs)
+ * @error: return location for an error
+ *
+ * After the generic pass made every object on @conn: the first commit
+ * of each toplevel (no buffer), the wait for its first configure, the
+ * ack, the stacking of subsurfaces, and then each surface's committed
+ * buffer and frame callbacks, children before parents.
+ *
+ * Returns: TRUE when every toplevel was configured in time.
+ */
+gboolean
+hop_hooks_rebuild(
+	HopClient    *client,
+	HopConn      *conn,
+	HopMigration *mig,
+	gint64        deadline,
+	GError      **error
+){
+	GList *toplevels;
+	GList *surfaces;
+	GList *l;
+	gboolean ok;
+
+	/* 1. every toplevel's initial commit, then its first configure */
+	toplevels = NULL;
+	surfaces = NULL;
+	for (l = client->objects.head; l != NULL; l = l->next) {
+		HopObject *obj;
+
+		obj = (HopObject *)l->data;
+		if (obj->info == if_xdg_surface && obj->next_proxy != NULL) {
+			HopXdgSurface *x;
+
+			x = xdg_data(obj);
+			x->next_configured = FALSE;
+			x->has_next_acked = FALSE;
+			if (x->role == ROLE_TOPLEVEL && x->surface != NULL
+			    && x->surface->next_proxy != NULL
+			    && x->role_obj != NULL && x->role_obj->next_proxy != NULL) {
+				hop_send(x->surface, mig, (guint)ops.surface_commit, "");
+				toplevels = g_list_prepend(toplevels, obj);
+			}
+		} else if (obj->info == if_surface && obj->next_proxy != NULL
+		           && surface_data(obj)->role != ROLE_POPUP) {
+			surfaces = g_list_prepend(surfaces, obj);
+		}
+	}
+	ok = hop_conn_wait(conn, all_configured, toplevels, deadline, error);
+	if (!ok) {
+		g_list_free(toplevels);
+		g_list_free(surfaces);
+		return FALSE;
+	}
+
+	/* 2. ack each; its configures are then the rebuild's, not the app's */
+	for (l = toplevels; l != NULL; l = l->next) {
+		HopObject *obj;
+		HopXdgSurface *x;
+
+		obj = (HopObject *)l->data;
+		x = xdg_data(obj);
+		hop_send(obj, mig, (guint)ops.xdg_surface_ack_configure, "u",
+		         x->next_serial);
+		x->next_acked = x->next_serial;
+		x->has_next_acked = TRUE;
+		x->next_gen = client->conn_gen + 1;
+	}
+
+	/* 3. subsurface stacking, in the order the application asked */
+	for (l = surfaces; l != NULL; l = l->next) {
+		HopSurface *s;
+		GList *k;
+
+		s = surface_data((HopObject *)l->data);
+		for (k = s->stack.head; k != NULL; k = k->next) {
+			HopStackOp *op;
+
+			op = (HopStackOp *)k->data;
+			if (op->sub->next_proxy != NULL)
+				hop_send(op->sub, mig, op->opcode, "o", op->sibling);
+		}
+	}
+
+	/* 4. buffers, frame callbacks and commits: children first */
+	surfaces = g_list_sort(surfaces, deeper_first);
+	for (l = surfaces; l != NULL; l = l->next) {
+		HopObject *obj;
+		HopSurface *s;
+		GList *k;
+
+		obj = (HopObject *)l->data;
+		s = surface_data(obj);
+		if (s->buffer != NULL && hop_materialize(mig, s->buffer) != NULL) {
+			hop_send(obj, mig, (guint)ops.surface_attach, "oii",
+			         s->buffer, 0, 0);
+			if (obj->version >= 4)
+				hop_send(obj, mig, (guint)ops.surface_damage_buffer, "iiii",
+				         0, 0, G_MAXINT32, G_MAXINT32);
+			else
+				hop_send(obj, mig, (guint)ops.surface_damage, "iiii",
+				         0, 0, G_MAXINT32, G_MAXINT32);
+			if (s->buffer->info == if_buffer)
+				((HopBuffer *)hop_object_hook_data(s->buffer,
+					sizeof(HopBuffer)))->on_next = TRUE;
+		}
+		for (k = s->frames; k != NULL; k = k->next) {
+			HopObject *cb;
+
+			cb = (HopObject *)k->data;
+			if (cb->resource != NULL && cb->create_args != NULL)
+				hop_marshal(obj, mig, (guint)ops.surface_frame,
+				            cb->create_args, cb);
+		}
+		hop_send(obj, mig, (guint)ops.surface_commit, "");
+	}
+	g_list_free(toplevels);
+	g_list_free(surfaces);
+	return TRUE;
+}
+
+/**
+ * hop_hooks_before_swap:
+ * @client: a client leaving its current connection (for a new one, or
+ *   because the compositor went away)
+ *
+ * What the application must hear from the compositor it is leaving:
+ * the focus leaves, the outputs leave, popups are dismissed, frames
+ * that will not be shown are discarded, buffers no one holds any more
+ * are released.  With no connection being built (a detach), frame
+ * callbacks and buffers wait for the next one instead.
+ */
+void
+hop_hooks_before_swap(
+	HopClient *client
+){
+	gboolean swapping;
+	GList *objs;
+	GList *l;
+
+	swapping = client->next_conn != NULL;
+	objs = NULL;
+	for (l = client->objects.head; l != NULL; l = l->next)
+		objs = g_list_prepend(objs, hop_object_ref((HopObject *)l->data));
+	objs = g_list_reverse(objs);
+
+	for (l = objs; l != NULL; l = l->next) {
+		HopObject *obj;
+
+		obj = (HopObject *)l->data;
+		if (obj->resource == NULL)
+			continue;
+
+		if (obj->info == if_pointer || obj->info == if_keyboard) {
+			HopFocus *f;
+
+			f = focus_of(obj);
+			if (f->focus != NULL && f->focus->resource != NULL) {
+				hop_post(obj, (guint)(obj->info == if_pointer
+				                      ? ops.pointer_leave : ops.keyboard_leave),
+				         "uo", hop_client_next_serial(client), f->focus);
+				if (obj->info == if_pointer)
+					hop_post(obj, (guint)ops.pointer_frame, "");
+			}
+			set_ref(&f->focus, NULL);
+		} else if (obj->info == if_touch) {
+			HopFocus *f;
+
+			f = focus_of(obj);
+			if (f->touches > 0)
+				hop_post(obj, (guint)ops.touch_cancel, "");
+			f->touches = 0;
+			set_ref(&f->focus, NULL);
+		} else if (obj->info == if_surface) {
+			HopSurface *s;
+
+			s = surface_data(obj);
+			while (s->outputs != NULL) {
+				HopObject *out;
+
+				out = (HopObject *)s->outputs->data;
+				s->outputs = g_list_delete_link(s->outputs, s->outputs);
+				hop_post(obj, (guint)ops.surface_leave, "o", out);
+				hop_object_unref(out);
+			}
+		} else if (obj->info == if_xdg_popup) {
+			hop_post(obj, (guint)ops.popup_done, "");
+			obj->dead = TRUE;
+		} else if (obj->info == if_feedback) {
+			hop_post(obj, (guint)ops.feedback_discarded, "");
+		} else if (obj->info == if_token) {
+			HopFlags *f;
+
+			f = flags_of(obj);
+			if (f->committed && !f->done) {
+				hop_post(obj, (guint)ops.token_done, "s", "");
+				f->done = TRUE;
+			}
+		} else if (swapping && obj->info == if_buffer) {
+			HopBuffer *b;
+
+			b = (HopBuffer *)hop_object_hook_data(obj, sizeof(HopBuffer));
+			if (b->busy && !b->on_next) {
+				hop_post(obj, (guint)ops.buffer_release, "");
+				b->busy = FALSE;
+			}
+		} else if (swapping && obj->info == if_callback
+		           && obj->next_proxy == NULL) {
+			/* a frame on a surface that does not come along */
+			hop_post(obj, (guint)ops.callback_done, "u",
+			         (guint32)(g_get_monotonic_time() / 1000));
+		}
+	}
+	g_list_free_full(objs, (GDestroyNotify)hop_object_unref);
+}
+
+/**
+ * hop_hooks_after_swap:
+ * @client: a client that changed connection
+ *
+ * Forgets what only meant something on the old connection.
+ */
+void
+hop_hooks_after_swap(
+	HopClient *client
+){
+	GList *l;
+
+	for (l = client->objects.head; l != NULL; l = l->next) {
+		HopObject *obj;
+
+		obj = (HopObject *)l->data;
+		if (obj->info == if_buffer && obj->hook_data != NULL)
+			((HopBuffer *)obj->hook_data)->on_next = FALSE;
+	}
+}
+
+/**
+ * hop_hooks_abort:
+ * @client: a client whose migration failed
+ */
+void
+hop_hooks_abort(
+	HopClient *client
+){
+	GList *l;
+
+	for (l = client->objects.head; l != NULL; l = l->next) {
+		HopObject *obj;
+
+		obj = (HopObject *)l->data;
+		if (obj->info == if_buffer && obj->hook_data != NULL)
+			((HopBuffer *)obj->hook_data)->on_next = FALSE;
+		if (obj->info == if_xdg_surface && obj->hook_data != NULL) {
+			((HopXdgSurface *)obj->hook_data)->next_configured = FALSE;
+			((HopXdgSurface *)obj->hook_data)->has_next_acked = FALSE;
+		}
+	}
+}
+
+/*
+ * last_string:
+ * @obj: an object
+ * @opcode: a setter taking one string
+ *
+ * Returns: (transfer none) (nullable): the value it was last set to.
+ */
+static const gchar *
+last_string(
+	HopObject *obj,
+	gint       opcode
+){
+	GList *l;
+
+	for (l = obj->log.tail; l != NULL; l = l->prev) {
+		HopCall *c;
+
+		c = (HopCall *)l->data;
+		if ((gint)c->opcode == opcode && c->args->n > 0
+		    && c->args->type[0] == 's')
+			return c->args->v[0].s;
+	}
+	return NULL;
+}
+
+/**
+ * hop_hooks_describe:
+ * @client: a client
+ * @windows: the array to add its toplevels to
+ */
+void
+hop_hooks_describe(
+	HopClient *client,
+	JsonArray *windows
+){
+	GList *l;
+
+	for (l = client->objects.head; l != NULL; l = l->next) {
+		HopObject *obj;
+		JsonObject *o;
+		const gchar *s;
+
+		obj = (HopObject *)l->data;
+		if (obj->info != if_xdg_toplevel || obj->resource == NULL)
+			continue;
+		o = json_object_new();
+		s = last_string(obj, ops.toplevel_set_title);
+		json_object_set_string_member(o, "title", s != NULL ? s : "");
+		s = last_string(obj, ops.toplevel_set_app_id);
+		json_object_set_string_member(o, "app_id", s != NULL ? s : "");
+		json_object_set_int_member(o, "client_pid", (gint64)client->pid);
+		json_array_add_object_element(windows, o);
+	}
+}

@@ -582,6 +582,8 @@ client_destroyed(
 	client->destroying = TRUE;
 	wl_list_remove(&client->destroy_listener.link);
 
+	hop_inhibit_free_all(client);
+
 	/* every object's resource; each destroy drops it from the list */
 	objs = NULL;
 	for (l = client->objects.head; l != NULL; l = l->next)
@@ -764,6 +766,7 @@ hop_client_conn_lost(
 		}
 	}
 	hop_hooks_after_swap(client);
+	hop_inhibit_swap(client, FALSE);
 	client->conn = NULL;
 	client->conn_gen++;
 	hop_conn_free(conn);
@@ -963,6 +966,8 @@ hop_app_status(
 	json_builder_set_member_name(b, "state");
 	json_builder_add_string_value(b, app->migrating ? "migrating"
 	                              : app->detached ? "detached" : "attached");
+	json_builder_set_member_name(b, "inhibit_shortcuts");
+	json_builder_add_boolean_value(b, app->inhibit_shortcuts);
 	json_builder_set_member_name(b, "migrations");
 	json_builder_add_int_value(b, (gint64)app->migrations);
 	json_builder_set_member_name(b, "last_error");
@@ -982,6 +987,16 @@ hop_app_status(
 		json_builder_add_int_value(b, (gint64)c->pid);
 		json_builder_set_member_name(b, "objects");
 		json_builder_add_int_value(b, (gint64)c->objects.length);
+		{
+			guint active;
+			guint n;
+
+			n = hop_inhibit_count(c, &active);
+			json_builder_set_member_name(b, "shortcut_inhibitors");
+			json_builder_add_int_value(b, (gint64)n);
+			json_builder_set_member_name(b, "shortcuts_inhibited");
+			json_builder_add_boolean_value(b, active > 0);
+		}
 		json_builder_end_object(b);
 	}
 	json_builder_end_array(b);

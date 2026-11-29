@@ -144,6 +144,7 @@ typedef struct {
 	HopObject *sub_parent;      /* subsurface: the parent surface (ref) */
 	GQueue     stack;           /* HopStackOp* */
 	HopObject *syncobj;         /* its wp_linux_drm_syncobj_surface_v1 */
+	HopObject *xdg;             /* its xdg_surface, role or not */
 } HopSurface;
 
 typedef struct {
@@ -168,6 +169,9 @@ typedef struct {
 	guint32    next_acked;      /* acked by the rebuild on the new conn */
 	gboolean   has_next_acked;
 	guint      next_gen;        /* client->conn_gen the swap will set */
+	gboolean   acked_any;       /* an ack went upstream ... */
+	guint      acked_gen;       /* ... on this connection generation */
+	gboolean   held_buffer;     /* a buffer committed before any configure */
 } HopXdgSurface;
 
 typedef struct {
@@ -219,6 +223,14 @@ surface_data(
 	return (HopSurface *)hop_object_hook_data(obj, sizeof(HopSurface));
 }
 
+/* for an object known to be an xdg_surface: never NULL */
+static HopXdgSurface *
+xdg_data(
+	HopObject *obj
+){
+	return (HopXdgSurface *)hop_object_hook_data(obj, sizeof(HopXdgSurface));
+}
+
 static void
 set_ref(
 	HopObject **slot,
@@ -244,6 +256,43 @@ stack_op_free(
 	hop_object_unref(op->sub);
 	hop_object_unref(op->sibling);
 	g_free(op);
+}
+
+/*
+ * surface_request:
+ *
+ * A buffer committed to an xdg surface before it acked any configure
+ * is a protocol error the compositor kills the program for.  A program
+ * that races its own first configure (gowl's nested libdecor output
+ * does) gets away with it directly, because the configure is fast;
+ * behind gowl-hop's extra hop it would not.  So the buffer is held
+ * back -- detached upstream for this commit -- and committed when the
+ * first configure arrives, which gowl-hop acks itself.
+ */
+static gboolean
+surface_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopSurface *s;
+	HopXdgSurface *x;
+
+	(void)args;
+	if ((gint)opcode != ops.surface_commit || obj->proxy == NULL)
+		return TRUE;
+	s = surface_data(obj);
+	if (!s->pending_set || s->pending == NULL
+	    || (s->role != ROLE_TOPLEVEL && s->role != ROLE_POPUP)
+	    || s->role_obj == NULL || s->role_obj->info != if_xdg_surface)
+		return TRUE;
+	x = xdg_data(s->role_obj);
+	if (x->acked_any && x->acked_gen == obj->client->conn_gen)
+		return TRUE;
+	hop_send(obj, NULL, (guint)ops.surface_attach, "oii", (HopObject *)NULL,
+	         0, 0);
+	x->held_buffer = TRUE;
+	return TRUE;
 }
 
 /*
@@ -320,6 +369,7 @@ surface_destroyed(
 ){
 	HopSurface *s;
 
+	hop_inhibit_forget(obj);
 	s = surface_data(obj);
 	set_ref(&s->buffer, NULL);
 	set_ref(&s->pending, NULL);
@@ -333,8 +383,8 @@ surface_destroyed(
 }
 
 static const HopHooks surface_hooks = {
-	NULL, surface_after_request, surface_event, NULL,
-	surface_destroyed, NULL, FALSE, FALSE
+	surface_request, surface_after_request, surface_event, NULL,
+	surface_destroyed, NULL, FALSE, FALSE, FALSE
 };
 
 /* ---------------------------------------------------------------- */
@@ -363,7 +413,7 @@ callback_destroyed(
 }
 
 static const HopHooks callback_hooks = {
-	NULL, NULL, NULL, NULL, callback_destroyed, NULL, FALSE, TRUE
+	NULL, NULL, NULL, NULL, callback_destroyed, NULL, FALSE, TRUE, FALSE
 };
 
 /* ---------------------------------------------------------------- */
@@ -387,23 +437,16 @@ buffer_event(
 }
 
 static const HopHooks buffer_hooks = {
-	NULL, NULL, buffer_event, NULL, NULL, NULL, FALSE, FALSE
+	NULL, NULL, buffer_event, NULL, NULL, NULL, FALSE, FALSE, FALSE
 };
 
 /* pools, regions and positioners are copied into what they make */
 static const HopHooks ghost_hooks = {
-	NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE
+	NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE, FALSE
 };
 
 /* ---------------------------------------------------------------- */
 
-/* for an object known to be an xdg_surface: never NULL */
-static HopXdgSurface *
-xdg_data(
-	HopObject *obj
-){
-	return (HopXdgSurface *)hop_object_hook_data(obj, sizeof(HopXdgSurface));
-}
 
 /*
  * wm_base_after_request:
@@ -424,10 +467,12 @@ wm_base_after_request(
 		return;
 	x = xdg_data(child);
 	set_ref(&x->surface, args->obj[1]);
+	if (surface_of(args->obj[1]) != NULL)
+		surface_of(args->obj[1])->xdg = child;
 }
 
 static const HopHooks wm_base_hooks = {
-	NULL, wm_base_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE
+	NULL, wm_base_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE, FALSE
 };
 
 /*
@@ -471,6 +516,8 @@ xdg_surface_request(
 		return FALSE;
 	hit->acked = TRUE;
 	args->v[0].u = hit->up;
+	x->acked_any = TRUE;
+	x->acked_gen = obj->client->conn_gen;
 	return TRUE;
 }
 
@@ -485,9 +532,27 @@ xdg_surface_after_request(
 	HopSurface *s;
 
 	(void)args;
+	x = xdg_data(obj);
+
+	/* the program acked its first configure after its early buffer was
+	 * held back: the buffer goes up now, after the ack */
+	if ((gint)opcode == ops.xdg_surface_ack_configure && x->held_buffer
+	    && x->acked_any && x->acked_gen == obj->client->conn_gen
+	    && x->surface != NULL && x->surface->proxy != NULL) {
+		s = surface_data(x->surface);
+		x->held_buffer = FALSE;
+		if (s->buffer != NULL && s->buffer->proxy != NULL) {
+			hop_send(x->surface, NULL, (guint)ops.surface_attach, "oii",
+			         s->buffer, 0, 0);
+			hop_send(x->surface, NULL, (guint)ops.surface_damage_buffer,
+			         "iiii", 0, 0, G_MAXINT32, G_MAXINT32);
+			hop_send(x->surface, NULL, (guint)ops.surface_commit, "");
+		}
+		hop_log("released a buffer committed before the first ack\n");
+		return;
+	}
 	if (child == NULL)
 		return;
-	x = xdg_data(obj);
 	if ((gint)opcode == ops.xdg_surface_get_toplevel)
 		x->role = ROLE_TOPLEVEL;
 	else if ((gint)opcode == ops.xdg_surface_get_popup)
@@ -500,6 +565,8 @@ xdg_surface_after_request(
 		s->role = x->role;
 		s->role_obj = obj;
 	}
+	if (x->role == ROLE_TOPLEVEL)
+		hop_inhibit_track(obj->client, x->surface);
 }
 
 /*
@@ -532,6 +599,28 @@ xdg_surface_event(
 	while (x->serials.length > 64)
 		g_free(g_queue_pop_head(&x->serials));
 	args->v[0].u = e->hop;
+
+	/* a buffer the program committed too early goes up now: this
+	 * configure is acked here, so the program's own ack goes nowhere */
+	if (x->held_buffer && !e->acked && x->surface != NULL
+	    && x->surface->proxy != NULL) {
+		HopSurface *s;
+
+		s = surface_data(x->surface);
+		hop_send(obj, NULL, (guint)ops.xdg_surface_ack_configure, "u", e->up);
+		e->acked = TRUE;
+		x->acked_any = TRUE;
+		x->acked_gen = obj->client->conn_gen;
+		x->held_buffer = FALSE;
+		if (s->buffer != NULL && s->buffer->proxy != NULL) {
+			hop_send(x->surface, NULL, (guint)ops.surface_attach, "oii",
+			         s->buffer, 0, 0);
+			hop_send(x->surface, NULL, (guint)ops.surface_damage_buffer,
+			         "iiii", 0, 0, G_MAXINT32, G_MAXINT32);
+		}
+		hop_send(x->surface, NULL, (guint)ops.surface_commit, "");
+		hop_log("released a buffer committed before the first configure\n");
+	}
 	return TRUE;
 }
 
@@ -559,6 +648,8 @@ xdg_surface_destroyed(
 
 	x = xdg_data(obj);
 	s = surface_of(x->surface);
+	if (s != NULL && s->xdg == obj)
+		s->xdg = NULL;
 	if (s != NULL && s->role_obj == obj) {
 		s->role_obj = NULL;
 		if (s->role == ROLE_POPUP)
@@ -571,14 +662,47 @@ xdg_surface_destroyed(
 
 static const HopHooks xdg_surface_hooks = {
 	xdg_surface_request, xdg_surface_after_request, xdg_surface_event,
-	xdg_surface_held_event, xdg_surface_destroyed, NULL, FALSE, FALSE
+	xdg_surface_held_event, xdg_surface_destroyed, NULL, FALSE, FALSE, TRUE
 };
 
 /* ---------------------------------------------------------------- */
 
+/*
+ * role_destroyed:
+ *
+ * A toplevel or popup the program destroyed leaves its xdg_surface
+ * without a role (the program may give it none again, or destroy it):
+ * nothing may refer to the destroyed role any more, and the surface
+ * must not be committed on a rebuild ("xdg_surface must have a role").
+ */
+static void
+role_destroyed(
+	HopObject *obj
+){
+	HopXdgSurface *x;
+	HopSurface *s;
+
+	if (obj->parent == NULL || obj->parent->info != if_xdg_surface)
+		return;
+	x = xdg_data(obj->parent);
+	if (x->role_obj != obj)
+		return;
+	x->role_obj = NULL;
+	x->role = ROLE_NONE;
+	s = surface_of(x->surface);
+	if (s != NULL && s->role_obj == obj->parent) {
+		s->role = ROLE_NONE;
+		s->role_obj = NULL;
+	}
+}
+
+static const HopHooks toplevel_hooks = {
+	NULL, NULL, NULL, NULL, role_destroyed, NULL, FALSE, FALSE, FALSE
+};
+
 /* popups are dismissed at a migration, never rebuilt */
 static const HopHooks popup_hooks = {
-	NULL, NULL, NULL, NULL, NULL, NULL, FALSE, TRUE
+	NULL, NULL, NULL, NULL, role_destroyed, NULL, FALSE, TRUE, FALSE
 };
 
 /* ---------------------------------------------------------------- */
@@ -609,7 +733,7 @@ subcompositor_after_request(
 }
 
 static const HopHooks subcompositor_hooks = {
-	NULL, subcompositor_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE
+	NULL, subcompositor_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE, FALSE
 };
 
 /*
@@ -692,7 +816,7 @@ subsurface_destroyed(
 
 static const HopHooks subsurface_hooks = {
 	NULL, subsurface_after_request, NULL, NULL, subsurface_destroyed, NULL,
-	FALSE, FALSE
+	FALSE, FALSE, FALSE
 };
 
 /* ---------------------------------------------------------------- */
@@ -758,13 +882,13 @@ focus_destroyed(
 }
 
 static const HopHooks pointer_hooks = {
-	NULL, NULL, pointer_event, NULL, focus_destroyed, NULL, FALSE, FALSE
+	NULL, NULL, pointer_event, NULL, focus_destroyed, NULL, FALSE, FALSE, FALSE
 };
 static const HopHooks keyboard_hooks = {
-	NULL, NULL, keyboard_event, NULL, focus_destroyed, NULL, FALSE, FALSE
+	NULL, NULL, keyboard_event, NULL, focus_destroyed, NULL, FALSE, FALSE, FALSE
 };
 static const HopHooks touch_hooks = {
-	NULL, NULL, touch_event, NULL, focus_destroyed, NULL, FALSE, FALSE
+	NULL, NULL, touch_event, NULL, focus_destroyed, NULL, FALSE, FALSE, FALSE
 };
 
 /* ---------------------------------------------------------------- */
@@ -778,7 +902,7 @@ flags_of(
 
 /* presentation feedback belongs to one compositor's frames */
 static const HopHooks feedback_hooks = {
-	NULL, NULL, NULL, NULL, NULL, NULL, FALSE, TRUE
+	NULL, NULL, NULL, NULL, NULL, NULL, FALSE, TRUE, FALSE
 };
 
 static void
@@ -807,7 +931,7 @@ token_event(
 }
 
 static const HopHooks token_hooks = {
-	NULL, token_after_request, token_event, NULL, NULL, NULL, FALSE, FALSE
+	NULL, token_after_request, token_event, NULL, NULL, NULL, FALSE, FALSE, FALSE
 };
 
 /*
@@ -836,7 +960,7 @@ constraint_event(
 }
 
 static const HopHooks constraint_hooks = {
-	NULL, NULL, constraint_event, NULL, NULL, NULL, FALSE, FALSE
+	NULL, NULL, constraint_event, NULL, NULL, NULL, FALSE, FALSE, FALSE
 };
 
 /* ------------------------------------------------------- GPU buffers */
@@ -905,12 +1029,12 @@ params_event(
 }
 
 static const HopHooks params_hooks = {
-	params_request, NULL, params_event, NULL, NULL, NULL, TRUE, FALSE
+	params_request, NULL, params_event, NULL, NULL, NULL, TRUE, FALSE, FALSE
 };
 
 /* timelines are imported from an fd the record keeps */
 static const HopHooks timeline_hooks = {
-	NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE
+	NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE, FALSE
 };
 
 static void
@@ -931,7 +1055,7 @@ syncobj_manager_after_request(
 }
 
 static const HopHooks syncobj_manager_hooks = {
-	NULL, syncobj_manager_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE
+	NULL, syncobj_manager_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE, FALSE
 };
 
 static HopSyncPoints *
@@ -991,7 +1115,7 @@ syncobj_destroyed(
 
 static const HopHooks syncobj_surface_hooks = {
 	NULL, syncobj_after_request, NULL, NULL, syncobj_destroyed, NULL,
-	FALSE, FALSE
+	FALSE, FALSE, FALSE
 };
 
 /*
@@ -1021,7 +1145,7 @@ feedback_event(
 }
 
 static const HopHooks dmabuf_feedback_hooks = {
-	NULL, NULL, feedback_event, NULL, NULL, NULL, FALSE, FALSE
+	NULL, NULL, feedback_event, NULL, NULL, NULL, FALSE, FALSE, FALSE
 };
 
 /**
@@ -1198,6 +1322,7 @@ hop_hooks_install(void)
 	set_hooks("xdg_wm_base", &wm_base_hooks);
 	set_hooks("xdg_surface", &xdg_surface_hooks);
 	set_hooks("xdg_popup", &popup_hooks);
+	set_hooks("xdg_toplevel", &toplevel_hooks);
 	set_hooks("wl_subcompositor", &subcompositor_hooks);
 	set_hooks("wl_subsurface", &subsurface_hooks);
 	set_hooks("wl_pointer", &pointer_hooks);
@@ -1328,7 +1453,9 @@ hop_hooks_rebuild(
 				toplevels = g_list_prepend(toplevels, obj);
 			}
 		} else if (obj->info == if_surface && obj->next_proxy != NULL
-		           && surface_data(obj)->role != ROLE_POPUP) {
+		           && surface_data(obj)->role != ROLE_POPUP
+		           && (surface_data(obj)->xdg == NULL
+		               || xdg_data(surface_data(obj)->xdg)->role_obj != NULL)) {
 			surfaces = g_list_prepend(surfaces, obj);
 		}
 	}
@@ -1351,6 +1478,8 @@ hop_hooks_rebuild(
 		x->next_acked = x->next_serial;
 		x->has_next_acked = TRUE;
 		x->next_gen = client->conn_gen + 1;
+		x->acked_any = TRUE;
+		x->acked_gen = x->next_gen;
 	}
 
 	/* 3. subsurface stacking, in the order the application asked */

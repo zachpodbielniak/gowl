@@ -42,6 +42,15 @@
  *                         frames keep coming, the dmabuf feedback is sent
  *                         again after the move, the picture is right
  *   /hop/syncobj          the same with explicit sync (drm-syncobj)
+ *   /hop/nested-session   a whole gowl on the Wayland backend, hopped
+ *                         with --inhibit-shortcuts, an application in
+ *                         it: the host's keys go to the nested session
+ *                         only while its window has the focus, typing
+ *                         through the host reaches the application in
+ *                         it, and the whole session moves to B with the
+ *                         application still running inside; then one
+ *                         application hopped on its own moves out of
+ *                         the nested session onto B
  *
  * Skips itself when the binaries are not built.
  */
@@ -991,6 +1000,239 @@ test_syncobj(void)
 	gpu_case(TRUE);
 }
 
+/*
+ * hop_start_program:
+ * @h: (out caller-allocates): gowl-hop's runtime directory and pid
+ * @on: the compositor to start on
+ * @id: the instance name
+ * @opts: (nullable): extra `run' options
+ * @program: the program and its arguments
+ *
+ * Returns: TRUE once the instance's control socket exists.
+ */
+static gboolean
+hop_start_program(
+	Proc               *h,
+	Proc               *on,
+	const gchar        *id,
+	const gchar *const *opts,
+	const gchar *const *program
+){
+	g_autofree gchar *hop = bin("gowl-hop");
+	g_autofree gchar *display = comp_display(on);
+	g_autofree gchar *log = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *sock = NULL;
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_auto(GStrv) env = NULL;
+	guint i;
+
+	h->dir = g_dir_make_tmp("hoph-XXXXXX", NULL);
+	log = g_build_filename(h->dir, "hop.log", NULL);
+	env = base_env(h->dir);
+	g_ptr_array_add(argv, hop);
+	g_ptr_array_add(argv, (gpointer)"run");
+	g_ptr_array_add(argv, (gpointer)"-n");
+	g_ptr_array_add(argv, (gpointer)id);
+	g_ptr_array_add(argv, (gpointer)"-d");
+	g_ptr_array_add(argv, display);
+	for (i = 0; opts != NULL && opts[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)opts[i]);
+	g_ptr_array_add(argv, (gpointer)"--");
+	for (i = 0; program[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)program[i]);
+	g_ptr_array_add(argv, NULL);
+	h->pid = spawn((gchar **)argv->pdata, env, log);
+	name = g_strdup_printf("%s.sock", id);
+	sock = g_build_filename(h->dir, "gowl-hop", name, NULL);
+	return h->pid != 0 && wait_path(sock, 5000);
+}
+
+/*
+ * inhibited:
+ * @h: a gowl-hop instance
+ * @id: its name
+ *
+ * Returns: whether its compositor currently gives it the shortcuts.
+ */
+static gboolean
+inhibited(
+	Proc        *h,
+	const gchar *id
+){
+	g_autofree gchar *out = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+	JsonArray *clients;
+	guint i;
+
+	if (hop_cli(h, &out, "status", id, NULL) != 0
+	    || !json_parser_load_from_data(parser, out, -1, NULL))
+		return FALSE;
+	clients = json_object_get_array_member(
+		json_node_get_object(json_parser_get_root(parser)), "clients");
+	for (i = 0; i < json_array_get_length(clients); i++) {
+		JsonObject *c = json_array_get_object_element(clients, i);
+
+		if (json_object_get_boolean_member(c, "shortcuts_inhibited"))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+wait_inhibited(
+	Proc        *h,
+	const gchar *id,
+	gboolean     want
+){
+	gint i;
+
+	for (i = 0; i < 60; i++) {
+		if (inhibited(h, id) == want)
+			return TRUE;
+		g_usleep(50000);
+	}
+	return FALSE;
+}
+
+static void
+test_nested_session(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 }, h2 = { NULL, 0 };
+	Proc n = { NULL, 0 };
+	g_autofree gchar *gowl = bin("gowl");
+	g_autofree gchar *tc = bin("hop-test-client");
+	g_autofree gchar *conf = NULL;
+	g_autofree gchar *xdg = NULL;
+	g_autofree gchar *ld = NULL;
+	g_autofree gchar *ndisp = NULL;
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *inner_out = NULL;
+	g_autofree gchar *inside_out = NULL;
+	g_autofree gchar *wl = NULL;
+	g_autofree gchar *adisp = NULL;
+	g_auto(GStrv) env = NULL;
+	const gchar *opts[2];
+	const gchar *nested[11];
+	const gchar *inside[6];
+	gchar *argv[6];
+	GPid inner;
+	GPid other;
+	gint64 id;
+	gint pid;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+
+	/* the nested session: a gowl on the Wayland backend, hopped whole */
+	n.dir = g_dir_make_tmp("hopn-XXXXXX", NULL);
+	conf = g_build_filename(n.dir, "gowl.yaml", NULL);
+	g_file_set_contents(conf, "modules: {}\n", -1, NULL);
+	xdg = g_strdup_printf("XDG_RUNTIME_DIR=%s", n.dir);
+	ld = g_strdup_printf("LD_LIBRARY_PATH=%s", GOWL_HOP_TEST_BIN_DIR);
+	nested[0] = "env";
+	nested[1] = xdg;
+	nested[2] = "WLR_BACKENDS=wayland";
+	nested[3] = "WLR_RENDERER=pixman";
+	nested[4] = "GOWL_DISABLE_SYSTEMD=1";
+	nested[5] = ld;
+	nested[6] = gowl;
+	nested[7] = "--no-c-config";
+	nested[8] = "--config";
+	nested[9] = conf;
+	nested[10] = NULL;
+	opts[0] = "--inhibit-shortcuts";
+	opts[1] = NULL;
+	g_assert_true(hop_start_program(&h, &a, "nest", opts, nested));
+	wl = g_build_filename(n.dir, "wayland-0", NULL);
+	g_assert_true(wait_path(wl, 5000));
+	g_assert_cmpint(wait_window(&a, "cmacs", NULL), >=, 0);
+
+	/* an application inside it */
+	ndisp = comp_display(&n);
+	inner_out = g_build_filename(n.dir, "inner.out", NULL);
+	env = base_env(n.dir);
+	env = g_environ_setenv(env, "WAYLAND_DISPLAY", ndisp, TRUE);
+	argv[0] = tc;
+	argv[1] = (gchar *)"--out";
+	argv[2] = inner_out;
+	argv[3] = (gchar *)"--app-id";
+	argv[4] = (gchar *)"inner";
+	argv[5] = NULL;
+	inner = spawn(argv, env, NULL);
+	g_assert_cmpint(inner, >, 0);
+	g_assert_cmpint(wait_window(&n, "inner", NULL), >=, 0);
+
+	/* focused on A: A's keys belong to the nested session */
+	id = wait_window(&a, "cmacs", NULL);
+	g_assert_true(wait_inhibited(&h, "nest", TRUE));
+	g_assert_true(type_into(&a, id, "ab"));
+	g_assert_true(file_contains(inner_out, "ab", 3000));
+
+	/* another window takes the focus: the keys go back to A */
+	g_clear_pointer(&env, g_strfreev);
+	env = base_env(a.dir);
+	adisp = comp_display(&a);
+	env = g_environ_setenv(env, "WAYLAND_DISPLAY", adisp, TRUE);
+	argv[2] = g_build_filename(a.dir, "other.out", NULL);
+	argv[4] = (gchar *)"other";
+	other = spawn(argv, env, NULL);
+	g_free(argv[2]);
+	g_assert_cmpint(wait_window(&a, "other", NULL), >=, 0);
+	g_assert_true(wait_inhibited(&h, "nest", FALSE));
+	{
+		g_autofree gchar *p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", id);
+		g_autoptr(JsonNode) r = rpc(&a, "window.focus", p);
+
+		g_assert_nonnull(r);
+	}
+	g_assert_true(wait_inhibited(&h, "nest", TRUE));
+
+	/* the whole session moves to B, the application still inside */
+	pid = (gint)inner;
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "nest", "--to", bdisp, NULL), ==, 0);
+	id = wait_window(&b, "cmacs", NULL);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(find_window(&a, "cmacs", NULL), ==, -1);
+	g_assert_cmpint(kill(pid, 0), ==, 0);
+	g_assert_cmpint(find_window(&n, "inner", NULL), >=, 0);
+	g_assert_true(wait_inhibited(&h, "nest", TRUE));
+	g_assert_true(type_into(&b, id, "cd"));
+	g_assert_true(file_contains(inner_out, "abcd", 3000));
+
+	/* one application, hopped on its own, out of the nested session */
+	inside_out = g_build_filename(n.dir, "inside.out", NULL);
+	inside[0] = tc;
+	inside[1] = "--out";
+	inside[2] = inside_out;
+	inside[3] = "--app-id";
+	inside[4] = "inside";
+	inside[5] = NULL;
+	g_assert_true(hop_start_program(&h2, &n, "inside", NULL, inside));
+	g_assert_cmpint(wait_window(&n, "inside", NULL), >=, 0);
+	g_assert_cmpint(hop_cli(&h2, NULL, "migrate", "inside", "--to", bdisp,
+	                        NULL), ==, 0);
+	id = wait_window(&b, "inside", NULL);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(find_window(&n, "inside", NULL), ==, -1);
+	g_assert_true(type_into(&b, id, "out\n"));
+	g_assert_true(file_contains(inside_out, "out\n", 3000));
+
+	proc_free(&h2);
+	stop(inner);
+	stop(other);
+	proc_free(&h);
+	n.pid = 0;
+	proc_free(&n);
+	proc_free(&b);
+	proc_free(&a);
+}
+
 int
 main(
 	int    argc,
@@ -1005,5 +1247,6 @@ main(
 	g_test_add_func("/hop/unreachable", test_unreachable);
 	g_test_add_func("/hop/dmabuf", test_dmabuf);
 	g_test_add_func("/hop/syncobj", test_syncobj);
+	g_test_add_func("/hop/nested-session", test_nested_session);
 	return g_test_run();
 }

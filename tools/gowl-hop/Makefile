@@ -46,6 +46,7 @@ PROTO_XML = \
 	$(WP_DIR)/unstable/relative-pointer/relative-pointer-unstable-v1.xml \
 	$(WP_DIR)/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml \
 	$(WP_DIR)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml \
+	$(WP_DIR)/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml \
 	$(WP_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml \
 	$(WP_DIR)/unstable/text-input/text-input-unstable-v3.xml \
 	$(WP_DIR)/staging/fractional-scale/fractional-scale-v1.xml \
@@ -60,9 +61,10 @@ PROTO_C = $(patsubst %.xml,%-protocol.c,$(notdir $(PROTO_XML)))
 PROTO_O = $(PROTO_C:.c=.o)
 
 SRCS = main.c hop-args.c hop-object.c hop-conn.c hop-server.c hop-policy.c \
-       hop-hooks.c hop-migrate.c hop-control.c
+       hop-hooks.c hop-migrate.c hop-control.c hop-inhibit.c
 OBJS = $(SRCS:.c=.o) hop-proto-table.o $(PROTO_O)
-HDRS = hop.h hop-proto.h linux-dmabuf-v1-client-protocol.h
+HDRS = hop.h hop-proto.h linux-dmabuf-v1-client-protocol.h \
+       keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h
 OUT = $(OUTDIR)/gowl-hop
 
 # The test client: a plain xdg-shell client that draws a known colour,
@@ -93,6 +95,9 @@ vpath %.xml $(sort $(dir $(PROTO_XML)))
 	$(WAYLAND_SCANNER) private-code $< $@
 
 xdg-shell-client-protocol.h: $(WP_DIR)/stable/xdg-shell/xdg-shell.xml
+	$(WAYLAND_SCANNER) client-header $< $@
+
+keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h: $(WP_DIR)/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml
 	$(WAYLAND_SCANNER) client-header $< $@
 
 linux-dmabuf-v1-client-protocol.h: $(WP_DIR)/stable/linux-dmabuf/linux-dmabuf-v1.xml
@@ -126,6 +131,8 @@ $(TEST_CLIENT): $(TEST_CLIENT_SRC) $(TEST_CLIENT_HDRS) $(TEST_CLIENT_OBJS)
 clean:
 	rm -f $(OBJS) $(PROTO_C) hop-proto-table.c hop-gen \
 	    xdg-shell-client-protocol.h linux-dmabuf-v1-client-protocol.h \
-	    linux-drm-syncobj-v1-client-protocol.h $(OUT) $(TEST_CLIENT)
+	    linux-drm-syncobj-v1-client-protocol.h \
+	    keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h \
+	    $(OUT) $(TEST_CLIENT)
 
 .PHONY: all clean

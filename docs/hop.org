@@ -38,6 +38,7 @@ A display is a socket name, relative to =$XDG_RUNTIME_DIR=, or an absolute path.
 
 - =--compat B= (repeatable): offer the program only globals =B= has as well, at the lower version.  Use it when the program is meant to move to =B= later: a program that never saw a protocol cannot depend on it.
 - =--orphan-timeout S=: how long to keep a program whose compositor went away, waiting for a =migrate= (30 s; =0= gives up at once, =-1= waits for ever).
+- =--inhibit-shortcuts= (=-i=): while one of the program's windows has the keyboard, the compositor's own keys (Super+...) go to the program.  For a whole nested session; see [[*A whole session][A whole session]].
 - =--debug= (or =GOWL_HOP_DEBUG=1=): log to stderr.
 
 The program gets gowl-hop's socket as =WAYLAND_DISPLAY= (an absolute path), =GDK_BACKEND=wayland=, =QT_QPA_PLATFORM=wayland=, =GOWL_HOP_ID=, and *no* =DISPLAY=: an X11 program on the compositor's Xwayland could never move (see [[*X11 programs][X11 programs]]).
@@ -55,12 +56,45 @@ gowl-hop exits when the program has exited and no connection to its socket is le
 | =hop.status=   |                                 | ={id, pid, child_pid, command, socket, display, state, migrations, last_error, clients[{pid, objects}], windows[{title, app_id, client_pid}]}= |
 | =hop.migrate=  | =to= (string), =timeout_ms?= (int) | ={from, to, ms}= |
 
-=state= is =attached=, =detached= (the compositor went away; waiting for a migration) or =migrating=.  A failed =hop.migrate= answers =-32002 refused= when the target cannot take the program (a missing global, an older version) and =-32000 failed= when it could not be reached, died, or did not answer in time; =error.message= says which.
+Each entry of =clients= also says =shortcut_inhibitors= (how many of its toplevels hold one, with =--inhibit-shortcuts=) and =shortcuts_inhibited= (whether the compositor grants one right now, i.e. one of them has the keyboard).  =state= is =attached=, =detached= (the compositor went away; waiting for a migration) or =migrating=.  A failed =hop.migrate= answers =-32002 refused= when the target cannot take the program (a missing global, an older version) and =-32000 failed= when it could not be reached, died, or did not answer in time; =error.message= says which.
 
 #+begin_src sh
 printf '%s\n' '{"id":1,"method":"hop.migrate","params":{"to":"/run/user/1000/wayland-0"}}' \
   | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/gowl-hop/editor.sock
 #+end_src
+
+* A whole session, and the programs in it
+
+gowl-hop moves *Wayland clients*, and a compositor on the Wayland backend is one: a whole nested gowl -- an agent's desktop, say -- is hopped as a single program, with everything running inside it.
+
+#+begin_src sh
+# the nested session, as one program, on A
+gowl-hop run -d A -n desk --inhibit-shortcuts -- \
+    env XDG_RUNTIME_DIR=$HOME/.cache/desk WLR_BACKENDS=wayland gowl
+# programs inside it connect to ITS socket, as usual
+WAYLAND_DISPLAY=$HOME/.cache/desk/wayland-0 foot &
+# the whole desktop, programs and all, onto your screen
+gowl-hop migrate desk --to wayland-0
+#+end_src
+
+Programs *inside* the nested session can be hopped too, on their own: run them under a gowl-hop of their own whose =--display= is the nested session's socket, and =migrate= one of them out of the nested session onto your desktop (or into another nested session) without touching the rest.
+
+#+begin_src sh
+gowl-hop run -d $HOME/.cache/desk/wayland-0 -n notes -- gnome-text-editor
+gowl-hop migrate notes --to wayland-0
+#+end_src
+
+** The keys of a nested session
+
+A nested session wants Super+1 to switch *its* tag, not the host's.  With =--inhibit-shortcuts= gowl-hop asks the compositor for that itself (keyboard-shortcuts-inhibit-v1, one inhibitor per toplevel the program makes, on gowl-hop's own bind of the manager and the seat), so it works whatever is nested, and it is rebuilt on the new compositor at every migration.
+
+*Only while the window has the focus*: that is the compositor's decision, not gowl-hop's.  The protocol grants an inhibitor only while its surface holds the keyboard, and gowl re-checks on every focus change (=gowl_shortcuts_inhibit_sync()=), so the host's keys come back the moment another window is focused; gowl's own escape hatches (Super+Escape, Super+Shift+Escape, the lock) are never inhibited.  =hop.status= shows whether it is granted right now.  The test checks all three states: focused, another window focused, focused again -- and again after the move.
+
+Programs that ask for the inhibitor themselves (a VM viewer, a remote desktop) get =zwp_keyboard_shortcuts_inhibit_manager_v1= offered and forwarded like any other global; their inhibitors are rebuilt on a migration.
+
+** A buffer before the first configure
+
+gowl's nested output (=gowl-decor.c=, the libdecor frame) deliberately does not wait for the parent's first configure and renders at once.  Connected directly that race is won, because the configure is fast; through gowl-hop's extra hop it is lost, and committing a buffer to an xdg surface that never acked a configure is a protocol error the compositor kills the program for.  gowl-hop therefore holds such a buffer back (the commit goes up with no buffer attached) and commits it as soon as a configure is acked -- by the program, or by gowl-hop itself when the configure arrives first, in which case the program's own ack of it goes nowhere.  This makes any program with that race (over any slow link) work behind gowl-hop; the race itself is gowl-decor's to fix.
 
 * How it works
 
@@ -168,6 +202,7 @@ When the compositor a program is on goes away, gowl-hop does not take the progra
 | 1 | the core of an shm client: the globals above, popups, subsurfaces, frame callbacks, focus, outputs | done, tested end to end |
 | 2 | GPU buffers: =linux-dmabuf= with feedback, =linux-drm-syncobj= | done, tested end to end (gles2) |
 | 3 | clipboard, drag and drop, text input | not yet |
+| - | a whole nested session, programs inside it, the session's keys | done, tested end to end |
 | 4 | X11 programs through =xwayland-satellite= | not yet |
 
 ** X11 programs
@@ -194,6 +229,7 @@ The test client's GPU half (=--dmabuf=, =--syncobj=) also needs =mesa-libgbm-dev
 - =/hop/target-dies=: B is killed in the middle of the rebuild (=GOWL_HOP_TEST_STALL_MS= holds the rebuild open); the migration fails, the program is still on A and still typed into, and a later migration succeeds;
 - =/hop/detached=: A dies; the program waits, detached, and a migration to B brings it back;
 - =/hop/unreachable=: a target that is not there is refused and nothing moves;
+- =/hop/nested-session=: a whole gowl on the Wayland backend, hopped with =--inhibit-shortcuts=, with a program inside it: the shortcuts are granted while it is focused, taken back when another window is, granted again on focus; typing through the host reaches the program inside; the whole session moves to B with the program still running inside, the shortcuts granted there; then a second program inside the session, hopped on its own, moves out of it onto B;
 - =/hop/dmabuf=, =/hop/syncobj=: GBM buffers (the first made with the asynchronous =create=) on two gles2 compositors, with and without explicit sync: frames keep coming, the feedback is sent again, the picture is right.  Skipped without a render node.  The cross-GPU refusal is not tested: it needs two GPUs.
 
 =GOWL_HOP_TEST_KEEP=1= keeps the runtime directories (logs included) for a failed run.

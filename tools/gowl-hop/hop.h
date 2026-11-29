@@ -140,6 +140,8 @@ struct _HopCall {
  * @ghostable: the object may be rebuilt after the application
  *   destroyed it, because objects it made outlive it (a pool's buffers)
  * @custom_rebuild: the hooks rebuild it; the generic pass skips it
+ * @log_after_child: replay its recorded state only once the object it
+ *   created is rebuilt (an xdg_surface's state is illegal before its role)
  *
  * The hand-written part: what an interface's state means.
  */
@@ -153,6 +155,7 @@ struct _HopHooks {
 	void     (*free_data)     (HopObject *obj);
 	gboolean   ghostable;
 	gboolean   custom_rebuild;
+	gboolean   log_after_child;
 };
 
 /**
@@ -177,6 +180,7 @@ struct _HopObject {
 	gboolean            event_created; /* made by an event: never rebuilt */
 	gboolean            in_list;       /* in client->objects */
 	gboolean            materialized;  /* visited by the current rebuild */
+	gboolean            log_replayed;  /* its log went to the next connection */
 	gboolean            overflow;      /* log too long to replay */
 
 	/* how it was made */
@@ -252,6 +256,8 @@ struct _HopConn {
 	GQueue              held;        /* HopHeld* */
 	GList              *syncs;       /* HopSync* waiting on this connection */
 	guint               gen;         /* client->conn_gen when it was made */
+	gpointer            inhibit_mgr;  /* gowl-hop's own, hop-inhibit.c */
+	gpointer            inhibit_seat;
 };
 
 /**
@@ -275,6 +281,7 @@ struct _HopClient {
 	guint32             next_serial; /* serials gowl-hop makes */
 	struct wl_listener  destroy_listener;
 	gboolean            destroying;
+	GList              *inhibitors;  /* hop-inhibit.c */
 };
 
 /**
@@ -306,6 +313,7 @@ struct _HopApp {
 	guint               migrations;
 	gchar              *last_error;
 	GSocketService     *control;
+	gboolean            inhibit_shortcuts; /* run --inhibit-shortcuts */
 	guint64             gpu_dev;      /* the current compositor's main device */
 	gboolean            gpu_known;
 };
@@ -407,6 +415,16 @@ void        hop_hooks_abort             (HopClient *client);
 gboolean    hop_hooks_skip_rebuild      (HopObject *obj);
 gboolean    hop_hooks_uses_gpu          (HopClient *client);
 void        hop_hooks_describe          (HopClient *client, JsonArray *windows);
+
+/* hop-inhibit.c */
+void        hop_inhibit_track           (HopClient *client, HopObject *surface);
+void        hop_inhibit_forget          (HopObject *surface);
+void        hop_inhibit_build           (HopClient *client, HopConn *conn);
+void        hop_inhibit_swap            (HopClient *client, gboolean moving);
+void        hop_inhibit_abort           (HopClient *client);
+void        hop_inhibit_free_all        (HopClient *client);
+guint       hop_inhibit_count           (HopClient *client, guint *active);
+void        hop_conn_drop_inhibit       (HopConn *conn);
 
 /* hop-migrate.c */
 struct wl_proxy *hop_materialize        (HopMigration *mig, HopObject *obj);

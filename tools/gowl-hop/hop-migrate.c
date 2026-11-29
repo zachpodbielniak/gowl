@@ -54,6 +54,31 @@ struct _HopMigration {
 	GList     *ghosts;    /* HopObject* (ref): made without a resource */
 };
 
+/*
+ * replay_log:
+ * @mig: the migration
+ * @obj: an object made on the connection @mig builds
+ *
+ * Sends its recorded state there, once.
+ */
+static void
+replay_log(
+	HopMigration *mig,
+	HopObject    *obj
+){
+	GList *l;
+
+	if (obj->log_replayed)
+		return;
+	obj->log_replayed = TRUE;
+	for (l = obj->log.head; l != NULL; l = l->next) {
+		HopCall *c;
+
+		c = (HopCall *)l->data;
+		hop_marshal(obj, mig, c->opcode, c->args, NULL);
+	}
+}
+
 /**
  * hop_materialize:
  * @mig: the migration
@@ -74,7 +99,6 @@ hop_materialize(
 	HopObject    *obj
 ){
 	const HopHooks *hooks;
-	GList *l;
 
 	if (obj == NULL || obj->client != mig->client)
 		return NULL;
@@ -121,13 +145,15 @@ hop_materialize(
 	if (obj->resource == NULL)
 		mig->ghosts = g_list_prepend(mig->ghosts, hop_object_ref(obj));
 
-	/* its state, in the order it was set */
-	for (l = obj->log.head; l != NULL; l = l->next) {
-		HopCall *c;
-
-		c = (HopCall *)l->data;
-		hop_marshal(obj, mig, c->opcode, c->args, NULL);
-	}
+	/* its state, in the order it was set -- or, for an object whose
+	 * state needs what it created (an xdg_surface needs its role),
+	 * once that exists: replayed below by the child */
+	if (hooks == NULL || !hooks->log_after_child)
+		replay_log(mig, obj);
+	if (obj->parent != NULL && obj->parent->info->hooks != NULL
+	    && obj->parent->info->hooks->log_after_child
+	    && obj->parent->next_proxy != NULL)
+		replay_log(mig, obj->parent);
 	return obj->next_proxy;
 }
 
@@ -199,8 +225,10 @@ mig_free(
 ){
 	GList *l;
 
-	for (l = mig->visited; l != NULL; l = l->next)
+	for (l = mig->visited; l != NULL; l = l->next) {
 		((HopObject *)l->data)->materialized = FALSE;
+		((HopObject *)l->data)->log_replayed = FALSE;
+	}
 	g_list_free_full(mig->visited, (GDestroyNotify)hop_object_unref);
 	g_list_free_full(mig->ghosts, (GDestroyNotify)hop_object_unref);
 	g_free(mig);
@@ -239,6 +267,7 @@ mig_abort(
 		}
 	}
 	hop_hooks_abort(client);
+	hop_inhibit_abort(client);
 	if (client->next_conn == mig->conn)
 		client->next_conn = NULL;
 	hop_conn_free(mig->conn);
@@ -279,6 +308,7 @@ build(
 
 	if (!hop_hooks_rebuild(mig->client, mig->conn, mig, deadline, error))
 		return FALSE;
+	hop_inhibit_build(mig->client, mig->conn);
 
 	/* temporaries are not needed once what they made exists */
 	for (l = mig->ghosts; l != NULL; l = l->next)
@@ -355,6 +385,7 @@ swap(
 	}
 	g_ptr_array_unref(stale);
 
+	hop_inhibit_swap(client, TRUE);
 	client->conn = conn;
 	client->next_conn = NULL;
 	client->conn_gen++;

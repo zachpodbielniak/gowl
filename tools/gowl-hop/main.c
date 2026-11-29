@@ -76,6 +76,9 @@ static const gchar *usage_text =
 	"  -c, --compat B          offer only globals B has too (repeatable)\n"
 	"  -o, --orphan-timeout S  seconds to wait for a migration after the\n"
 	"                          compositor went away (30; -1 for ever)\n"
+	"  -i, --inhibit-shortcuts while one of the program's windows has the\n"
+	"                          keyboard, the compositor's own keys (Super+...)\n"
+	"                          go to the program: for a whole nested session\n"
 	"  -D, --debug             log what gowl-hop does to stderr\n"
 	"\n"
 	"migrate options:\n"
@@ -84,6 +87,7 @@ static const gchar *usage_text =
 	"\n"
 	"Examples:\n"
 	"  gowl-hop run --name term -- foot\n"
+	"  gowl-hop run -n agent -i -- env WLR_BACKENDS=wayland gowl\n"
 	"  gowl-hop run -d wayland-1 -n agent-editor -- gnome-text-editor\n"
 	"  gowl-hop list\n"
 	"  gowl-hop migrate term --to wayland-0\n"
@@ -199,6 +203,7 @@ cmd_run(
 	g_auto(GStrv) compat = NULL;
 	g_auto(GStrv) env = NULL;
 	gint orphan = 30;
+	gboolean inhibit = FALSE;
 	gint status;
 	gint i;
 	HopApp *app;
@@ -211,6 +216,8 @@ cmd_run(
 		  "Offer only globals this compositor has too", "B" },
 		{ "orphan-timeout", 'o', 0, G_OPTION_ARG_INT, &orphan,
 		  "Seconds to wait for a migration once the compositor is gone", "S" },
+		{ "inhibit-shortcuts", 'i', 0, G_OPTION_ARG_NONE, &inhibit,
+		  "Program gets the compositor's keys while focused", NULL },
 		{ "debug", 'D', 0, G_OPTION_ARG_NONE, &hop_debug,
 		  "Log to stderr", NULL },
 		{ NULL, 0, 0, G_OPTION_ARG_NONE, NULL, NULL, NULL }
@@ -254,6 +261,7 @@ cmd_run(
 	}
 	the_app = app;
 	app->orphan_timeout = orphan;
+	app->inhibit_shortcuts = inhibit;
 	app->loop = g_main_loop_new(NULL, FALSE);
 	if (compat != NULL) {
 		app->compat = g_ptr_array_new_with_free_func(

@@ -208,6 +208,7 @@ hop_conn_free(
 		g_source_remove(conn->watch_id);
 	hop_conn_finish_syncs(conn);
 	g_queue_clear_full(&conn->held, held_free);
+	hop_conn_drop_inhibit(conn);
 	if (conn->registry != NULL)
 		wl_registry_destroy(conn->registry);
 	if (conn->display != NULL)

@@ -176,6 +176,8 @@ A program is offered only what is on the allow list *and* what the compositor ha
 - =wp_cursor_shape_manager_v1=, =zwp_relative_pointer_manager_v1=, =zwp_pointer_constraints_v1=
 - =xdg_activation_v1=, =wp_content_type_manager_v1=, =wp_tearing_control_manager_v1=, =zwp_idle_inhibit_manager_v1=
 - =zwp_linux_dmabuf_v1=, =wp_linux_drm_syncobj_manager_v1= (see [[*GPU buffers][GPU buffers]])
+- =wl_data_device_manager=, =zwp_primary_selection_device_manager_v1=, =zwp_text_input_manager_v3= (see [[*Clipboard, drag and drop, text input][Clipboard, drag and drop, text input]])
+- =zwp_keyboard_shortcuts_inhibit_manager_v1=
 
 =wl_output= belongs to one compositor and does not move; everything else on the list is *stable*: the program's object is rebuilt on the target.  The =wl_seat= global stays the same one; the target's keymap is sent, then its enters.
 
@@ -191,6 +193,17 @@ What is recorded:
 - Dmabuf feedback objects are made again on the target, which therefore sends its whole feedback (format table, main device, tranches); the program receives it after the swap and reallocates if its modifiers are not in it any more.
 - =wp_linux_drm_syncobj_timeline_v1= is imported again from the fd the record keeps.  Acquire and release points are per commit, so they are not replayed with the other state: the rebuild sets the *last* ones together with the buffer they belong to.  A release point the old compositor already signalled is signalled again by the new one, which is harmless (a waiter is satisfied by any fence at or past its point); one it had not is exactly what the program is waiting for.  A surface with explicit sync whose points are unknown is not given its buffer, and its frame callbacks are answered at the swap.
 
+** Clipboard, drag and drop, text input
+
+Selections are per compositor, so what moves is *ownership*:
+
+- The program's data sources are rebuilt with the types they offer (=offer= accumulates) and their actions.  A source the program had made the clipboard (or primary) selection is made the selection again on the new compositor, with a serial of the new compositor's -- the keyboard enter it sends the program -- and if the program has no input there yet, at its first keyboard enter.  A source another program has since replaced (=cancelled=) is not.
+- Offers the old compositor made are its own: at the swap the program's selection is emptied (=selection(NULL)=), and the new compositor sends its own offer on the next focus, as it would to any program.
+- A drag in progress cannot move (its grab and serial are the old compositor's): the program's source gets =cancelled= and its data device =leave=.
+- Text input (=zwp_text_input_v3=) gets =leave= from the old compositor; the program enables it again when the new one sends =enter=, which programs already do on every focus.
+
+The test (=/hop/clipboard=) takes the clipboard on A, reads it back there with =wl-paste=, moves, and reads it back on B.
+
 ** Detached
 
 When the compositor a program is on goes away, gowl-hop does not take the program with it: every connection is *detached*.  The records are kept, the program's requests keep being recorded (nothing is forwarded; its round trips are answered at once), the old outputs leave, and =hop.status= says =detached=.  A =migrate= to any compositor rebuilds everything from the records exactly as a normal migration does -- nothing in a rebuild reads the old compositor.  After =--orphan-timeout= without one, gowl-hop disconnects the program, as the compositor's exit would have.
@@ -201,7 +214,7 @@ When the compositor a program is on goes away, gowl-hop does not take the progra
 |-------+------+-------|
 | 1 | the core of an shm client: the globals above, popups, subsurfaces, frame callbacks, focus, outputs | done, tested end to end |
 | 2 | GPU buffers: =linux-dmabuf= with feedback, =linux-drm-syncobj= | done, tested end to end (gles2) |
-| 3 | clipboard, drag and drop, text input | not yet |
+| 3 | clipboard, drag and drop, text input | done; the clipboard tested end to end, drag cancel and text input not yet by a test |
 | - | a whole nested session, programs inside it, the session's keys | done, tested end to end |
 | 4 | X11 programs through =xwayland-satellite= | not yet |
 
@@ -231,6 +244,7 @@ The test client's GPU half (=--dmabuf=, =--syncobj=) also needs =mesa-libgbm-dev
 - =/hop/target-dies=: B is killed in the middle of the rebuild (=GOWL_HOP_TEST_STALL_MS= holds the rebuild open); the migration fails, the program is still on A and still typed into, and a later migration succeeds;
 - =/hop/detached=: A dies; the program waits, detached, and a migration to B brings it back;
 - =/hop/unreachable=: a target that is not there is refused and nothing moves;
+- =/hop/clipboard=: a program that owns the clipboard on A owns it on B (read back with =wl-paste=, through data-control, on each);
 - =/hop/nested-session=: a whole gowl on the Wayland backend, hopped with =--inhibit-shortcuts=, with a program inside it: the shortcuts are granted while it is focused, taken back when another window is, granted again on focus; typing through the host reaches the program inside; the whole session moves to B with the program still running inside, the shortcuts granted there; then a second program inside the session, hopped on its own, moves out of it onto B;
 - =/hop/dmabuf=, =/hop/syncobj=: GBM buffers (the first made with the asynchronous =create=) on two gles2 compositors, with and without explicit sync: frames keep coming, the feedback is sent again, the picture is right.  Skipped without a render node.  The cross-GPU refusal is not tested: it needs two GPUs.
 

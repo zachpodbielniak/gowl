@@ -33,6 +33,8 @@
  *     $HOP_TEST_RENDER_NODE or /dev/dri/renderD128): the first made with
  *     the asynchronous `create', the rest with `create_immed'; with
  *     --feedback FILE it counts dmabuf feedback bursts (`done') there;
+ *   - with --copy TEXT, takes the clipboard (text/plain) with TEXT at
+ *     its first keyboard focus, and keeps serving it;
  *   - with --syncobj as well, commits with explicit sync: a DRM timeline
  *     imported once, an acquire point signalled from the CPU and a
  *     release point per commit.
@@ -111,6 +113,10 @@ typedef struct {
 	int                      want_subsurface;
 	int                      use_dmabuf;
 	int                      use_syncobj;
+	const char              *copy;
+	struct wl_data_device_manager *ddm;
+	struct wl_data_device   *data_device;
+	struct wl_data_source   *source;
 	const char              *feedback_file;
 	unsigned long            feedbacks;
 #ifdef HOP_TEST_GPU
@@ -678,6 +684,96 @@ kb_keymap(
 }
 
 static void
+src_target(
+	void                  *data,
+	struct wl_data_source *src,
+	const char            *mime
+){
+	(void)data;
+	(void)src;
+	(void)mime;
+}
+
+static void
+src_send(
+	void                  *data,
+	struct wl_data_source *src,
+	const char            *mime,
+	int32_t                fd
+){
+	TClient *c;
+	size_t len;
+
+	(void)src;
+	(void)mime;
+	c = (TClient *)data;
+	len = strlen(c->copy);
+	if (write(fd, c->copy, len) != (ssize_t)len)
+		fprintf(stderr, "hop-test-client: short clipboard write\n");
+	close(fd);
+}
+
+static void
+src_cancelled(
+	void                  *data,
+	struct wl_data_source *src
+){
+	TClient *c;
+
+	c = (TClient *)data;
+	wl_data_source_destroy(src);
+	if (c->source == src)
+		c->source = NULL;
+}
+
+static void
+src_void(
+	void                  *data,
+	struct wl_data_source *src
+){
+	(void)data;
+	(void)src;
+}
+
+static void
+src_action(
+	void                  *data,
+	struct wl_data_source *src,
+	uint32_t               action
+){
+	(void)data;
+	(void)src;
+	(void)action;
+}
+
+static const struct wl_data_source_listener src_listener = {
+	src_target, src_send, src_cancelled, src_void, src_void, src_action
+};
+
+/*
+ * take_clipboard:
+ * @c: the client
+ * @serial: the keyboard enter that allows it
+ */
+static void
+take_clipboard(
+	TClient  *c,
+	uint32_t  serial
+){
+	if (c->copy == NULL || c->ddm == NULL || c->seat == NULL
+	    || c->source != NULL)
+		return;
+	if (c->data_device == NULL)
+		c->data_device = wl_data_device_manager_get_data_device(c->ddm,
+		                                                        c->seat);
+	c->source = wl_data_device_manager_create_data_source(c->ddm);
+	wl_data_source_add_listener(c->source, &src_listener, c);
+	wl_data_source_offer(c->source, "text/plain;charset=utf-8");
+	wl_data_source_offer(c->source, "text/plain");
+	wl_data_device_set_selection(c->data_device, c->source, serial);
+}
+
+static void
 kb_enter(
 	void               *data,
 	struct wl_keyboard *kb,
@@ -685,11 +781,10 @@ kb_enter(
 	struct wl_surface  *s,
 	struct wl_array    *keys
 ){
-	(void)data;
 	(void)kb;
-	(void)serial;
 	(void)s;
 	(void)keys;
+	take_clipboard((TClient *)data, serial);
 }
 
 static void
@@ -836,6 +931,9 @@ reg_global(
 		                               &wp_linux_drm_syncobj_manager_v1_interface,
 		                               1);
 #endif
+	} else if (strcmp(iface, "wl_data_device_manager") == 0) {
+		c->ddm = wl_registry_bind(reg, name, &wl_data_device_manager_interface,
+		                          version < 3 ? version : 3);
 	} else if (strcmp(iface, "wl_output") == 0) {
 		/* bound and never used: its global goes away at a migration */
 		wl_registry_bind(reg, name, &wl_output_interface, 1);
@@ -927,6 +1025,8 @@ main(
 			c.animate = 1;
 		else if (strcmp(argv[i], "--subsurface") == 0)
 			c.want_subsurface = 1;
+		else if (strcmp(argv[i], "--copy") == 0 && i + 1 < argc)
+			c.copy = argv[++i];
 		else if (strcmp(argv[i], "--dmabuf") == 0)
 			c.use_dmabuf = 1;
 		else if (strcmp(argv[i], "--syncobj") == 0)

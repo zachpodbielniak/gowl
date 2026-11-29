@@ -72,6 +72,10 @@ static const HopAllowed allowed[] = {
 	{ "zwp_idle_inhibit_manager_v1",         FALSE },
 	/* a program that wants the compositor's keys while it is focused */
 	{ "zwp_keyboard_shortcuts_inhibit_manager_v1", FALSE },
+	/* phase 3: clipboard, drag and drop, text input */
+	{ "wl_data_device_manager",              FALSE },
+	{ "zwp_primary_selection_device_manager_v1", FALSE },
+	{ "zwp_text_input_manager_v3",           FALSE },
 	/* phase 2: GPU buffers (same GPU only: see hop_migrate's check) */
 	{ "zwp_linux_dmabuf_v1",                 FALSE },
 	{ "wp_linux_drm_syncobj_manager_v1",     FALSE },

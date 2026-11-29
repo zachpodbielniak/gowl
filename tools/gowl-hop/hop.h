@@ -282,6 +282,8 @@ struct _HopClient {
 	struct wl_listener  destroy_listener;
 	gboolean            destroying;
 	GList              *inhibitors;  /* hop-inhibit.c */
+	guint32             last_input_serial; /* upstream's, from enter/key/button */
+	gboolean            selection_pending; /* re-assert at the next enter */
 };
 
 /**
@@ -411,6 +413,7 @@ gboolean    hop_hooks_rebuild           (HopClient *client, HopConn *conn,
                                          GError **error);
 void        hop_hooks_before_swap       (HopClient *client);
 void        hop_hooks_after_swap        (HopClient *client);
+void        hop_hooks_after_held        (HopClient *client);
 void        hop_hooks_abort             (HopClient *client);
 gboolean    hop_hooks_skip_rebuild      (HopObject *obj);
 gboolean    hop_hooks_uses_gpu          (HopClient *client);

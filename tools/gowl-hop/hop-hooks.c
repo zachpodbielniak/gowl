@@ -95,6 +95,21 @@ typedef struct {
 	gint syncobj_set_acquire;
 	gint syncobj_set_release;
 	gint feedback_main_device;
+	gint keyboard_key;
+	gint pointer_button;
+	gint dd_start_drag;
+	gint dd_set_selection;
+	gint dd_enter;
+	gint dd_leave;
+	gint dd_drop;
+	gint dd_selection;
+	gint ds_cancelled;
+	gint ds_dnd_finished;
+	gint ps_set_selection;
+	gint ps_selection;
+	gint pss_cancelled;
+	gint ti_enter;
+	gint ti_leave;
 } HopOps;
 
 static HopOps ops;
@@ -116,6 +131,11 @@ static HopIface *if_confined;
 static HopIface *if_params;
 static HopIface *if_syncobj_surface;
 static HopIface *if_dmabuf_feedback;
+static HopIface *if_data_device;
+static HopIface *if_data_source;
+static HopIface *if_psel_device;
+static HopIface *if_psel_source;
+static HopIface *if_text_input;
 
 typedef enum {
 	ROLE_NONE = 0,
@@ -834,6 +854,8 @@ pointer_event(
 	guint      opcode,
 	HopArgs   *args
 ){
+	if ((gint)opcode == ops.pointer_button)
+		obj->client->last_input_serial = args->v[0].u;
 	if ((gint)opcode == ops.pointer_enter)
 		set_ref(&focus_of(obj)->focus, args->obj[1]);
 	else if ((gint)opcode == ops.pointer_leave)
@@ -847,6 +869,14 @@ keyboard_event(
 	guint      opcode,
 	HopArgs   *args
 ){
+	if ((gint)opcode == ops.keyboard_enter || (gint)opcode == ops.keyboard_key)
+		obj->client->last_input_serial = args->v[0].u;
+	if ((gint)opcode == ops.keyboard_enter
+	    && obj->client->selection_pending) {
+		set_ref(&focus_of(obj)->focus, args->obj[1]);
+		hop_hooks_after_held(obj->client);
+		return TRUE;
+	}
 	if ((gint)opcode == ops.keyboard_enter)
 		set_ref(&focus_of(obj)->focus, args->obj[1]);
 	else if ((gint)opcode == ops.keyboard_leave)
@@ -1175,6 +1205,224 @@ hop_hooks_uses_gpu(
 	return FALSE;
 }
 
+/* ------------------------------------- clipboard, drag and drop, IME */
+
+/* a selection device (wl_data_device or primary selection) */
+typedef struct {
+	HopObject *owned;           /* the program's source as selection (ref) */
+	HopObject *drag;            /* the source of a drag in progress (ref) */
+	gboolean   drag_entered;
+} HopDevice;
+
+/* a data source (either kind) */
+typedef struct {
+	gboolean cancelled;         /* replaced as selection, or the drag ended */
+	gboolean finished;
+} HopSource;
+
+static HopDevice *
+device_of(
+	HopObject *obj
+){
+	return (HopDevice *)hop_object_hook_data(obj, sizeof(HopDevice));
+}
+
+static HopSource *
+source_of(
+	HopObject *obj
+){
+	return (HopSource *)hop_object_hook_data(obj, sizeof(HopSource));
+}
+
+/*
+ * device_after_request:
+ *
+ * Which source the program made the selection (it moves with it), and
+ * which one it is dragging (a drag does not move: it is cancelled).
+ */
+static void
+device_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopDevice *d;
+
+	(void)child;
+	d = device_of(obj);
+	if ((obj->info == if_data_device && (gint)opcode == ops.dd_set_selection)
+	    || (obj->info == if_psel_device && (gint)opcode == ops.ps_set_selection)) {
+		set_ref(&d->owned, args->obj[0]);
+		if (args->obj[0] != NULL)
+			source_of(args->obj[0])->cancelled = FALSE;
+	} else if (obj->info == if_data_device
+	           && (gint)opcode == ops.dd_start_drag) {
+		set_ref(&d->drag, args->obj[0]);
+		d->drag_entered = FALSE;
+	}
+}
+
+static gboolean
+device_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopDevice *d;
+
+	(void)args;
+	if (obj->info != if_data_device)
+		return TRUE;
+	d = device_of(obj);
+	if ((gint)opcode == ops.dd_enter)
+		d->drag_entered = TRUE;
+	else if ((gint)opcode == ops.dd_leave || (gint)opcode == ops.dd_drop)
+		d->drag_entered = FALSE;
+	return TRUE;
+}
+
+static void
+device_destroyed(
+	HopObject *obj
+){
+	HopDevice *d;
+
+	d = device_of(obj);
+	set_ref(&d->owned, NULL);
+	set_ref(&d->drag, NULL);
+}
+
+static const HopHooks device_hooks = {
+	NULL, device_after_request, device_event, NULL, device_destroyed, NULL,
+	FALSE, FALSE, FALSE
+};
+
+static gboolean
+source_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopSource *src;
+
+	(void)args;
+	src = source_of(obj);
+	if ((obj->info == if_data_source && (gint)opcode == ops.ds_cancelled)
+	    || (obj->info == if_psel_source && (gint)opcode == ops.pss_cancelled))
+		src->cancelled = TRUE;
+	else if (obj->info == if_data_source && (gint)opcode == ops.ds_dnd_finished)
+		src->finished = TRUE;
+	return TRUE;
+}
+
+static const HopHooks source_hooks = {
+	NULL, NULL, source_event, NULL, NULL, NULL, FALSE, FALSE, FALSE
+};
+
+static gboolean
+text_input_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	if ((gint)opcode == ops.ti_enter)
+		set_ref(&focus_of(obj)->focus, args->obj[0]);
+	else if ((gint)opcode == ops.ti_leave)
+		set_ref(&focus_of(obj)->focus, NULL);
+	return TRUE;
+}
+
+static const HopHooks text_input_hooks = {
+	NULL, NULL, text_input_event, NULL, focus_destroyed, NULL,
+	FALSE, FALSE, FALSE
+};
+
+/*
+ * leave_selection:
+ * @obj: a live object of the client leaving its compositor
+ *
+ * The old compositor's offers and drag go: the selection is emptied
+ * (the new compositor offers its own on the next focus), a drag in
+ * progress is cancelled (it cannot move: its grab is the old
+ * compositor's), and text input leaves.
+ */
+static void
+leave_selection(
+	HopObject *obj
+){
+	if (obj->info == if_data_device || obj->info == if_psel_device) {
+		HopDevice *d;
+
+		d = device_of(obj);
+		if (d->drag != NULL) {
+			HopSource *src;
+
+			src = source_of(d->drag);
+			if (d->drag_entered)
+				hop_post(obj, (guint)ops.dd_leave, "");
+			if (!src->cancelled && !src->finished)
+				hop_post(d->drag, (guint)ops.ds_cancelled, "");
+			src->cancelled = TRUE;
+			set_ref(&d->drag, NULL);
+			d->drag_entered = FALSE;
+		}
+		hop_post(obj, (guint)(obj->info == if_data_device
+		                      ? ops.dd_selection : ops.ps_selection),
+		         "o", (HopObject *)NULL);
+	} else if (obj->info == if_text_input) {
+		HopFocus *f;
+
+		f = focus_of(obj);
+		if (f->focus != NULL && f->focus->resource != NULL)
+			hop_post(obj, (guint)ops.ti_leave, "o", f->focus);
+		set_ref(&f->focus, NULL);
+	}
+}
+
+/**
+ * hop_hooks_after_held:
+ * @client: a client whose held events were just delivered (or that
+ *   just got the keyboard)
+ *
+ * A program that owned the clipboard owns it on the new compositor
+ * too: its source (rebuilt, offering the same types) is made the
+ * selection again with a serial of the new compositor's.  With no
+ * input serial from it yet, that waits for the first keyboard enter.
+ */
+void
+hop_hooks_after_held(
+	HopClient *client
+){
+	gboolean want;
+	GList *l;
+
+	want = FALSE;
+	for (l = client->objects.head; l != NULL; l = l->next) {
+		HopObject *obj;
+		HopDevice *d;
+
+		obj = (HopObject *)l->data;
+		if ((obj->info != if_data_device && obj->info != if_psel_device)
+		    || obj->resource == NULL || obj->proxy == NULL
+		    || obj->hook_data == NULL)
+			continue;
+		d = device_of(obj);
+		if (d->owned == NULL || d->owned->resource == NULL
+		    || d->owned->proxy == NULL || source_of(d->owned)->cancelled)
+			continue;
+		want = TRUE;
+		if (client->last_input_serial == 0)
+			continue;
+		hop_send(obj, NULL, (guint)(obj->info == if_data_device
+		                            ? ops.dd_set_selection : ops.ps_set_selection),
+		         "ou", d->owned, client->last_input_serial);
+		want = FALSE;
+		hop_log("selection re-asserted on the new compositor\n");
+	}
+	client->selection_pending = want;
+}
+
 /* ---------------------------------------------------------------- */
 
 /*
@@ -1268,6 +1516,11 @@ hop_hooks_install(void)
 	if_params = must("zwp_linux_buffer_params_v1");
 	if_syncobj_surface = must("wp_linux_drm_syncobj_surface_v1");
 	if_dmabuf_feedback = must("zwp_linux_dmabuf_feedback_v1");
+	if_data_device = must("wl_data_device");
+	if_data_source = must("wl_data_source");
+	if_psel_device = must("zwp_primary_selection_device_v1");
+	if_psel_source = must("zwp_primary_selection_source_v1");
+	if_text_input = must("zwp_text_input_v3");
 
 	ops.surface_attach = op_of(if_surface, "attach", TRUE);
 	ops.surface_frame = op_of(if_surface, "frame", TRUE);
@@ -1312,6 +1565,21 @@ hop_hooks_install(void)
 	ops.syncobj_set_release = op_of(if_syncobj_surface, "set_release_point",
 	                                TRUE);
 	ops.feedback_main_device = op_of(if_dmabuf_feedback, "main_device", FALSE);
+	ops.keyboard_key = op_of(if_keyboard, "key", FALSE);
+	ops.pointer_button = op_of(if_pointer, "button", FALSE);
+	ops.dd_start_drag = op_of(if_data_device, "start_drag", TRUE);
+	ops.dd_set_selection = op_of(if_data_device, "set_selection", TRUE);
+	ops.dd_enter = op_of(if_data_device, "enter", FALSE);
+	ops.dd_leave = op_of(if_data_device, "leave", FALSE);
+	ops.dd_drop = op_of(if_data_device, "drop", FALSE);
+	ops.dd_selection = op_of(if_data_device, "selection", FALSE);
+	ops.ds_cancelled = op_of(if_data_source, "cancelled", FALSE);
+	ops.ds_dnd_finished = op_of(if_data_source, "dnd_finished", FALSE);
+	ops.ps_set_selection = op_of(if_psel_device, "set_selection", TRUE);
+	ops.ps_selection = op_of(if_psel_device, "selection", FALSE);
+	ops.pss_cancelled = op_of(if_psel_source, "cancelled", FALSE);
+	ops.ti_enter = op_of(if_text_input, "enter", FALSE);
+	ops.ti_leave = op_of(if_text_input, "leave", FALSE);
 
 	set_hooks("wl_surface", &surface_hooks);
 	set_hooks("wl_callback", &callback_hooks);
@@ -1337,6 +1605,11 @@ hop_hooks_install(void)
 	set_hooks("wp_linux_drm_syncobj_manager_v1", &syncobj_manager_hooks);
 	set_hooks("wp_linux_drm_syncobj_surface_v1", &syncobj_surface_hooks);
 	set_hooks("zwp_linux_dmabuf_feedback_v1", &dmabuf_feedback_hooks);
+	set_hooks("wl_data_device", &device_hooks);
+	set_hooks("zwp_primary_selection_device_v1", &device_hooks);
+	set_hooks("wl_data_source", &source_hooks);
+	set_hooks("zwp_primary_selection_source_v1", &source_hooks);
+	set_hooks("zwp_text_input_v3", &text_input_hooks);
 }
 
 /**
@@ -1625,6 +1898,9 @@ hop_hooks_before_swap(
 				hop_post(obj, (guint)ops.surface_leave, "o", out);
 				hop_object_unref(out);
 			}
+		} else if (obj->info == if_data_device || obj->info == if_psel_device
+		           || obj->info == if_text_input) {
+			leave_selection(obj);
 		} else if (obj->info == if_xdg_popup) {
 			hop_post(obj, (guint)ops.popup_done, "");
 			obj->dead = TRUE;

@@ -415,6 +415,7 @@ swap(
 		hop_object_unref(h->obj);
 		g_free(h);
 	}
+	hop_hooks_after_held(client);
 	mig_free(mig);
 }
 

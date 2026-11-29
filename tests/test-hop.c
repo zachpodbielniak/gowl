@@ -42,6 +42,9 @@
  *                         frames keep coming, the dmabuf feedback is sent
  *                         again after the move, the picture is right
  *   /hop/syncobj          the same with explicit sync (drm-syncobj)
+ *   /hop/clipboard        a program that owns the clipboard on A owns it
+ *                         on B after the move (read back with wl-paste,
+ *                         over data-control, on each compositor)
  *   /hop/nested-session   a whole gowl on the Wayland backend, hopped
  *                         with --inhibit-shortcuts, an application in
  *                         it: the host's keys go to the nested session
@@ -1233,6 +1236,87 @@ test_nested_session(void)
 	proc_free(&a);
 }
 
+/*
+ * paste:
+ * @c: a compositor
+ *
+ * Returns: (transfer full) (nullable): its clipboard, through wl-paste.
+ */
+static gchar *
+paste(
+	Proc *c
+){
+	g_autofree gchar *disp = comp_display(c);
+	g_auto(GStrv) env = base_env(c->dir);
+	gchar *argv[5];
+	gchar *out;
+	gint status;
+
+	env = g_environ_setenv(env, "WAYLAND_DISPLAY", disp, TRUE);
+	argv[0] = (gchar *)"timeout";
+	argv[1] = (gchar *)"5";
+	argv[2] = (gchar *)"wl-paste";
+	argv[3] = (gchar *)"--no-newline";
+	argv[4] = NULL;
+	out = NULL;
+	if (!g_spawn_sync(NULL, argv, env, G_SPAWN_SEARCH_PATH
+	                  | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL,
+	                  &status, NULL)
+	    || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		g_free(out);
+		return NULL;
+	}
+	return out;
+}
+
+static gboolean
+wait_paste(
+	Proc        *c,
+	const gchar *want
+){
+	gint i;
+
+	for (i = 0; i < 40; i++) {
+		g_autofree gchar *got = paste(c);
+
+		if (g_strcmp0(got, want) == 0)
+			return TRUE;
+		g_usleep(100000);
+	}
+	return FALSE;
+}
+
+static void
+test_clipboard(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *wl = g_find_program_in_path("wl-paste");
+	g_autofree gchar *bdisp = NULL;
+	gchar *args[3];
+
+	if (!have_binaries() || wl == NULL) {
+		g_test_skip("binaries or wl-paste missing");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	args[0] = (gchar *)"--copy";
+	args[1] = (gchar *)"hop-clip";
+	args[2] = NULL;
+	g_assert_true(hop_start(&h, &a, (const gchar *const *)args, NULL));
+	g_assert_cmpint(wait_window(&a, "hop-test", NULL), >=, 0);
+	g_assert_true(wait_paste(&a, "hop-clip"));
+
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", bdisp, NULL), ==, 0);
+	g_assert_cmpint(wait_window(&b, "hop-test", NULL), >=, 0);
+	g_assert_true(wait_paste(&b, "hop-clip"));
+
+	proc_free(&h);
+	proc_free(&b);
+	proc_free(&a);
+}
+
 int
 main(
 	int    argc,
@@ -1247,6 +1331,7 @@ main(
 	g_test_add_func("/hop/unreachable", test_unreachable);
 	g_test_add_func("/hop/dmabuf", test_dmabuf);
 	g_test_add_func("/hop/syncobj", test_syncobj);
+	g_test_add_func("/hop/clipboard", test_clipboard);
 	g_test_add_func("/hop/nested-session", test_nested_session);
 	return g_test_run();
 }

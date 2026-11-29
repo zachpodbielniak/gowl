@@ -33,7 +33,9 @@ Its compositor went away. The program is alive and its windows are kept as recor
 - **The window appeared but is blank or old for a moment**: the first frame on the target is the program's last committed buffer; the configure that follows makes it redraw.
 - **A menu closed**: popups are dismissed at a move by design.
 - **Super goes to the host, not the nested session**: start the nested session with `--inhibit-shortcuts`, and check `shortcuts_inhibited` in `status` -- it is true only while that window has the keyboard. The host's escape keys are never given away.
-- **Clipboard, drag and drop, input-method, X11 programs**: not moved yet (phases 3 and 4 of `docs/hop.org`).
+- **The clipboard is empty on the new compositor**: ownership is re-asserted with an input serial of the new compositor; until the program gets the keyboard there once, it waits.
+- **A drag stopped**: drags in progress are cancelled at a move.
+- **X11 programs**: not moved yet (phase 4 of `docs/hop.org`).
 
 ## A nested gowl dies at start under gowl-hop
 

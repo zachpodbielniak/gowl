@@ -218,6 +218,8 @@ gowl's own Xwayland cannot move: its windows are the compositor's.  The plan is 
 
 * Building and testing
 
+An agent skill, =skills/gowl-hop= (=/gowl-hop=, installed with =make install-skills=), teaches an agent to run, move, script and troubleshoot gowl-hop; keep it in step with this document.
+
 Built and installed with gowl (=make=, =make install=); the rules are in =tools/gowl-hop/hop.mk=, the tool's own build in =tools/gowl-hop/Makefile=.  Build dependencies, as Fedora packages: =glib2-devel=, =json-glib-devel=, =wayland-devel=, =wayland-protocols-devel=, =libxkbcommon-devel= and =cairo-devel= (the test client and the test), all already gowl's.
 
 The test client's GPU half (=--dmabuf=, =--syncobj=) also needs =mesa-libgbm-devel= and =libdrm-devel=; without them it builds without it and the GPU tests skip.

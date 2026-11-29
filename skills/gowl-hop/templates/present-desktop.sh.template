@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# present-desktop.sh: start a nested gowl session under gowl-hop on a
+# private headless gowl, run a program inside it, then (on request)
+# move the whole session onto the person's desktop.
+#
+# Adapt: NAME, PROGRAM, and where it is presented (TARGET).
+# Usage: present-desktop.sh start | present | status | stop
+
+set -euo pipefail
+
+NAME="${NAME:-agent-desk}"
+read -ra PROGRAM <<< "${PROGRAM:-foot}"
+TARGET="${TARGET:-${XDG_RUNTIME_DIR}/wayland-0}"
+BASE="${XDG_RUNTIME_DIR}/${NAME}"          # short: socket paths <= 108 bytes
+HOST_DIR="${BASE}-host"                     # the parking headless gowl
+DESK_DIR="${BASE}-desk"                     # the nested session's own sockets
+
+start_desk () {
+	mkdir -p "${HOST_DIR}" "${DESK_DIR}"
+	chmod 700 "${HOST_DIR}" "${DESK_DIR}"
+	printf 'modules: {}\n' > "${HOST_DIR}/gowl.yaml"
+	printf 'modules: {}\n' > "${DESK_DIR}/gowl.yaml"
+
+	# a headless gowl nobody sees: where the session lives until presented
+	env -u WAYLAND_DISPLAY -u DISPLAY XDG_RUNTIME_DIR="${HOST_DIR}" \
+		WLR_BACKENDS=headless WLR_RENDERER=pixman GOWL_DISABLE_SYSTEMD=1 \
+		gowl --no-c-config --config "${HOST_DIR}/gowl.yaml" \
+		>"${HOST_DIR}/gowl.log" 2>&1 &
+	echo $! > "${HOST_DIR}/pid"
+	until [[ -S "${HOST_DIR}/wayland-0" ]]; do sleep 0.1; done
+
+	# the whole nested session as one hopped program; its keys go to it
+	# while its window has the focus
+	gowl-hop run -d "${HOST_DIR}/wayland-0" -n "${NAME}" --inhibit-shortcuts -- \
+		env XDG_RUNTIME_DIR="${DESK_DIR}" WLR_BACKENDS=wayland \
+		WLR_RENDERER=pixman GOWL_DISABLE_SYSTEMD=1 \
+		gowl --no-c-config --config "${DESK_DIR}/gowl.yaml" \
+		>"${BASE}-hop.log" 2>&1 &
+	echo $! > "${BASE}-hop.pid"
+	until [[ -S "${DESK_DIR}/wayland-0" ]]; do sleep 0.1; done
+
+	# a program inside the session
+	WAYLAND_DISPLAY="${DESK_DIR}/wayland-0" "${PROGRAM[@]}" \
+		>"${BASE}-program.log" 2>&1 &
+	echo $! > "${BASE}-program.pid"
+}
+
+present_desk () {
+	gowl-hop migrate "${NAME}" --to "${TARGET}"
+}
+
+stop_desk () {
+	local f
+	for f in "${BASE}-program.pid" "${BASE}-hop.pid" "${HOST_DIR}/pid"
+	do
+		[[ -f "${f}" ]] && kill "$(cat "${f}")" 2>/dev/null || true
+	done
+}
+
+main () {
+	if [[ $# -ne 1 ]]
+	then
+		echo "main() requires 1 positional argument"
+		echo "present-desktop.sh start|present|status|stop"
+		exit 1
+	fi
+
+	case "${1}" in
+		start)   start_desk ;;
+		present) present_desk ;;
+		status)  gowl-hop status "${NAME}" ;;
+		stop)    stop_desk ;;
+		*)       echo "unknown command: ${1}"; exit 1 ;;
+	esac
+}
+
+main "$@"

@@ -306,6 +306,8 @@ struct _HopApp {
 	guint               migrations;
 	gchar              *last_error;
 	GSocketService     *control;
+	guint64             gpu_dev;      /* the current compositor's main device */
+	gboolean            gpu_known;
 };
 
 /* hop-args.c */
@@ -391,6 +393,9 @@ guint32     hop_policy_offer_version    (HopIface *info, guint32 up_version);
 gboolean    hop_policy_per_conn         (HopIface *info);
 gboolean    hop_policy_is_privileged    (const gchar *name);
 
+gboolean    hop_conn_probe_gpu          (const gchar *target, gint64 deadline,
+                                         guint64 *dev, GError **error);
+
 /* hop-hooks.c */
 void        hop_hooks_install           (void);
 gboolean    hop_hooks_rebuild           (HopClient *client, HopConn *conn,
@@ -400,6 +405,7 @@ void        hop_hooks_before_swap       (HopClient *client);
 void        hop_hooks_after_swap        (HopClient *client);
 void        hop_hooks_abort             (HopClient *client);
 gboolean    hop_hooks_skip_rebuild      (HopObject *obj);
+gboolean    hop_hooks_uses_gpu          (HopClient *client);
 void        hop_hooks_describe          (HopClient *client, JsonArray *windows);
 
 /* hop-migrate.c */

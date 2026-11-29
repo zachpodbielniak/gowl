@@ -28,7 +28,14 @@
  *     that keys reach the same process after a migration;
  *   - with --animate, draws every frame and writes the frame count to
  *     --frames, so a test can see frame callbacks survive a migration;
- *   - with --subsurface, puts a child surface in a corner.
+ *   - with --subsurface, puts a child surface in a corner;
+ *   - with --dmabuf, draws into GBM buffers (linear, on the render node
+ *     $HOP_TEST_RENDER_NODE or /dev/dri/renderD128): the first made with
+ *     the asynchronous `create', the rest with `create_immed'; with
+ *     --feedback FILE it counts dmabuf feedback bursts (`done') there;
+ *   - with --syncobj as well, commits with explicit sync: a DRM timeline
+ *     imported once, an acquire point signalled from the CPU and a
+ *     release point per commit.
  *
  * It writes its pid as the first line of --out.  Plain libwayland,
  * xkbcommon and the xdg-shell client code; no toolkit.
@@ -48,6 +55,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef HOP_TEST_GPU
+#include <gbm.h>
+#include <xf86drm.h>
+#include "linux-dmabuf-v1-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#endif
+
 #define MAX_BUFFERS (3)
 
 typedef struct {
@@ -57,6 +71,9 @@ typedef struct {
 	int               width;
 	int               height;
 	int               busy;
+#ifdef HOP_TEST_GPU
+	struct gbm_bo    *bo;
+#endif
 } TBuffer;
 
 typedef struct {
@@ -92,6 +109,22 @@ typedef struct {
 	const char              *frames_file;
 	const char              *app_id;
 	int                      want_subsurface;
+	int                      use_dmabuf;
+	int                      use_syncobj;
+	const char              *feedback_file;
+	unsigned long            feedbacks;
+#ifdef HOP_TEST_GPU
+	struct zwp_linux_dmabuf_v1 *dmabuf;
+	struct zwp_linux_dmabuf_feedback_v1 *feedback;
+	struct wp_linux_drm_syncobj_manager_v1 *sync_mgr;
+	struct wp_linux_drm_syncobj_timeline_v1 *timeline;
+	struct wp_linux_drm_syncobj_surface_v1 *sync_surface;
+	struct gbm_device       *gbm;
+	int                      drm_fd;
+	uint32_t                 sync_handle;
+	uint64_t                 point;
+	struct wl_buffer        *created;
+#endif
 } TClient;
 
 static int
@@ -124,6 +157,246 @@ buffer_release(
 
 static const struct wl_buffer_listener buffer_listener = { buffer_release };
 
+#ifdef HOP_TEST_GPU
+static void
+params_created(
+	void                              *data,
+	struct zwp_linux_buffer_params_v1 *params,
+	struct wl_buffer                  *buffer
+){
+	(void)params;
+	((TClient *)data)->created = buffer;
+}
+
+static void
+params_failed(
+	void                              *data,
+	struct zwp_linux_buffer_params_v1 *params
+){
+	(void)data;
+	(void)params;
+	fprintf(stderr, "hop-test-client: dmabuf import failed\n");
+	exit(5);
+}
+
+static const struct zwp_linux_buffer_params_v1_listener params_listener = {
+	params_created, params_failed
+};
+
+/*
+ * make_dmabuf:
+ * @c: the client
+ * @b: a buffer slot of the current size
+ * @asynchronous: use `create' and wait for `created'
+ *
+ * Returns: 0 on success.
+ */
+static int
+make_dmabuf(
+	TClient *c,
+	TBuffer *b,
+	int      asynchronous
+){
+	struct zwp_linux_buffer_params_v1 *params;
+	uint64_t mod;
+	int fd;
+
+	b->bo = gbm_bo_create(c->gbm, (uint32_t)b->width, (uint32_t)b->height,
+	                      GBM_FORMAT_ARGB8888, GBM_BO_USE_LINEAR);
+	if (b->bo == NULL)
+		return -1;
+	fd = gbm_bo_get_fd(b->bo);
+	mod = gbm_bo_get_modifier(b->bo);
+	params = zwp_linux_dmabuf_v1_create_params(c->dmabuf);
+	zwp_linux_buffer_params_v1_add(params, fd, 0, gbm_bo_get_offset(b->bo, 0),
+	                               gbm_bo_get_stride(b->bo),
+	                               (uint32_t)(mod >> 32),
+	                               (uint32_t)(mod & 0xffffffffu));
+	close(fd);
+	if (asynchronous) {
+		c->created = NULL;
+		zwp_linux_buffer_params_v1_add_listener(params, &params_listener, c);
+		zwp_linux_buffer_params_v1_create(params, b->width, b->height,
+		                                  GBM_FORMAT_ARGB8888, 0);
+		while (c->created == NULL && wl_display_dispatch(c->display) != -1)
+			;
+		b->wl = c->created;
+	} else {
+		b->wl = zwp_linux_buffer_params_v1_create_immed(params, b->width,
+		                                                b->height,
+		                                                GBM_FORMAT_ARGB8888, 0);
+	}
+	zwp_linux_buffer_params_v1_destroy(params);
+	return b->wl != NULL ? 0 : -1;
+}
+
+/*
+ * fill_dmabuf:
+ * @b: a dmabuf slot
+ * @color: ARGB
+ */
+static void
+fill_dmabuf(
+	TBuffer *b,
+	uint32_t color
+){
+	uint32_t stride;
+	void *map_data;
+	uint8_t *p;
+	int x;
+	int y;
+
+	map_data = NULL;
+	p = gbm_bo_map(b->bo, 0, 0, (uint32_t)b->width, (uint32_t)b->height,
+	               GBM_BO_TRANSFER_WRITE, &stride, &map_data);
+	if (p == NULL)
+		return;
+	for (y = 0; y < b->height; y++) {
+		uint32_t *row;
+
+		row = (uint32_t *)(p + (size_t)y * stride);
+		for (x = 0; x < b->width; x++)
+			row[x] = color;
+	}
+	gbm_bo_unmap(b->bo, map_data);
+}
+
+static void
+fb_done(
+	void                                *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb
+){
+	TClient *c;
+	FILE *f;
+
+	(void)fb;
+	c = (TClient *)data;
+	c->feedbacks++;
+	if (c->feedback_file == NULL)
+		return;
+	f = fopen(c->feedback_file, "w");
+	if (f != NULL) {
+		fprintf(f, "%lu\n", c->feedbacks);
+		fclose(f);
+	}
+}
+
+static void
+fb_table(
+	void                                *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	int32_t                              fd,
+	uint32_t                             size
+){
+	(void)data;
+	(void)fb;
+	(void)size;
+	close(fd);
+}
+
+static void
+fb_array(
+	void                                *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	struct wl_array                     *a
+){
+	(void)data;
+	(void)fb;
+	(void)a;
+}
+
+static void
+fb_void(
+	void                                *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb
+){
+	(void)data;
+	(void)fb;
+}
+
+static void
+fb_flags(
+	void                                *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	uint32_t                             flags
+){
+	(void)data;
+	(void)fb;
+	(void)flags;
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener fb_listener = {
+	fb_done, fb_table, fb_array, fb_void, fb_array, fb_array, fb_flags
+};
+
+/*
+ * gpu_init:
+ * @c: the client, after the registry
+ *
+ * Returns: 0 when everything --dmabuf/--syncobj asked for is there.
+ */
+static int
+gpu_init(
+	TClient *c
+){
+	const char *node;
+	int fd;
+
+	if (c->dmabuf == NULL) {
+		fprintf(stderr, "hop-test-client: no zwp_linux_dmabuf_v1\n");
+		return -1;
+	}
+	node = getenv("HOP_TEST_RENDER_NODE");
+	c->drm_fd = open(node != NULL ? node : "/dev/dri/renderD128",
+	                 O_RDWR | O_CLOEXEC);
+	if (c->drm_fd < 0)
+		return -1;
+	c->gbm = gbm_create_device(c->drm_fd);
+	if (c->gbm == NULL)
+		return -1;
+	c->feedback = zwp_linux_dmabuf_v1_get_default_feedback(c->dmabuf);
+	zwp_linux_dmabuf_feedback_v1_add_listener(c->feedback, &fb_listener, c);
+	if (!c->use_syncobj)
+		return 0;
+	if (c->sync_mgr == NULL) {
+		fprintf(stderr, "hop-test-client: no wp_linux_drm_syncobj_manager_v1\n");
+		return -1;
+	}
+	if (drmSyncobjCreate(c->drm_fd, 0, &c->sync_handle) != 0
+	    || drmSyncobjHandleToFD(c->drm_fd, c->sync_handle, &fd) != 0)
+		return -1;
+	c->timeline = wp_linux_drm_syncobj_manager_v1_import_timeline(c->sync_mgr,
+	                                                              fd);
+	close(fd);
+	return 0;
+}
+
+/*
+ * sync_points:
+ * @c: the client, about to commit a buffer
+ *
+ * The acquire point is signalled at once (the CPU wrote the pixels and
+ * is done); the release point is the compositor's to signal.
+ */
+static void
+sync_points(
+	TClient *c
+){
+	uint64_t acquire;
+	uint64_t release;
+
+	if (c->sync_surface == NULL)
+		return;
+	acquire = ++c->point;
+	release = ++c->point;
+	drmSyncobjTimelineSignal(c->drm_fd, &c->sync_handle, &acquire, 1);
+	wp_linux_drm_syncobj_surface_v1_set_acquire_point(c->sync_surface,
+		c->timeline, (uint32_t)(acquire >> 32), (uint32_t)acquire);
+	wp_linux_drm_syncobj_surface_v1_set_release_point(c->sync_surface,
+		c->timeline, (uint32_t)(release >> 32), (uint32_t)release);
+}
+#endif
+
 /*
  * get_buffer:
  * @c: the client
@@ -146,13 +419,30 @@ get_buffer(
 			continue;
 		if (b->wl != NULL && (b->width != c->width || b->height != c->height)) {
 			wl_buffer_destroy(b->wl);
-			munmap(b->data, b->size);
+			if (b->data != NULL)
+				munmap(b->data, b->size);
+			b->data = NULL;
+#ifdef HOP_TEST_GPU
+			if (b->bo != NULL)
+				gbm_bo_destroy(b->bo);
+			b->bo = NULL;
+#endif
 			b->wl = NULL;
 		}
 		if (b->wl != NULL)
 			return b;
 		b->width = c->width;
 		b->height = c->height;
+#ifdef HOP_TEST_GPU
+		if (c->use_dmabuf) {
+			static int made = 0;
+
+			if (make_dmabuf(c, b, made++ == 0) != 0)
+				return NULL;
+			wl_buffer_add_listener(b->wl, &buffer_listener, b);
+			return b;
+		}
+#endif
 		b->size = (size_t)b->width * (size_t)b->height * 4;
 		fd = make_shm_fd(b->size);
 		if (fd < 0)
@@ -226,10 +516,18 @@ draw(
 	color = c->color;
 	if (c->animate)
 		color = (color & 0xffffff00u) | (uint32_t)(0x40 + (c->frames % 0x80));
-	px = (uint32_t *)b->data;
-	n = (size_t)b->width * (size_t)b->height;
-	for (i = 0; i < n; i++)
-		px[i] = color;
+#ifdef HOP_TEST_GPU
+	if (b->bo != NULL) {
+		fill_dmabuf(b, color);
+		sync_points(c);
+	} else
+#endif
+	{
+		px = (uint32_t *)b->data;
+		n = (size_t)b->width * (size_t)b->height;
+		for (i = 0; i < n; i++)
+			px[i] = color;
+	}
 	wl_surface_attach(c->surface, b->wl, 0, 0);
 	wl_surface_damage_buffer(c->surface, 0, 0, b->width, b->height);
 	if (c->animate) {
@@ -529,6 +827,15 @@ reg_global(
 		c->seat = wl_registry_bind(reg, name, &wl_seat_interface,
 		                           version < 5 ? version : 5);
 		wl_seat_add_listener(c->seat, &seat_listener, c);
+#ifdef HOP_TEST_GPU
+	} else if (strcmp(iface, "zwp_linux_dmabuf_v1") == 0 && version >= 4) {
+		c->dmabuf = wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface,
+		                             4);
+	} else if (strcmp(iface, "wp_linux_drm_syncobj_manager_v1") == 0) {
+		c->sync_mgr = wl_registry_bind(reg, name,
+		                               &wp_linux_drm_syncobj_manager_v1_interface,
+		                               1);
+#endif
 	} else if (strcmp(iface, "wl_output") == 0) {
 		/* bound and never used: its global goes away at a migration */
 		wl_registry_bind(reg, name, &wl_output_interface, 1);
@@ -600,6 +907,14 @@ main(
 	c.app_id = "hop-test";
 	c.running = 1;
 	for (i = 1; i < argc; i++) {
+		/* whether this build has the GPU half, for a test deciding to skip */
+		if (strcmp(argv[i], "--has-gpu") == 0) {
+#ifdef HOP_TEST_GPU
+			return 0;
+#else
+			return 1;
+#endif
+		}
 		if (strcmp(argv[i], "--out") == 0 && i + 1 < argc)
 			c.out = argv[++i];
 		else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
@@ -612,6 +927,12 @@ main(
 			c.animate = 1;
 		else if (strcmp(argv[i], "--subsurface") == 0)
 			c.want_subsurface = 1;
+		else if (strcmp(argv[i], "--dmabuf") == 0)
+			c.use_dmabuf = 1;
+		else if (strcmp(argv[i], "--syncobj") == 0)
+			c.use_syncobj = 1;
+		else if (strcmp(argv[i], "--feedback") == 0 && i + 1 < argc)
+			c.feedback_file = argv[++i];
 	}
 	if (c.out != NULL) {
 		f = fopen(c.out, "w");
@@ -642,7 +963,23 @@ main(
 		return 3;
 	}
 
+#ifdef HOP_TEST_GPU
+	if (c.use_dmabuf && gpu_init(&c) != 0) {
+		fprintf(stderr, "hop-test-client: no GPU path\n");
+		return 6;
+	}
+#else
+	if (c.use_dmabuf) {
+		fprintf(stderr, "hop-test-client: built without GBM\n");
+		return 6;
+	}
+#endif
 	c.surface = wl_compositor_create_surface(c.compositor);
+#ifdef HOP_TEST_GPU
+	if (c.use_syncobj && c.sync_mgr != NULL)
+		c.sync_surface = wp_linux_drm_syncobj_manager_v1_get_surface(c.sync_mgr,
+		                                                             c.surface);
+#endif
 	c.xdg_surface = xdg_wm_base_get_xdg_surface(c.wm_base, c.surface);
 	xdg_surface_add_listener(c.xdg_surface, &xdg_surface_listener, &c);
 	c.toplevel = xdg_surface_get_toplevel(c.xdg_surface);

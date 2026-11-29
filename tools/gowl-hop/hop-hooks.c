@@ -88,6 +88,13 @@ typedef struct {
 	gint confined_unconfined;
 	gint toplevel_set_title;
 	gint toplevel_set_app_id;
+	gint params_create;
+	gint params_create_immed;
+	gint params_created;
+	gint syncobj_get_surface;
+	gint syncobj_set_acquire;
+	gint syncobj_set_release;
+	gint feedback_main_device;
 } HopOps;
 
 static HopOps ops;
@@ -106,6 +113,9 @@ static HopIface *if_feedback;
 static HopIface *if_token;
 static HopIface *if_locked;
 static HopIface *if_confined;
+static HopIface *if_params;
+static HopIface *if_syncobj_surface;
+static HopIface *if_dmabuf_feedback;
 
 typedef enum {
 	ROLE_NONE = 0,
@@ -133,6 +143,7 @@ typedef struct {
 	HopObject *role_obj;        /* the xdg_surface or wl_subsurface */
 	HopObject *sub_parent;      /* subsurface: the parent surface (ref) */
 	GQueue     stack;           /* HopStackOp* */
+	HopObject *syncobj;         /* its wp_linux_drm_syncobj_surface_v1 */
 } HopSurface;
 
 typedef struct {
@@ -163,6 +174,25 @@ typedef struct {
 	HopObject *focus;           /* the surface with the focus (ref) */
 	guint      touches;         /* touch points down */
 } HopFocus;
+
+/* zwp_linux_buffer_params_v1: what `create' asked for */
+typedef struct {
+	gint32   width;
+	gint32   height;
+	guint32  format;
+	guint32  flags;
+	gboolean asked;
+} HopParams;
+
+/* wp_linux_drm_syncobj_surface_v1: the last points set */
+typedef struct {
+	HopObject *acquire;         /* timeline (ref) */
+	guint32    acquire_hi;
+	guint32    acquire_lo;
+	HopObject *release;         /* timeline (ref) */
+	guint32    release_hi;
+	guint32    release_lo;
+} HopSyncPoints;
 
 typedef struct {
 	gboolean committed;
@@ -809,6 +839,218 @@ static const HopHooks constraint_hooks = {
 	NULL, NULL, constraint_event, NULL, NULL, NULL, FALSE, FALSE
 };
 
+/* ------------------------------------------------------- GPU buffers */
+
+/*
+ * params_request:
+ *
+ * `create' (the asynchronous form) is remembered: the buffer arrives
+ * later as an event, and its record is written then.
+ */
+static gboolean
+params_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopParams *p;
+
+	if ((gint)opcode != ops.params_create)
+		return TRUE;
+	p = (HopParams *)hop_object_hook_data(obj, sizeof(HopParams));
+	p->width = args->v[0].i;
+	p->height = args->v[1].i;
+	p->format = args->v[2].u;
+	p->flags = args->v[3].u;
+	p->asked = TRUE;
+	return TRUE;
+}
+
+/*
+ * params_event:
+ *
+ * `created' hands the program a buffer the compositor made.  An object
+ * an event made is normally never rebuilt -- but this one is exactly
+ * what `create_immed' on the same params makes, so it gets that record
+ * and moves like any other buffer.
+ */
+static gboolean
+params_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopParams *p;
+	HopObject *buf;
+	HopArgs *rec;
+
+	if ((gint)opcode != ops.params_created)
+		return TRUE;
+	buf = args->obj[0];
+	p = (HopParams *)hop_object_hook_data(obj, sizeof(HopParams));
+	if (buf == NULL || !p->asked || buf->create_args != NULL)
+		return TRUE;
+	rec = g_new0(HopArgs, 1);
+	rec->n = 5;
+	memcpy(rec->type, "niiuu", 5);
+	rec->obj[0] = buf;
+	rec->v[1].i = p->width;
+	rec->v[2].i = p->height;
+	rec->v[3].u = p->format;
+	rec->v[4].u = p->flags;
+	buf->create_args = rec;
+	buf->create_opcode = (guint)ops.params_create_immed;
+	buf->event_created = FALSE;
+	return TRUE;
+}
+
+static const HopHooks params_hooks = {
+	params_request, NULL, params_event, NULL, NULL, NULL, TRUE, FALSE
+};
+
+/* timelines are imported from an fd the record keeps */
+static const HopHooks timeline_hooks = {
+	NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE
+};
+
+static void
+syncobj_manager_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopSurface *s;
+
+	(void)obj;
+	if ((gint)opcode != ops.syncobj_get_surface || child == NULL)
+		return;
+	s = surface_of(args->obj[1]);
+	if (s != NULL)
+		s->syncobj = child;
+}
+
+static const HopHooks syncobj_manager_hooks = {
+	NULL, syncobj_manager_after_request, NULL, NULL, NULL, NULL, TRUE, FALSE
+};
+
+static HopSyncPoints *
+points_of(
+	HopObject *obj
+){
+	return (HopSyncPoints *)hop_object_hook_data(obj, sizeof(HopSyncPoints));
+}
+
+/*
+ * syncobj_after_request:
+ *
+ * The points are per commit, so they are not replayed with the other
+ * state: the rebuild sets the last ones together with the buffer they
+ * belong to.  Signalling a release point the old compositor already
+ * signalled is harmless (a waiter is satisfied by any fence at or past
+ * its point); one it had not is exactly what the program waits for.
+ */
+static void
+syncobj_after_request(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args,
+	HopObject *child
+){
+	HopSyncPoints *pt;
+
+	(void)child;
+	pt = points_of(obj);
+	if ((gint)opcode == ops.syncobj_set_acquire) {
+		set_ref(&pt->acquire, args->obj[0]);
+		pt->acquire_hi = args->v[1].u;
+		pt->acquire_lo = args->v[2].u;
+	} else if ((gint)opcode == ops.syncobj_set_release) {
+		set_ref(&pt->release, args->obj[0]);
+		pt->release_hi = args->v[1].u;
+		pt->release_lo = args->v[2].u;
+	}
+}
+
+static void
+syncobj_destroyed(
+	HopObject *obj
+){
+	HopSyncPoints *pt;
+	HopSurface *s;
+
+	pt = points_of(obj);
+	set_ref(&pt->acquire, NULL);
+	set_ref(&pt->release, NULL);
+	if (obj->create_args != NULL && obj->create_args->n >= 2) {
+		s = surface_of(obj->create_args->obj[1]);
+		if (s != NULL && s->syncobj == obj)
+			s->syncobj = NULL;
+	}
+}
+
+static const HopHooks syncobj_surface_hooks = {
+	NULL, syncobj_after_request, NULL, NULL, syncobj_destroyed, NULL,
+	FALSE, FALSE
+};
+
+/*
+ * feedback_event:
+ *
+ * The compositor's main device, as dmabuf feedback reports it: the GPU
+ * the program's buffers live on.  A migration compares it with the
+ * target's.
+ */
+static gboolean
+feedback_event(
+	HopObject *obj,
+	guint      opcode,
+	HopArgs   *args
+){
+	HopApp *app;
+	dev_t dev;
+
+	if ((gint)opcode != ops.feedback_main_device || args->v[0].a == NULL
+	    || args->v[0].a->size != sizeof(dev_t))
+		return TRUE;
+	memcpy(&dev, args->v[0].a->data, sizeof(dev_t));
+	app = obj->client->app;
+	app->gpu_dev = (guint64)dev;
+	app->gpu_known = TRUE;
+	return TRUE;
+}
+
+static const HopHooks dmabuf_feedback_hooks = {
+	NULL, NULL, feedback_event, NULL, NULL, NULL, FALSE, FALSE
+};
+
+/**
+ * hop_hooks_uses_gpu:
+ * @client: a client
+ *
+ * Returns: TRUE when it has GPU buffers, or the means to make them.
+ */
+gboolean
+hop_hooks_uses_gpu(
+	HopClient *client
+){
+	GList *l;
+
+	for (l = client->objects.head; l != NULL; l = l->next) {
+		HopObject *obj;
+
+		obj = (HopObject *)l->data;
+		if (obj->dead || obj->resource == NULL)
+			continue;
+		if (obj->info == if_params || obj->info == if_syncobj_surface
+		    || g_strcmp0(obj->info->name, "zwp_linux_dmabuf_v1") == 0
+		    || (obj->info == if_buffer && obj->parent != NULL
+		        && obj->parent->info == if_params))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* ---------------------------------------------------------------- */
 
 /*
@@ -899,6 +1141,9 @@ hop_hooks_install(void)
 	if_confined = must("zwp_confined_pointer_v1");
 	wm_base = must("xdg_wm_base");
 	subcomp = must("wl_subcompositor");
+	if_params = must("zwp_linux_buffer_params_v1");
+	if_syncobj_surface = must("wp_linux_drm_syncobj_surface_v1");
+	if_dmabuf_feedback = must("zwp_linux_dmabuf_feedback_v1");
 
 	ops.surface_attach = op_of(if_surface, "attach", TRUE);
 	ops.surface_frame = op_of(if_surface, "frame", TRUE);
@@ -933,6 +1178,16 @@ hop_hooks_install(void)
 	ops.confined_unconfined = op_of(if_confined, "unconfined", FALSE);
 	ops.toplevel_set_title = op_of(if_xdg_toplevel, "set_title", TRUE);
 	ops.toplevel_set_app_id = op_of(if_xdg_toplevel, "set_app_id", TRUE);
+	ops.params_create = op_of(if_params, "create", TRUE);
+	ops.params_create_immed = op_of(if_params, "create_immed", TRUE);
+	ops.params_created = op_of(if_params, "created", FALSE);
+	ops.syncobj_get_surface = op_of(must("wp_linux_drm_syncobj_manager_v1"),
+	                                "get_surface", TRUE);
+	ops.syncobj_set_acquire = op_of(if_syncobj_surface, "set_acquire_point",
+	                                TRUE);
+	ops.syncobj_set_release = op_of(if_syncobj_surface, "set_release_point",
+	                                TRUE);
+	ops.feedback_main_device = op_of(if_dmabuf_feedback, "main_device", FALSE);
 
 	set_hooks("wl_surface", &surface_hooks);
 	set_hooks("wl_callback", &callback_hooks);
@@ -952,6 +1207,11 @@ hop_hooks_install(void)
 	set_hooks("xdg_activation_token_v1", &token_hooks);
 	set_hooks("zwp_locked_pointer_v1", &constraint_hooks);
 	set_hooks("zwp_confined_pointer_v1", &constraint_hooks);
+	set_hooks("zwp_linux_buffer_params_v1", &params_hooks);
+	set_hooks("wp_linux_drm_syncobj_timeline_v1", &timeline_hooks);
+	set_hooks("wp_linux_drm_syncobj_manager_v1", &syncobj_manager_hooks);
+	set_hooks("wp_linux_drm_syncobj_surface_v1", &syncobj_surface_hooks);
+	set_hooks("zwp_linux_dmabuf_feedback_v1", &dmabuf_feedback_hooks);
 }
 
 /**
@@ -1115,9 +1375,33 @@ hop_hooks_rebuild(
 		HopSurface *s;
 		GList *k;
 
+		gboolean shown;
+
 		obj = (HopObject *)l->data;
 		s = surface_data(obj);
-		if (s->buffer != NULL && hop_materialize(mig, s->buffer) != NULL) {
+		shown = s->buffer != NULL && hop_materialize(mig, s->buffer) != NULL;
+
+		/* explicit sync: the buffer's last points come with it, or the
+		 * buffer cannot (a commit without them is a protocol error) */
+		if (shown && s->syncobj != NULL && s->syncobj->next_proxy != NULL) {
+			HopSyncPoints *pt;
+
+			pt = points_of(s->syncobj);
+			if (pt->acquire != NULL && pt->release != NULL
+			    && hop_materialize(mig, pt->acquire) != NULL
+			    && hop_materialize(mig, pt->release) != NULL) {
+				hop_send(s->syncobj, mig, (guint)ops.syncobj_set_acquire,
+				         "ouu", pt->acquire, pt->acquire_hi,
+				         pt->acquire_lo);
+				hop_send(s->syncobj, mig, (guint)ops.syncobj_set_release,
+				         "ouu", pt->release, pt->release_hi,
+				         pt->release_lo);
+			} else {
+				shown = FALSE;
+			}
+		}
+
+		if (shown) {
 			hop_send(obj, mig, (guint)ops.surface_attach, "oii",
 			         s->buffer, 0, 0);
 			if (obj->version >= 4)
@@ -1129,14 +1413,17 @@ hop_hooks_rebuild(
 			if (s->buffer->info == if_buffer)
 				((HopBuffer *)hop_object_hook_data(s->buffer,
 					sizeof(HopBuffer)))->on_next = TRUE;
-		}
-		for (k = s->frames; k != NULL; k = k->next) {
-			HopObject *cb;
 
-			cb = (HopObject *)k->data;
-			if (cb->resource != NULL && cb->create_args != NULL)
-				hop_marshal(obj, mig, (guint)ops.surface_frame,
-				            cb->create_args, cb);
+			/* a surface shown gets its frames; one that is not would
+			 * never answer them, so the swap answers them instead */
+			for (k = s->frames; k != NULL; k = k->next) {
+				HopObject *cb;
+
+				cb = (HopObject *)k->data;
+				if (cb->resource != NULL && cb->create_args != NULL)
+					hop_marshal(obj, mig, (guint)ops.surface_frame,
+					            cb->create_args, cb);
+			}
 		}
 		hop_send(obj, mig, (guint)ops.surface_commit, "");
 	}

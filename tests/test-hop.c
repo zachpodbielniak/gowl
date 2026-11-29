@@ -38,6 +38,10 @@
  *                         migration to B brings it back
  *   /hop/unreachable      a target that is not there: refused, nothing
  *                         moves
+ *   /hop/dmabuf           GPU buffers (GBM, linear) on gles2 compositors:
+ *                         frames keep coming, the dmabuf feedback is sent
+ *                         again after the move, the picture is right
+ *   /hop/syncobj          the same with explicit sync (drm-syncobj)
  *
  * Skips itself when the binaries are not built.
  */
@@ -205,6 +209,8 @@ wait_path(
  * A headless gowl in a fresh runtime directory: pixman, one output,
  * a keyboard on the seat (so typing has somewhere to go), no systemd.
  */
+static const gchar *comp_renderer = "pixman";
+
 static gboolean
 comp_start(
 	Proc *c
@@ -227,7 +233,10 @@ comp_start(
 	env = base_env(c->dir);
 	env = g_environ_setenv(env, "WLR_BACKENDS", "headless", TRUE);
 	env = g_environ_setenv(env, "WLR_HEADLESS_OUTPUTS", "1", TRUE);
-	env = g_environ_setenv(env, "WLR_RENDERER", "pixman", TRUE);
+	env = g_environ_setenv(env, "WLR_RENDERER", comp_renderer, TRUE);
+	if (g_strcmp0(comp_renderer, "pixman") != 0)
+		env = g_environ_setenv(env, "WLR_RENDER_DRM_DEVICE",
+		                       "/dev/dri/renderD128", TRUE);
 	env = g_environ_setenv(env, "WLR_LIBINPUT_NO_DEVICES", "1", TRUE);
 	env = g_environ_setenv(env, "GOWL_DISABLE_SYSTEMD", "1", TRUE);
 	env = g_environ_setenv(env, "GOWL_SEAT_KEYBOARD", "always", TRUE);
@@ -875,6 +884,113 @@ test_unreachable(void)
 	proc_free(&a);
 }
 
+/*
+ * gpu_available:
+ *
+ * A render node, and a test client built with GBM.
+ */
+static gboolean
+gpu_available(void)
+{
+	g_autofree gchar *tc = bin("hop-test-client");
+	gchar *argv[3];
+	gint status;
+
+	if (!have_binaries() || access("/dev/dri/renderD128", R_OK | W_OK) != 0)
+		return FALSE;
+	argv[0] = tc;
+	argv[1] = (gchar *)"--has-gpu";
+	argv[2] = NULL;
+	if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL,
+	                  &status, NULL))
+		return FALSE;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static gulong
+read_count(
+	const gchar *path
+){
+	g_autofree gchar *t = NULL;
+
+	if (!g_file_get_contents(path, &t, NULL, NULL))
+		return 0;
+	return (gulong)g_ascii_strtoull(t, NULL, 10);
+}
+
+static void
+gpu_case(
+	gboolean syncobj
+){
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *frames = NULL;
+	g_autofree gchar *fb = NULL;
+	gchar *args[8];
+	gint64 geom[5];
+	gulong fb_before;
+	guint n;
+	gint i;
+
+	if (!gpu_available()) {
+		g_test_skip("no render node, or hop-test-client built without GBM");
+		return;
+	}
+	comp_renderer = "gles2";
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	comp_renderer = "pixman";
+	frames = g_build_filename(a.dir, "frames", NULL);
+	fb = g_build_filename(a.dir, "feedback", NULL);
+	n = 0;
+	args[n++] = (gchar *)"--dmabuf";
+	args[n++] = (gchar *)"--animate";
+	args[n++] = (gchar *)"--frames";
+	args[n++] = frames;
+	args[n++] = (gchar *)"--feedback";
+	args[n++] = fb;
+	if (syncobj)
+		args[n++] = (gchar *)"--syncobj";
+	args[n] = NULL;
+	g_assert_true(hop_start(&h, &a, (const gchar *const *)args, NULL));
+	g_assert_cmpint(wait_window(&a, "hop-test", NULL), >=, 0);
+	g_assert_true(frames_advance(frames));
+	for (i = 0; i < 40 && read_count(fb) == 0; i++)
+		g_usleep(50000);
+	fb_before = read_count(fb);
+	g_assert_cmpuint(fb_before, >=, 1);
+
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", bdisp, NULL), ==, 0);
+	g_assert_cmpint(wait_window(&b, "hop-test", geom), >=, 0);
+	g_assert_cmpint(find_window(&a, "hop-test", NULL), ==, -1);
+
+	/* still drawing, told about B's formats, and visible */
+	g_assert_true(frames_advance(frames));
+	for (i = 0; i < 40 && read_count(fb) <= fb_before; i++)
+		g_usleep(50000);
+	g_assert_cmpuint(read_count(fb), >, fb_before);
+	g_assert_cmpuint(pixel(&b, (gint)(geom[0] + geom[2] / 2),
+	                       (gint)(geom[1] + geom[3] / 2)) & 0xffff00u,
+	                 ==, TEST_COLOR & 0xffff00u);
+
+	proc_free(&h);
+	proc_free(&b);
+	proc_free(&a);
+}
+
+static void
+test_dmabuf(void)
+{
+	gpu_case(FALSE);
+}
+
+static void
+test_syncobj(void)
+{
+	gpu_case(TRUE);
+}
+
 int
 main(
 	int    argc,
@@ -887,5 +1003,7 @@ main(
 	g_test_add_func("/hop/target-dies", test_target_dies);
 	g_test_add_func("/hop/detached", test_detached);
 	g_test_add_func("/hop/unreachable", test_unreachable);
+	g_test_add_func("/hop/dmabuf", test_dmabuf);
+	g_test_add_func("/hop/syncobj", test_syncobj);
 	return g_test_run();
 }

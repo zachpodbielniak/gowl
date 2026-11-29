@@ -45,6 +45,7 @@
 
 #include <wayland-client-protocol.h>
 #include <string.h>
+#include <sys/sysmacros.h>
 
 struct _HopMigration {
 	HopClient *client;
@@ -386,6 +387,60 @@ swap(
 	mig_free(mig);
 }
 
+/*
+ * gpu_check:
+ * @app: the process
+ * @target: where it would move
+ * @deadline: monotonic time (µs)
+ * @error: return location for an error
+ *
+ * A program with dmabufs (or the means to make them) moves only to a
+ * compositor on the same render device: its buffers are memory of one
+ * GPU, and its driver allocated them for that GPU.  The device in use
+ * is known from the feedback the program has received, or asked of
+ * the current compositor; a compositor that does not say is trusted.
+ *
+ * Returns: TRUE when the move may go ahead.
+ */
+static gboolean
+gpu_check(
+	HopApp      *app,
+	const gchar *target,
+	gint64       deadline,
+	GError     **error
+){
+	g_autoptr(GError) ignored = NULL;
+	gboolean uses;
+	guint64 here;
+	guint64 there;
+	GList *l;
+
+	uses = FALSE;
+	for (l = app->clients; l != NULL && !uses; l = l->next)
+		uses = hop_hooks_uses_gpu((HopClient *)l->data);
+	if (!uses)
+		return TRUE;
+
+	here = app->gpu_dev;
+	if (!app->gpu_known) {
+		if (app->detached
+		    || !hop_conn_probe_gpu(app->target, deadline, &here, &ignored))
+			return TRUE;
+	}
+	g_clear_error(&ignored);
+	if (!hop_conn_probe_gpu(target, deadline, &there, &ignored))
+		return TRUE;
+	if (here != there) {
+		g_set_error(error, HOP_ERROR, HOP_ERROR_REFUSED,
+		            "%s renders on device %u:%u, the program's buffers are "
+		            "on %u:%u: GPU buffers cannot move between GPUs", target,
+		            major((dev_t)there), minor((dev_t)there),
+		            major((dev_t)here), minor((dev_t)here));
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /**
  * hop_app_migrate:
  * @app: the process
@@ -424,6 +479,11 @@ hop_app_migrate(
 	timeout_ms = MIN(timeout_ms, HOP_MAX_TIMEOUT_MS);
 	started = g_get_monotonic_time();
 	deadline = started + (gint64)timeout_ms * 1000;
+
+	/* GPU buffers live on one device: they do not move to another */
+	if (!gpu_check(app, target, deadline, error))
+		return FALSE;
+
 	app->migrating = TRUE;
 	hop_app_flush(app);
 

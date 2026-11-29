@@ -141,10 +141,21 @@ A program is offered only what is on the allow list *and* what the compositor ha
 - =wp_viewporter=, =wp_fractional_scale_manager_v1=, =wp_single_pixel_buffer_manager_v1=, =wp_presentation=
 - =wp_cursor_shape_manager_v1=, =zwp_relative_pointer_manager_v1=, =zwp_pointer_constraints_v1=
 - =xdg_activation_v1=, =wp_content_type_manager_v1=, =wp_tearing_control_manager_v1=, =zwp_idle_inhibit_manager_v1=
+- =zwp_linux_dmabuf_v1=, =wp_linux_drm_syncobj_manager_v1= (see [[*GPU buffers][GPU buffers]])
 
 =wl_output= belongs to one compositor and does not move; everything else on the list is *stable*: the program's object is rebuilt on the target.  The =wl_seat= global stays the same one; the target's keymap is sent, then its enters.
 
 Some interfaces are *never* offered, whatever the allow list says, because a program behind gowl-hop must not use them at all: reading other windows (=wlr-screencopy=, =wlr-export-dmabuf=, =ext-image-copy-capture=), other programs' clipboards (=wlr-data-control=, =ext-data-control=), synthesizing input (virtual pointer and keyboard, input-method, gowl's input-capture), taking the session (=ext-session-lock=), changing outputs (gamma, output management, output power), seeing other windows (=wlr-foreign-toplevel=, =ext-foreign-toplevel-list=, =ext-workspace=) and placing itself above them (=wlr-layer-shell=).
+
+** GPU buffers
+
+A dmabuf is memory of one GPU, allocated by the program's driver for that GPU, so a program with dmabufs moves only to a compositor *on the same render device*.  The device the program is on is known from the dmabuf feedback it received (its =main_device=), or asked of the current compositor; the target is asked on a connection of its own (=hop_conn_probe_gpu=).  Different devices: the migration is refused (=-32002=) and says which two.  A compositor that does not say (no linux-dmabuf v4) is trusted.  A nested or headless gowl meant to receive GPU programs must therefore run gles2 or vulkan on the same node (=WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128=), not pixman.
+
+What is recorded:
+
+- =zwp_linux_buffer_params_v1= keeps its planes (=add= accumulates, the fds stay open) and is a ghost after the program destroys it.  A buffer made by =create_immed= is rebuilt the same way; one made by the asynchronous =create= arrives as an event (=created=), and is given the record =create_immed= on the same params would have had, so it moves like any other.
+- Dmabuf feedback objects are made again on the target, which therefore sends its whole feedback (format table, main device, tranches); the program receives it after the swap and reallocates if its modifiers are not in it any more.
+- =wp_linux_drm_syncobj_timeline_v1= is imported again from the fd the record keeps.  Acquire and release points are per commit, so they are not replayed with the other state: the rebuild sets the *last* ones together with the buffer they belong to.  A release point the old compositor already signalled is signalled again by the new one, which is harmless (a waiter is satisfied by any fence at or past its point); one it had not is exactly what the program is waiting for.  A surface with explicit sync whose points are unknown is not given its buffer, and its frame callbacks are answered at the swap.
 
 ** Detached
 
@@ -155,7 +166,7 @@ When the compositor a program is on goes away, gowl-hop does not take the progra
 | Phase | What | State |
 |-------+------+-------|
 | 1 | the core of an shm client: the globals above, popups, subsurfaces, frame callbacks, focus, outputs | done, tested end to end |
-| 2 | GPU buffers: =linux-dmabuf= v5 with feedback, =linux-drm-syncobj= | not yet |
+| 2 | GPU buffers: =linux-dmabuf= with feedback, =linux-drm-syncobj= | done, tested end to end (gles2) |
 | 3 | clipboard, drag and drop, text input | not yet |
 | 4 | X11 programs through =xwayland-satellite= | not yet |
 
@@ -174,12 +185,15 @@ gowl's own Xwayland cannot move: its windows are the compositor's.  The plan is 
 
 Built and installed with gowl (=make=, =make install=); the rules are in =tools/gowl-hop/hop.mk=, the tool's own build in =tools/gowl-hop/Makefile=.  Build dependencies, as Fedora packages: =glib2-devel=, =json-glib-devel=, =wayland-devel=, =wayland-protocols-devel=, =libxkbcommon-devel= and =cairo-devel= (the test client and the test), all already gowl's.
 
+The test client's GPU half (=--dmabuf=, =--syncobj=) also needs =mesa-libgbm-devel= and =libdrm-devel=; without them it builds without it and the GPU tests skip.
+
 =tests/test-hop.c= runs two *private* headless gowls (=WLR_BACKENDS=headless=, each with its own =XDG_RUNTIME_DIR=, so neither can touch a live session), gowl-hop in a third directory, and =tests/hop-test-client.c= behind it, each as a separate process:
 
 - =/hop/migrate=: on A and typed into; moved to B; the same pid, mapped on B with its colour, nothing left on A, typing reaches the same process, =list= shows it;
 - =/hop/animated=: frame callbacks keep coming after the move, and a subsurface is rebuilt where it was; then back to A;
 - =/hop/target-dies=: B is killed in the middle of the rebuild (=GOWL_HOP_TEST_STALL_MS= holds the rebuild open); the migration fails, the program is still on A and still typed into, and a later migration succeeds;
 - =/hop/detached=: A dies; the program waits, detached, and a migration to B brings it back;
-- =/hop/unreachable=: a target that is not there is refused and nothing moves.
+- =/hop/unreachable=: a target that is not there is refused and nothing moves;
+- =/hop/dmabuf=, =/hop/syncobj=: GBM buffers (the first made with the asynchronous =create=) on two gles2 compositors, with and without explicit sync: frames keep coming, the feedback is sent again, the picture is right.  Skipped without a render node.  The cross-GPU refusal is not tested: it needs two GPUs.
 
 =GOWL_HOP_TEST_KEEP=1= keeps the runtime directories (logs included) for a failed run.

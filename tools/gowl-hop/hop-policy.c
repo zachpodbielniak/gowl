@@ -70,6 +70,9 @@ static const HopAllowed allowed[] = {
 	{ "wp_content_type_manager_v1",          FALSE },
 	{ "wp_tearing_control_manager_v1",       FALSE },
 	{ "zwp_idle_inhibit_manager_v1",         FALSE },
+	/* phase 2: GPU buffers (same GPU only: see hop_migrate's check) */
+	{ "zwp_linux_dmabuf_v1",                 FALSE },
+	{ "wp_linux_drm_syncobj_manager_v1",     FALSE },
 	{ NULL,                                  FALSE }
 };
 
@@ -122,6 +125,9 @@ static const HopOverride overrides[] = {
 	{ "zwp_text_input_v3.set_text_change_cause", HOP_REPLAY_NONE, NULL },
 	{ "zwp_text_input_v3.set_content_type",    HOP_REPLAY_NONE, NULL },
 	{ "zwp_text_input_v3.set_cursor_rectangle", HOP_REPLAY_NONE, NULL },
+	/* per-commit points: the rebuild sets them itself, with the buffer */
+	{ "wp_linux_drm_syncobj_surface_v1.set_acquire_point", HOP_REPLAY_NONE, NULL },
+	{ "wp_linux_drm_syncobj_surface_v1.set_release_point", HOP_REPLAY_NONE, NULL },
 	/* accumulating */
 	{ "wl_region.add",                         HOP_REPLAY_ALL,  NULL },
 	{ "wl_region.subtract",                    HOP_REPLAY_ALL,  NULL },

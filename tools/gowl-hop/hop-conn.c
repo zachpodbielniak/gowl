@@ -31,6 +31,7 @@
 
 #include <wayland-client-protocol.h>
 #include <wayland-server-protocol.h>
+#include "linux-dmabuf-v1-client-protocol.h"
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
@@ -575,4 +576,189 @@ hop_conn_finish_syncs(
 ){
 	while (conn->syncs != NULL)
 		sync_finish((HopSync *)conn->syncs->data, 0);
+}
+
+/* ------------------------------------------------------- GPU probe */
+
+typedef struct {
+	guint64  dev;
+	gboolean have_dev;
+	gboolean done;
+	struct zwp_linux_dmabuf_v1 *dmabuf;
+} HopProbe;
+
+static void
+probe_global(
+	void               *data,
+	struct wl_registry *registry,
+	uint32_t            name,
+	const char         *interface,
+	uint32_t            version
+){
+	HopProbe *p;
+
+	p = (HopProbe *)data;
+	if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0
+	    && version >= 4 && p->dmabuf == NULL)
+		p->dmabuf = wl_registry_bind(registry, name,
+		                             &zwp_linux_dmabuf_v1_interface, 4);
+}
+
+static void
+probe_global_remove(
+	void               *data,
+	struct wl_registry *registry,
+	uint32_t            name
+){
+	(void)data;
+	(void)registry;
+	(void)name;
+}
+
+static const struct wl_registry_listener probe_registry_listener = {
+	probe_global, probe_global_remove
+};
+
+static void
+fb_done(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb
+){
+	(void)fb;
+	((HopProbe *)data)->done = TRUE;
+}
+
+static void
+fb_format_table(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	int32_t                               fd,
+	uint32_t                              size
+){
+	(void)data;
+	(void)fb;
+	(void)size;
+	close(fd);
+}
+
+static void
+fb_main_device(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	struct wl_array                      *device
+){
+	HopProbe *p;
+	dev_t dev;
+
+	(void)fb;
+	p = (HopProbe *)data;
+	if (device->size != sizeof(dev_t))
+		return;
+	memcpy(&dev, device->data, sizeof(dev_t));
+	p->dev = (guint64)dev;
+	p->have_dev = TRUE;
+}
+
+static void
+fb_tranche_done(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb
+){
+	(void)data;
+	(void)fb;
+}
+
+static void
+fb_tranche_target_device(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	struct wl_array                      *device
+){
+	(void)data;
+	(void)fb;
+	(void)device;
+}
+
+static void
+fb_tranche_formats(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	struct wl_array                      *indices
+){
+	(void)data;
+	(void)fb;
+	(void)indices;
+}
+
+static void
+fb_tranche_flags(
+	void                                 *data,
+	struct zwp_linux_dmabuf_feedback_v1 *fb,
+	uint32_t                              flags
+){
+	(void)data;
+	(void)fb;
+	(void)flags;
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener probe_fb_listener = {
+	fb_done, fb_format_table, fb_main_device, fb_tranche_done,
+	fb_tranche_target_device, fb_tranche_formats, fb_tranche_flags
+};
+
+static gboolean
+probe_finished(
+	gpointer data
+){
+	return ((HopProbe *)data)->done;
+}
+
+/**
+ * hop_conn_probe_gpu:
+ * @target: a display
+ * @deadline: monotonic time (µs)
+ * @dev: (out): its main device (a dev_t)
+ * @error: return location for an error
+ *
+ * Asks @target, on a connection of its own, which device it renders
+ * on (its default dmabuf feedback).
+ *
+ * Returns: TRUE when @dev was set; FALSE with no @error when @target
+ *   does not say (no linux-dmabuf v4).
+ */
+gboolean
+hop_conn_probe_gpu(
+	const gchar *target,
+	gint64       deadline,
+	guint64     *dev,
+	GError     **error
+){
+	struct zwp_linux_dmabuf_feedback_v1 *fb;
+	HopClient tmp;
+	HopProbe p;
+	HopConn *conn;
+	gboolean ok;
+
+	memset(&tmp, 0, sizeof(tmp));
+	memset(&p, 0, sizeof(p));
+	conn = hop_conn_new(&tmp, target, TRUE, deadline, error);
+	if (conn == NULL)
+		return FALSE;
+	wl_registry_destroy(conn->registry);
+	conn->registry = wl_display_get_registry(conn->display);
+	wl_registry_add_listener(conn->registry, &probe_registry_listener, &p);
+	ok = hop_conn_roundtrip(conn, deadline, error);
+	if (ok && p.dmabuf != NULL) {
+		fb = zwp_linux_dmabuf_v1_get_default_feedback(p.dmabuf);
+		zwp_linux_dmabuf_feedback_v1_add_listener(fb, &probe_fb_listener, &p);
+		ok = hop_conn_wait(conn, probe_finished, &p, deadline, error);
+		zwp_linux_dmabuf_feedback_v1_destroy(fb);
+	}
+	if (p.dmabuf != NULL)
+		zwp_linux_dmabuf_v1_destroy(p.dmabuf);
+	hop_conn_free(conn);
+	if (!ok || !p.have_dev)
+		return FALSE;
+	*dev = p.dev;
+	return TRUE;
 }

@@ -62,7 +62,7 @@ PROTO_O = $(PROTO_C:.c=.o)
 SRCS = main.c hop-args.c hop-object.c hop-conn.c hop-server.c hop-policy.c \
        hop-hooks.c hop-migrate.c hop-control.c
 OBJS = $(SRCS:.c=.o) hop-proto-table.o $(PROTO_O)
-HDRS = hop.h hop-proto.h
+HDRS = hop.h hop-proto.h linux-dmabuf-v1-client-protocol.h
 OUT = $(OUTDIR)/gowl-hop
 
 # The test client: a plain xdg-shell client that draws a known colour,
@@ -71,8 +71,19 @@ OUT = $(OUTDIR)/gowl-hop
 TEST_CLIENT = $(OUTDIR)/hop-test-client
 TEST_CLIENT_SRC = ../../tests/hop-test-client.c
 TEST_CLIENT_HDRS = xdg-shell-client-protocol.h
+TEST_CLIENT_OBJS = xdg-shell-protocol.o
 TEST_CLIENT_LIBS = $(shell pkg-config --libs wayland-client xkbcommon) -lrt
 TEST_CLIENT_CFLAGS = $(shell pkg-config --cflags wayland-client xkbcommon)
+# The GPU half (--dmabuf, --syncobj) needs GBM and libdrm; without them
+# the client builds without it and the GPU tests skip.
+HAVE_GBM := $(shell pkg-config --exists gbm libdrm && echo 1 || echo 0)
+ifeq ($(HAVE_GBM),1)
+TEST_CLIENT_HDRS += linux-dmabuf-v1-client-protocol.h \
+                    linux-drm-syncobj-v1-client-protocol.h
+TEST_CLIENT_OBJS += linux-dmabuf-v1-protocol.o linux-drm-syncobj-v1-protocol.o
+TEST_CLIENT_LIBS += $(shell pkg-config --libs gbm libdrm)
+TEST_CLIENT_CFLAGS += $(shell pkg-config --cflags gbm libdrm) -DHOP_TEST_GPU=1
+endif
 
 all: $(OUT) $(TEST_CLIENT)
 
@@ -82,6 +93,12 @@ vpath %.xml $(sort $(dir $(PROTO_XML)))
 	$(WAYLAND_SCANNER) private-code $< $@
 
 xdg-shell-client-protocol.h: $(WP_DIR)/stable/xdg-shell/xdg-shell.xml
+	$(WAYLAND_SCANNER) client-header $< $@
+
+linux-dmabuf-v1-client-protocol.h: $(WP_DIR)/stable/linux-dmabuf/linux-dmabuf-v1.xml
+	$(WAYLAND_SCANNER) client-header $< $@
+
+linux-drm-syncobj-v1-client-protocol.h: $(WP_DIR)/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml
 	$(WAYLAND_SCANNER) client-header $< $@
 
 hop-gen: hop-gen.c
@@ -102,12 +119,13 @@ $(SRCS:.c=.o): %.o: %.c $(HDRS)
 $(OUT): $(OBJS)
 	$(CC) $(CSTD) -o $@ $(OBJS) $(PKG_LIBS)
 
-$(TEST_CLIENT): $(TEST_CLIENT_SRC) $(TEST_CLIENT_HDRS) xdg-shell-protocol.o
+$(TEST_CLIENT): $(TEST_CLIENT_SRC) $(TEST_CLIENT_HDRS) $(TEST_CLIENT_OBJS)
 	$(CC) $(CSTD) $(WARN) -I. $(TEST_CLIENT_CFLAGS) -o $@ \
-	    $(TEST_CLIENT_SRC) xdg-shell-protocol.o $(TEST_CLIENT_LIBS)
+	    $(TEST_CLIENT_SRC) $(TEST_CLIENT_OBJS) $(TEST_CLIENT_LIBS)
 
 clean:
 	rm -f $(OBJS) $(PROTO_C) hop-proto-table.c hop-gen \
-	    xdg-shell-client-protocol.h $(OUT) $(TEST_CLIENT)
+	    xdg-shell-client-protocol.h linux-dmabuf-v1-client-protocol.h \
+	    linux-drm-syncobj-v1-client-protocol.h $(OUT) $(TEST_CLIENT)
 
 .PHONY: all clean

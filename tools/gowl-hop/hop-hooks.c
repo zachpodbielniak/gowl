@@ -51,6 +51,8 @@
 
 #include "hop.h"
 
+#include <wayland-client-protocol.h>
+
 #include <string.h>
 
 /* resolved by name at install time, so no header supplies a number */
@@ -1636,6 +1638,42 @@ hop_hooks_skip_rebuild(
 	    && flags_of(obj)->defunct)
 		return TRUE;
 	return FALSE;
+}
+
+/**
+ * hop_hooks_lacks_capability:
+ * @obj: an object being rebuilt
+ * @conn: the connection it is being rebuilt on
+ *
+ * A wl_pointer, wl_keyboard or wl_touch whose capability @conn's seat
+ * does not have: asking for it would be wl_seat.missing_capability,
+ * and the target would kill the connection.  Such an object is left
+ * out of the rebuild and is dead after the swap -- its requests go
+ * nowhere -- and the application, told the target's capabilities by
+ * the seat's own event, releases it as it would on any hotplug.
+ * Objects made from it (a relative pointer, a constraint, a cursor
+ * shape device) cannot be made either, and go with it.
+ *
+ * Returns: TRUE when @obj must not be made on @conn.
+ */
+gboolean
+hop_hooks_lacks_capability(
+	HopObject *obj,
+	HopConn   *conn
+){
+	guint32 need;
+
+	if (conn == NULL || conn->seat_caps < 0)
+		return FALSE;
+	if (obj->info == if_pointer)
+		need = WL_SEAT_CAPABILITY_POINTER;
+	else if (obj->info == if_keyboard)
+		need = WL_SEAT_CAPABILITY_KEYBOARD;
+	else if (obj->info == if_touch)
+		need = WL_SEAT_CAPABILITY_TOUCH;
+	else
+		return FALSE;
+	return ((guint32)conn->seat_caps & need) == 0;
 }
 
 /* ---------------------------------------------------------------- */

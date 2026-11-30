@@ -111,6 +111,81 @@ up_global_free(
 	g_free(g);
 }
 
+/*
+ * The seat a migration target offers, asked on a wl_seat of gowl-hop's
+ * own before anything of the application's is made there.
+ */
+static void
+probe_seat_capabilities(
+	void           *data,
+	struct wl_seat *seat,
+	uint32_t        caps
+){
+	(void)seat;
+	*(gint *)data = (gint)caps;
+}
+
+static void
+probe_seat_name(
+	void           *data,
+	struct wl_seat *seat,
+	const char     *name
+){
+	(void)data;
+	(void)seat;
+	(void)name;
+}
+
+static const struct wl_seat_listener probe_seat_listener = {
+	probe_seat_capabilities,
+	probe_seat_name
+};
+
+/*
+ * probe_seat:
+ * @conn: a connection whose registry was read
+ * @deadline: monotonic time (µs) by which the answer must be in
+ * @error: return location for an error
+ *
+ * Records the capabilities of @conn's first seat in @conn->seat_caps.
+ * A seat that never had a pointer kills a connection that asks it for
+ * one (wl_seat.missing_capability), so a rebuild must know before it
+ * makes the application's wl_pointer, wl_keyboard and wl_touch there.
+ * A compositor with no seat leaves it at -1, and nothing is skipped.
+ *
+ * Returns: FALSE only when the connection failed.
+ */
+static gboolean
+probe_seat(
+	HopConn *conn,
+	gint64   deadline,
+	GError **error
+){
+	HopUpGlobal *g;
+	struct wl_seat *seat;
+	guint32 version;
+	gint caps;
+	gboolean ok;
+
+	conn->seat_caps = -1;
+	g = hop_conn_find_global(conn, wl_seat_interface.name);
+	if (g == NULL)
+		return TRUE;
+	/* release (v5) where there is one, so the probe leaves nothing */
+	version = MIN(g->version, 5u);
+	caps = -1;
+	seat = (struct wl_seat *)wl_registry_bind(conn->registry, g->name,
+	                                          &wl_seat_interface, version);
+	wl_seat_add_listener(seat, &probe_seat_listener, &caps);
+	ok = hop_conn_roundtrip(conn, deadline, error);
+	if (version >= 5)
+		wl_seat_release(seat);
+	else
+		wl_seat_destroy(seat);
+	conn->seat_caps = caps;
+	return ok;
+}
+
 /**
  * hop_conn_new:
  * @client: the application connection it serves
@@ -139,6 +214,7 @@ hop_conn_new(
 	conn->target = g_strdup(target);
 	conn->building = building;
 	conn->globals = g_ptr_array_new_with_free_func(up_global_free);
+	conn->seat_caps = -1;
 	g_queue_init(&conn->held);
 
 	conn->display = wl_display_connect(target);
@@ -151,6 +227,11 @@ hop_conn_new(
 	conn->registry = wl_display_get_registry(conn->display);
 	wl_registry_add_listener(conn->registry, &up_registry_listener, conn);
 	if (!hop_conn_roundtrip(conn, deadline, error)) {
+		hop_conn_free(conn);
+		return NULL;
+	}
+	/* a migration target: what its seat can do, before the rebuild */
+	if (building && !probe_seat(conn, deadline, error)) {
 		hop_conn_free(conn);
 		return NULL;
 	}

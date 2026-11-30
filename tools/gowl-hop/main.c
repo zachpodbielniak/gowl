@@ -36,6 +36,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+
 gboolean hop_debug = FALSE;
 
 static const gchar *license_text =
@@ -66,6 +67,11 @@ static const gchar *usage_text =
 	"Runs a Wayland program behind a proxy that can move its windows, live,\n"
 	"to another compositor: the same process, its state intact.\n"
 	"\n"
+	"X11 programs get an X display of their own (xwayland-satellite, run\n"
+	"behind the proxy, so it moves too).  Its server starts when the first\n"
+	"X client connects; a program that never uses X costs nothing.\n"
+	"Without xwayland-satellite there is no DISPLAY.\n"
+	"\n"
 	"Displays are socket names (relative to $XDG_RUNTIME_DIR) or absolute\n"
 	"paths.  `migrate' resolves a relative B against the caller's\n"
 	"$XDG_RUNTIME_DIR before sending it.\n"
@@ -79,6 +85,9 @@ static const gchar *usage_text =
 	"  -i, --inhibit-shortcuts while one of the program's windows has the\n"
 	"                          keyboard, the compositor's own keys (Super+...)\n"
 	"                          go to the program: for a whole nested session\n"
+	"  -x, --x11               CMD is an X11 program: its X server starts now\n"
+	"                          and CMD is pointed at X rather than Wayland\n"
+	"  -X, --no-x11            give CMD no X display at all\n"
 	"  -D, --debug             log what gowl-hop does to stderr\n"
 	"\n"
 	"migrate options:\n"
@@ -89,6 +98,7 @@ static const gchar *usage_text =
 	"  gowl-hop run --name term -- foot\n"
 	"  gowl-hop run -n agent -i -- env WLR_BACKENDS=wayland gowl\n"
 	"  gowl-hop run -d wayland-1 -n agent-editor -- gnome-text-editor\n"
+	"  gowl-hop run --x11 -n calc -- xcalc\n"
 	"  gowl-hop list\n"
 	"  gowl-hop migrate term --to wayland-0\n"
 	"  gowl-hop migrate agent-editor --to /run/user/1000/wayland-0 -T 10000\n"
@@ -112,6 +122,8 @@ on_child_exit(
 	app->child_exited = TRUE;
 	app->child_status = status;
 	hop_log("child %d exited\n", (gint)pid);
+	/* the X server was there for the program and nothing else */
+	hop_x11_stop(app);
 	if (app->clients == NULL)
 		g_main_loop_quit(app->loop);
 }
@@ -125,6 +137,7 @@ on_signal(
 	app = (HopApp *)data;
 	if (app->child_pid > 0 && !app->child_exited)
 		kill(app->child_pid, SIGTERM);
+	hop_x11_stop(app);
 	app->child_exited = TRUE;
 	g_main_loop_quit(app->loop);
 	return G_SOURCE_CONTINUE;
@@ -171,9 +184,10 @@ read_compat(
  * @app: the process
  *
  * Returns: (transfer full): the program's environment: gowl-hop's
- *   socket as its display, and nothing that would let it reach a
- *   compositor directly (DISPLAY would put an X11 program on the
- *   upstream's Xwayland, which cannot move).
+ *   socket as its display, gowl-hop's own X display (or none), and
+ *   nothing that would let it reach a compositor directly -- the
+ *   upstream's DISPLAY would put an X11 program on the compositor's own
+ *   Xwayland, which cannot move.
  */
 static gchar **
 child_env(
@@ -182,12 +196,33 @@ child_env(
 	gchar **env;
 
 	env = g_get_environ();
-	env = g_environ_setenv(env, "WAYLAND_DISPLAY", app->socket_path, TRUE);
 	env = g_environ_unsetenv(env, "WAYLAND_SOCKET");
-	env = g_environ_unsetenv(env, "DISPLAY");
+	env = g_environ_setenv(env, "GOWL_HOP_ID", app->id, TRUE);
+	if (app->x11_mode == HOP_X11_ALWAYS) {
+		g_autofree gchar *x = g_strdup_printf(":%d", app->x11_display);
+
+		/*
+		 * An X11 program reaches only gowl-hop's own X server; no
+		 * WAYLAND_DISPLAY, or a toolkit that can do both picks Wayland
+		 * and the X server is there for nothing.
+		 */
+		env = g_environ_unsetenv(env, "WAYLAND_DISPLAY");
+		env = g_environ_setenv(env, "DISPLAY", x, TRUE);
+		env = g_environ_setenv(env, "GDK_BACKEND", "x11", TRUE);
+		env = g_environ_setenv(env, "QT_QPA_PLATFORM", "xcb", TRUE);
+		env = g_environ_setenv(env, "SDL_VIDEODRIVER", "x11", TRUE);
+		return env;
+	}
+	env = g_environ_setenv(env, "WAYLAND_DISPLAY", app->socket_path, TRUE);
 	env = g_environ_setenv(env, "GDK_BACKEND", "wayland", TRUE);
 	env = g_environ_setenv(env, "QT_QPA_PLATFORM", "wayland", TRUE);
-	env = g_environ_setenv(env, "GOWL_HOP_ID", app->id, TRUE);
+	/* on demand: X for what can only do X, behind the proxy as well */
+	if (app->x11_mode == HOP_X11_DEMAND) {
+		g_autofree gchar *x = g_strdup_printf(":%d", app->x11_display);
+
+		env = g_environ_setenv(env, "DISPLAY", x, TRUE);
+	} else
+		env = g_environ_unsetenv(env, "DISPLAY");
 	return env;
 }
 
@@ -204,6 +239,8 @@ cmd_run(
 	g_auto(GStrv) env = NULL;
 	gint orphan = 30;
 	gboolean inhibit = FALSE;
+	gboolean x11 = FALSE;
+	gboolean no_x11 = FALSE;
 	gint status;
 	gint i;
 	HopApp *app;
@@ -218,6 +255,11 @@ cmd_run(
 		  "Seconds to wait for a migration once the compositor is gone", "S" },
 		{ "inhibit-shortcuts", 'i', 0, G_OPTION_ARG_NONE, &inhibit,
 		  "Program gets the compositor's keys while focused", NULL },
+		{ "x11", 'x', 0, G_OPTION_ARG_NONE, &x11,
+		  "Program is X11: its X server starts now and it is pointed at X",
+		  NULL },
+		{ "no-x11", 'X', 0, G_OPTION_ARG_NONE, &no_x11,
+		  "No X display for the program", NULL },
 		{ "debug", 'D', 0, G_OPTION_ARG_NONE, &hop_debug,
 		  "Log to stderr", NULL },
 		{ NULL, 0, 0, G_OPTION_ARG_NONE, NULL, NULL, NULL }
@@ -285,7 +327,33 @@ cmd_run(
 		return 1;
 	}
 
-	/* the program, pointed at gowl-hop's socket */
+	/*
+	 * X11, from a server of its own that is itself behind the proxy:
+	 * started at once for --x11, else when an X client first connects.
+	 * Without xwayland-satellite there is no X (as before it existed),
+	 * unless --x11 asked for it, which is then an error.
+	 */
+	if (x11 && no_x11) {
+		g_printerr("gowl-hop run: --x11 and --no-x11 together\n");
+		hop_control_stop(app);
+		hop_app_free(app);
+		return 2;
+	}
+	if (x11 || (!no_x11 && hop_x11_satellite_program() != NULL)) {
+		if (!hop_x11_open(app, x11 ? HOP_X11_ALWAYS : HOP_X11_DEMAND,
+		                  &error)) {
+			if (x11) {
+				g_printerr("gowl-hop: --x11: %s\n", error->message);
+				hop_control_stop(app);
+				hop_app_free(app);
+				return 1;
+			}
+			g_printerr("gowl-hop: no X display: %s\n", error->message);
+			g_clear_error(&error);
+		}
+	}
+
+	/* the program, pointed at gowl-hop's socket (or its X display) */
 	for (i = 1; i < argc && strcmp(argv[i], "--") != 0; i++)
 		;
 	i = i < argc ? i + 1 : 1;
@@ -296,6 +364,8 @@ cmd_run(
 	                   NULL, NULL, &app->child_pid, &error)) {
 		g_printerr("gowl-hop: cannot run %s: %s\n", app->child_argv[0],
 		           error->message);
+		hop_x11_stop(app);
+		hop_x11_close(app);
 		hop_control_stop(app);
 		hop_app_free(app);
 		return 127;
@@ -309,6 +379,8 @@ cmd_run(
 	g_main_loop_run(app->loop);
 
 	status = app->child_status;
+	hop_x11_stop(app);
+	hop_x11_close(app);
 	hop_control_stop(app);
 	g_main_loop_unref(app->loop);
 	app->loop = NULL;

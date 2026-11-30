@@ -45,6 +45,18 @@
  *   /hop/clipboard        a program that owns the clipboard on A owns it
  *                         on B after the move (read back with wl-paste,
  *                         over data-control, on each compositor)
+ *   /hop/xrgb             an XRGB8888 client with a zero padding byte
+ *                         is its colour in a screenshot of a pixman
+ *                         output, not a transparent hole
+ *   /hop/x11              an X11 program run --x11: on A, typed into,
+ *                         moved to B with its X server (the same
+ *                         program and xwayland-satellite pids), its
+ *                         colour on B, typing on B reaches it; the
+ *                         display's socket and lock go with gowl-hop
+ *   /hop/x11-on-demand    the same with the default X display, whose
+ *                         server starts when the program connects
+ *   /hop/x11-idle         a Wayland program: an X display is there,
+ *                         no X server is started for it
  *   /hop/nested-session   a whole gowl on the Wayland backend, hopped
  *                         with --inhibit-shortcuts, an application in
  *                         it: the host's keys go to the nested session
@@ -223,9 +235,16 @@ wait_path(
  */
 static const gchar *comp_renderer = "pixman";
 
+/*
+ * comp_start_full:
+ * @c: the compositor's record
+ * @keyboard: whether its seat has a keyboard; a headless gowl with no
+ *   input devices otherwise has none (an agent's desktop is like that)
+ */
 static gboolean
-comp_start(
-	Proc *c
+comp_start_full(
+	Proc     *c,
+	gboolean  keyboard
 ){
 	g_autofree gchar *gowl = bin("gowl");
 	g_autofree gchar *conf = NULL;
@@ -251,7 +270,10 @@ comp_start(
 		                       "/dev/dri/renderD128", TRUE);
 	env = g_environ_setenv(env, "WLR_LIBINPUT_NO_DEVICES", "1", TRUE);
 	env = g_environ_setenv(env, "GOWL_DISABLE_SYSTEMD", "1", TRUE);
-	env = g_environ_setenv(env, "GOWL_SEAT_KEYBOARD", "always", TRUE);
+	if (keyboard)
+		env = g_environ_setenv(env, "GOWL_SEAT_KEYBOARD", "always", TRUE);
+	else
+		env = g_environ_unsetenv(env, "GOWL_SEAT_KEYBOARD");
 	env = g_environ_setenv(env, "GOWL_OUTPUT_SIZE", "800x600", TRUE);
 	env = g_environ_setenv(env, "LD_LIBRARY_PATH", GOWL_HOP_TEST_BIN_DIR, TRUE);
 	argv[0] = gowl;
@@ -265,6 +287,13 @@ comp_start(
 	sock = g_build_filename(c->dir, "gowl.sock", NULL);
 	way = g_build_filename(c->dir, "wayland-0", NULL);
 	return wait_path(sock, 5000) && wait_path(way, 5000);
+}
+
+static gboolean
+comp_start(
+	Proc *c
+){
+	return comp_start_full(c, TRUE);
 }
 
 static gchar *
@@ -671,6 +700,72 @@ test_migrate(void)
 	/* typing on B reaches the same process */
 	g_assert_true(type_into(&b, id, "two\n"));
 	g_assert_true(file_contains(out, "one\ntwo\n", 3000));
+
+	proc_free(&h);
+	proc_free(&b);
+	proc_free(&a);
+}
+
+/*
+ * A move to a seat that never had a keyboard: asking it for one is
+ * wl_seat.missing_capability, which kills the connection.  The rebuild
+ * leaves the keyboard out, the program lets it go, and it has one
+ * again -- typing reaches it -- when it moves back.
+ */
+static void
+test_seat_capabilities(void)
+{
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *adisp = NULL;
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *out = NULL;
+	gint64 geom[5];
+	gint64 id;
+	gint pid;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start_full(&b, FALSE));
+	g_assert_true(hop_start(&h, &a, NULL, NULL));
+	out = g_build_filename(h.dir, "out.txt", NULL);
+
+	id = wait_window(&a, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	pid = client_pid(&h);
+	g_assert_true(type_into(&a, id, "one\n"));
+	g_assert_true(file_contains(out, "one\n", 3000));
+
+	/* to the seat with no keyboard: it moves, and draws there */
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", bdisp, NULL), ==, 0);
+	id = wait_window(&b, "hop-test", geom);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(client_pid(&h), ==, pid);
+	g_assert_true(wait_pixel(&b, (gint)(geom[0] + geom[2] / 2),
+	                         (gint)(geom[1] + geom[3] / 2), TEST_COLOR));
+
+	/* and back, where it has a keyboard again */
+	adisp = comp_display(&a);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "t", "--to", adisp, NULL), ==, 0);
+	id = wait_window(&a, "hop-test", NULL);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(kill(pid, 0), ==, 0);
+	/* The program asks for its keyboard again only once it hears A's
+	 * capabilities, so a key sent the moment the window maps can reach
+	 * nobody: type until it arrives. */
+	{
+		gboolean got = FALSE;
+		gint tries;
+
+		for (tries = 0; tries < 10 && !got; tries++) {
+			g_assert_true(type_into(&a, id, "two\n"));
+			got = file_contains(out, "one\ntwo\n", 1000);
+		}
+		g_assert_true(got);
+	}
 
 	proc_free(&h);
 	proc_free(&b);
@@ -1317,6 +1412,213 @@ test_clipboard(void)
 	proc_free(&a);
 }
 
+/*
+ * An XRGB8888 client whose padding byte is 0 (as Xwayland's are): it
+ * is opaque, and the screenshot -- on a pixman output, itself XRGB --
+ * must show its colour, not a transparent hole.
+ */
+static void
+test_xrgb(void)
+{
+	Proc a = { NULL, 0 }, h = { NULL, 0 };
+	static const gchar *const args[] = { "--xrgb", "--color", "0x003366cc",
+	                                     NULL };
+	gint64 geom[5];
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(hop_start(&h, &a, args, NULL));
+	g_assert_cmpint(wait_window(&a, "hop-test", geom), >=, 0);
+	g_assert_true(wait_pixel(&a, (gint)(geom[0] + geom[2] / 2),
+	                         (gint)(geom[1] + geom[3] / 2), TEST_COLOR));
+	proc_free(&h);
+	proc_free(&a);
+}
+
+/*
+ * status_int:
+ * @h: a gowl-hop instance
+ * @id: its name
+ * @member: a hop.status member
+ *
+ * Returns: that integer member, or -1.
+ */
+static gint64
+status_int(
+	Proc        *h,
+	const gchar *id,
+	const gchar *member
+){
+	g_autofree gchar *out = NULL;
+	g_autoptr(JsonParser) p = json_parser_new();
+	JsonObject *o;
+
+	if (hop_cli(h, &out, "status", id, NULL) != 0
+	    || !json_parser_load_from_data(p, out, -1, NULL)
+	    || !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(p)))
+		return -1;
+	o = json_node_get_object(json_parser_get_root(p));
+	if (!json_object_has_member(o, member))
+		return -1;
+	return json_object_get_int_member(o, member);
+}
+
+/*
+ * x11_case:
+ * @always: run --x11 (the X server at once, the program pointed at X),
+ *   else the default: an X display whose server starts when the
+ *   program first connects
+ *
+ * An X11 program behind gowl-hop: its X server (xwayland-satellite and
+ * the Xwayland behind it) is gowl-hop's client, so the whole X side
+ * moves.  On A, typed into, moved to B: the same program pid and the
+ * same X server pid, its colour on B, A empty, typing on B reaches it.
+ * When gowl-hop goes, so does its display: socket file and lock.
+ */
+static void
+x11_case(
+	gboolean always
+){
+	Proc a = { NULL, 0 }, b = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *xc = bin("hop-x11-test-client");
+	g_autofree gchar *sat = g_find_program_in_path("xwayland-satellite");
+	g_autofree gchar *xw = g_find_program_in_path("Xwayland");
+	g_autofree gchar *bdisp = NULL;
+	g_autofree gchar *outdir = NULL;
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *sock = NULL;
+	g_autofree gchar *lock = NULL;
+	const gchar *opts[2];
+	const gchar *program[4];
+	gint64 geom[5];
+	gint64 satellite;
+	gint64 display;
+	gint64 id;
+	gint pid;
+
+	if (!have_binaries() || !g_file_test(xc, G_FILE_TEST_IS_EXECUTABLE)) {
+		g_test_skip("gowl-hop or hop-x11-test-client not built");
+		return;
+	}
+	if (sat == NULL || xw == NULL) {
+		g_test_skip("xwayland-satellite or Xwayland not installed");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(comp_start(&b));
+	outdir = g_dir_make_tmp("hopx-XXXXXX", NULL);
+	out = g_build_filename(outdir, "out.txt", NULL);
+	opts[0] = always ? "--x11" : NULL;
+	opts[1] = NULL;
+	program[0] = xc;
+	program[1] = "--out";
+	program[2] = out;
+	program[3] = NULL;
+	g_assert_true(hop_start_program(&h, &a, "x", opts, program));
+
+	/* on A, through its own X server, and typing reaches it */
+	id = wait_window(&a, "hop-x11-test", geom);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_true(file_contains(out, "pid ", 3000));
+	g_assert_true(g_file_get_contents(out, &text, NULL, NULL));
+	pid = (gint)g_ascii_strtoll(text + 4, NULL, 10);
+	g_assert_cmpint(pid, >, 0);
+	satellite = status_int(&h, "x", "satellite_pid");
+	g_assert_cmpint(satellite, >, 0);
+	g_assert_true(wait_pixel(&a, (gint)(geom[0] + geom[2] / 2),
+	                         (gint)(geom[1] + geom[3] / 2), TEST_COLOR));
+	g_assert_true(type_into(&a, id, "one\n"));
+	g_assert_true(file_contains(out, "one\n", 3000));
+
+	/* moved: the program and its X server are the same processes */
+	bdisp = comp_display(&b);
+	g_assert_cmpint(hop_cli(&h, NULL, "migrate", "x", "--to", bdisp, NULL),
+	                ==, 0);
+	id = wait_window(&b, "hop-x11-test", geom);
+	g_assert_cmpint(id, >=, 0);
+	g_assert_cmpint(find_window(&a, "hop-x11-test", NULL), ==, -1);
+	g_assert_cmpint(kill(pid, 0), ==, 0);
+	g_assert_cmpint(status_int(&h, "x", "satellite_pid"), ==, satellite);
+	g_assert_cmpint(kill((pid_t)satellite, 0), ==, 0);
+	g_assert_true(wait_pixel(&b, (gint)(geom[0] + geom[2] / 2),
+	                         (gint)(geom[1] + geom[3] / 2), TEST_COLOR));
+	g_assert_true(type_into(&b, id, "two\n"));
+	g_assert_true(file_contains(out, "one\ntwo\n", 3000));
+
+	/* gowl-hop gone: its display is given back */
+	{
+		g_autofree gchar *st = NULL;
+		g_autoptr(JsonParser) p = json_parser_new();
+		const gchar *x;
+
+		g_assert_cmpint(hop_cli(&h, &st, "status", "x", NULL), ==, 0);
+		g_assert_true(json_parser_load_from_data(p, st, -1, NULL));
+		x = json_object_get_string_member(
+			json_node_get_object(json_parser_get_root(p)), "x11_display");
+		g_assert_nonnull(x);
+		display = g_ascii_strtoll(x + 1, NULL, 10);
+	}
+	sock = g_strdup_printf("/tmp/.X11-unix/X%" G_GINT64_FORMAT, display);
+	lock = g_strdup_printf("/tmp/.X%" G_GINT64_FORMAT "-lock", display);
+	g_assert_true(g_file_test(lock, G_FILE_TEST_EXISTS));
+	proc_free(&h);
+	g_assert_false(g_file_test(sock, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(lock, G_FILE_TEST_EXISTS));
+	proc_free(&b);
+	proc_free(&a);
+	rm_tree(outdir);
+}
+
+static void
+test_x11(void)
+{
+	x11_case(TRUE);
+}
+
+static void
+test_x11_on_demand(void)
+{
+	x11_case(FALSE);
+}
+
+/*
+ * A Wayland program has an X display it never uses: no X server is
+ * started for it, and DISPLAY is gowl-hop's, never the compositor's.
+ */
+static void
+test_x11_idle(void)
+{
+	Proc a = { NULL, 0 }, h = { NULL, 0 };
+	g_autofree gchar *sat = g_find_program_in_path("xwayland-satellite");
+	g_autofree gchar *st = NULL;
+	g_autoptr(JsonParser) p = json_parser_new();
+	JsonObject *o;
+
+	if (!have_binaries()) {
+		g_test_skip("gowl, gowl-hop or hop-test-client not built");
+		return;
+	}
+	if (sat == NULL) {
+		g_test_skip("xwayland-satellite not installed");
+		return;
+	}
+	g_assert_true(comp_start(&a));
+	g_assert_true(hop_start(&h, &a, NULL, NULL));
+	g_assert_cmpint(wait_window(&a, "hop-test", NULL), >=, 0);
+	g_assert_cmpint(hop_cli(&h, &st, "status", "t", NULL), ==, 0);
+	g_assert_true(json_parser_load_from_data(p, st, -1, NULL));
+	o = json_node_get_object(json_parser_get_root(p));
+	g_assert_cmpstr(json_object_get_string_member(o, "x11"), ==, "on-demand");
+	g_assert_nonnull(json_object_get_string_member(o, "x11_display"));
+	g_assert_cmpint(json_object_get_int_member(o, "satellite_pid"), ==, 0);
+	proc_free(&h);
+	proc_free(&a);
+}
+
 int
 main(
 	int    argc,
@@ -1325,6 +1627,7 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	g_test_add_func("/hop/migrate", test_migrate);
+	g_test_add_func("/hop/seat-capabilities", test_seat_capabilities);
 	g_test_add_func("/hop/animated", test_animated);
 	g_test_add_func("/hop/target-dies", test_target_dies);
 	g_test_add_func("/hop/detached", test_detached);
@@ -1333,5 +1636,9 @@ main(
 	g_test_add_func("/hop/syncobj", test_syncobj);
 	g_test_add_func("/hop/clipboard", test_clipboard);
 	g_test_add_func("/hop/nested-session", test_nested_session);
+	g_test_add_func("/hop/xrgb", test_xrgb);
+	g_test_add_func("/hop/x11", test_x11);
+	g_test_add_func("/hop/x11-on-demand", test_x11_on_demand);
+	g_test_add_func("/hop/x11-idle", test_x11_idle);
 	return g_test_run();
 }

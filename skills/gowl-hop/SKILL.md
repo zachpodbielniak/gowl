@@ -114,6 +114,6 @@ Nothing moved; `cad` is still on its compositor. Start that compositor on the sa
 
 - Never point a test or experiment at the person's live session: use private headless gowls (`WLR_BACKENDS=headless`, their own short `XDG_RUNTIME_DIR` -- socket paths must fit in 108 bytes).
 - Stop instances by the PID you recorded or the one `gowl-hop status` reports; never `pkill`/`killall` by pattern.
-- X11 programs do not move yet (phase 4 is not built). The clipboard moves as ownership; a drag in progress and open popups are cancelled at a move by design.
+- X11 programs move with their own X server: gowl-hop gives every program a `DISPLAY` served by `xwayland-satellite` behind the proxy, started when the program first connects (`--x11` starts it at once and points the program at X; `--no-x11` gives none). It needs `xwayland-satellite` installed; without it there is no `DISPLAY`. The clipboard moves as ownership; a drag in progress and open popups are cancelled at a move by design.
 - gowl-hop never offers privileged protocols (screencopy, data-control, virtual input, session lock, layer shell, foreign-toplevel); do not try to route them through it.
 - Moving a program onto the person's screen puts it in front of them: do it only when they asked for it or the task says to present it.

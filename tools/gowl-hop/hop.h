@@ -258,6 +258,8 @@ struct _HopConn {
 	guint               gen;         /* client->conn_gen when it was made */
 	gpointer            inhibit_mgr;  /* gowl-hop's own, hop-inhibit.c */
 	gpointer            inhibit_seat;
+	gint                seat_caps;    /* a target's wl_seat capabilities,
+	                                   * -1 when not asked or no seat */
 };
 
 /**
@@ -307,6 +309,12 @@ struct _HopApp {
 	gchar             **child_argv;
 	gint                child_status;
 	gboolean            child_exited;
+	gint                x11_mode;     /* HopX11Mode */
+	gint                x11_display;  /* the program's :N, else -1 */
+	gint                x11_fds[2];   /* its listening sockets, or -1 */
+	guint               x11_watch[2]; /* waiting for the first X client */
+	GPid                satellite_pid; /* xwayland-satellite, or 0 */
+	gboolean            satellite_exited;
 	gboolean            detached;     /* the upstream is gone */
 	gint                orphan_timeout;
 	guint               orphan_timer;
@@ -319,6 +327,31 @@ struct _HopApp {
 	guint64             gpu_dev;      /* the current compositor's main device */
 	gboolean            gpu_known;
 };
+
+/**
+ * HopX11Mode:
+ * @HOP_X11_NEVER: no X display; DISPLAY is taken away (run --no-x11, or
+ *   no xwayland-satellite installed)
+ * @HOP_X11_DEMAND: an X display whose server starts when the first X
+ *   client connects (the default when xwayland-satellite is there)
+ * @HOP_X11_ALWAYS: the server starts at once and the program is pointed
+ *   at X rather than Wayland (run --x11)
+ *
+ * How a program behind gowl-hop gets X11: always from an X server that
+ * is itself behind the proxy (xwayland-satellite), so it moves too.
+ */
+typedef enum {
+	HOP_X11_NEVER = 0,
+	HOP_X11_DEMAND,
+	HOP_X11_ALWAYS
+} HopX11Mode;
+
+/* hop-x11.c */
+const gchar *hop_x11_satellite_program  (void);
+gboolean    hop_x11_open                (HopApp *app, HopX11Mode mode,
+                                         GError **error);
+void        hop_x11_stop                (HopApp *app);
+void        hop_x11_close               (HopApp *app);
 
 /* hop-args.c */
 GQuark      hop_error_quark             (void);
@@ -416,6 +449,7 @@ void        hop_hooks_after_swap        (HopClient *client);
 void        hop_hooks_after_held        (HopClient *client);
 void        hop_hooks_abort             (HopClient *client);
 gboolean    hop_hooks_skip_rebuild      (HopObject *obj);
+gboolean    hop_hooks_lacks_capability  (HopObject *obj, HopConn *conn);
 gboolean    hop_hooks_uses_gpu          (HopClient *client);
 void        hop_hooks_describe          (HopClient *client, JsonArray *windows);
 

@@ -29,6 +29,8 @@
  *   - with --animate, draws every frame and writes the frame count to
  *     --frames, so a test can see frame callbacks survive a migration;
  *   - with --subsurface, puts a child surface in a corner;
+ *   - with --xrgb, its shm buffers are XRGB8888: the top byte of
+ *     --color is then padding, and a colour like 0x003366cc is opaque;
  *   - with --dmabuf, draws into GBM buffers (linear, on the render node
  *     $HOP_TEST_RENDER_NODE or /dev/dri/renderD128): the first made with
  *     the asynchronous `create', the rest with `create_immed'; with
@@ -113,6 +115,7 @@ typedef struct {
 	int                      want_subsurface;
 	int                      use_dmabuf;
 	int                      use_syncobj;
+	int                      xrgb;
 	const char              *copy;
 	struct wl_data_device_manager *ddm;
 	struct wl_data_device   *data_device;
@@ -463,7 +466,8 @@ get_buffer(
 		pool = wl_shm_create_pool(c->shm, fd, (int32_t)b->size);
 		b->wl = wl_shm_pool_create_buffer(pool, 0, b->width, b->height,
 		                                  b->width * 4,
-		                                  WL_SHM_FORMAT_ARGB8888);
+		                                  c->xrgb ? WL_SHM_FORMAT_XRGB8888
+		                                          : WL_SHM_FORMAT_ARGB8888);
 		wl_shm_pool_destroy(pool);
 		close(fd);
 		wl_buffer_add_listener(b->wl, &buffer_listener, b);
@@ -879,6 +883,14 @@ seat_caps(
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && c->keyboard == NULL) {
 		c->keyboard = wl_seat_get_keyboard(seat);
 		wl_keyboard_add_listener(c->keyboard, &kb_listener, c);
+	} else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && c->keyboard != NULL) {
+		/* as a toolkit does: the keyboard went, so let it go, and ask
+		 * again when it comes back (a move to a seat without one) */
+		if (wl_keyboard_get_version(c->keyboard) >= 3)
+			wl_keyboard_release(c->keyboard);
+		else
+			wl_keyboard_destroy(c->keyboard);
+		c->keyboard = NULL;
 	}
 }
 
@@ -1031,6 +1043,8 @@ main(
 			c.use_dmabuf = 1;
 		else if (strcmp(argv[i], "--syncobj") == 0)
 			c.use_syncobj = 1;
+		else if (strcmp(argv[i], "--xrgb") == 0)
+			c.xrgb = 1;
 		else if (strcmp(argv[i], "--feedback") == 0 && i + 1 < argc)
 			c.feedback_file = argv[++i];
 	}

@@ -39,9 +39,11 @@ A display is a socket name, relative to =$XDG_RUNTIME_DIR=, or an absolute path.
 - =--compat B= (repeatable): offer the program only globals =B= has as well, at the lower version.  Use it when the program is meant to move to =B= later: a program that never saw a protocol cannot depend on it.
 - =--orphan-timeout S=: how long to keep a program whose compositor went away, waiting for a =migrate= (30 s; =0= gives up at once, =-1= waits for ever).
 - =--inhibit-shortcuts= (=-i=): while one of the program's windows has the keyboard, the compositor's own keys (Super+...) go to the program.  For a whole nested session; see [[*A whole session][A whole session]].
+- =--x11= (=-x=): the program is an X11 program: its X server starts at once and the program is pointed at X (=DISPLAY=, no =WAYLAND_DISPLAY=, =GDK_BACKEND=x11=, =QT_QPA_PLATFORM=xcb=, =SDL_VIDEODRIVER=x11=).  An error when =xwayland-satellite= is not installed.
+- =--no-x11= (=-X=): no X display at all.
 - =--debug= (or =GOWL_HOP_DEBUG=1=): log to stderr.
 
-The program gets gowl-hop's socket as =WAYLAND_DISPLAY= (an absolute path), =GDK_BACKEND=wayland=, =QT_QPA_PLATFORM=wayland=, =GOWL_HOP_ID=, and *no* =DISPLAY=: an X11 program on the compositor's Xwayland could never move (see [[*X11 programs][X11 programs]]).
+The program gets gowl-hop's socket as =WAYLAND_DISPLAY= (an absolute path), =GDK_BACKEND=wayland=, =QT_QPA_PLATFORM=wayland=, =GOWL_HOP_ID=, and as =DISPLAY= an X display of gowl-hop's own, whose server starts the first time an X client connects (see [[*X11 programs][X11 programs]]).  Never the compositor's =DISPLAY=: an X11 program on the compositor's Xwayland could never move.  Without =xwayland-satellite= installed there is no =DISPLAY=, as before.
 
 gowl-hop exits when the program has exited and no connection to its socket is left (a launcher may fork the process that draws and exit), with the program's exit status.
 
@@ -204,6 +206,10 @@ Selections are per compositor, so what moves is *ownership*:
 
 The test (=/hop/clipboard=) takes the clipboard on A, reads it back there with =wl-paste=, moves, and reads it back on B.
 
+** A seat with less
+
+A compositor's seat may not have what the program's last one had: an agent's headless desktop has no keyboard or pointer at all, your session has both.  Asking a seat that never had a pointer for one is =wl_seat.missing_capability=, and the compositor kills the connection, so a rebuild must not.  When it connects to the target, gowl-hop asks the target's seat (on a =wl_seat= of its own, released again) what it has, and a =wl_pointer=, =wl_keyboard= or =wl_touch= whose capability is missing is left out of the rebuild (=hop_hooks_lacks_capability()=).  It is dead after the swap: its requests go nowhere.  The program hears the target's =wl_seat.capabilities= -- delivered with the other held events -- and lets it go, as it would when a keyboard is unplugged; on a compositor that has one again it asks for a new one itself.  Objects made from it (a relative pointer, a pointer constraint, a cursor-shape device) cannot be made either, and go with it.
+
 ** Detached
 
 When the compositor a program is on goes away, gowl-hop does not take the program with it: every connection is *detached*.  The records are kept, the program's requests keep being recorded (nothing is forwarded; its round trips are answered at once), the old outputs leave, and =hop.status= says =detached=.  A =migrate= to any compositor rebuilds everything from the records exactly as a normal migration does -- nothing in a rebuild reads the old compositor.  After =--orphan-timeout= without one, gowl-hop disconnects the program, as the compositor's exit would have.
@@ -216,11 +222,20 @@ When the compositor a program is on goes away, gowl-hop does not take the progra
 | 2 | GPU buffers: =linux-dmabuf= with feedback, =linux-drm-syncobj= | done, tested end to end (gles2) |
 | 3 | clipboard, drag and drop, text input | done; the clipboard tested end to end, drag cancel and text input not yet by a test |
 | - | a whole nested session, programs inside it, the session's keys | done, tested end to end |
-| 4 | X11 programs through =xwayland-satellite= | not yet |
+| 4 | X11 programs through =xwayland-satellite= | done, tested end to end |
 
 ** X11 programs
 
-gowl's own Xwayland cannot move: its windows are the compositor's.  The plan is to run =xwayland-satellite= as the hopped client -- an X server that is itself an ordinary Wayland client -- so a whole X11 program group moves as one unit.
+gowl's own Xwayland cannot move: its windows are the compositor's.  So gowl-hop gives a program an X server of its own that is itself one of gowl-hop's Wayland clients: =xwayland-satellite= (packaged as =xwayland-satellite= on Fedora, Arch and FreeBSD), which runs a rootless Xwayland and makes its windows xdg toplevels.  A migration moves satellite's connection like any other, and with it every X window the program has; the X server and its clients never notice.  =$GOWL_HOP_SATELLITE= names another binary.
+
+gowl-hop claims the display itself (=tools/gowl-hop/hop-x11.c=): the lock file =/tmp/.XN-lock= (taken with =O_EXCL=; a lock whose process is gone is taken over) and both listening sockets, the file =/tmp/.X11-unix/XN= and its abstract twin, from =:64= up.  They are handed to satellite as =-listenfd=, which has two consequences:
+
+- *Nothing waits for the server.*  A client that connects before Xwayland is up waits in the socket's backlog and is answered when it is, so the program starts at once.
+- *The server can start on demand.*  satellite starts its Xwayland at once whatever it is given, so by default gowl-hop holds the sockets and starts satellite only when the first X client knocks.  A Wayland program that never touches X costs nothing; =status= shows =x11: on-demand= and =satellite_pid: 0= until then.  If satellite dies, the next X client starts a new one.
+
+With =--x11= it starts at once and the program is pointed at X; if satellite dies then, the program is told to stop (it has nothing left to draw on).  When gowl-hop exits, satellite is stopped and the socket file and lock are removed.  =status= reports =x11= (=on-demand=, =always= or =off=), =x11_display= (=:N=) and =satellite_pid=.
+
+Xwayland's buffers are XRGB8888 with a padding byte of 0.  gowl's screenshots used to copy that byte as alpha on a pixman output (itself XRGB8888), so an X window was a transparent hole in every screenshot of an agent's desktop; they now treat the X formats as opaque (=/hop/xrgb=).
 
 * Limits
 
@@ -240,10 +255,15 @@ The test client's GPU half (=--dmabuf=, =--syncobj=) also needs =mesa-libgbm-dev
 =tests/test-hop.c= runs two *private* headless gowls (=WLR_BACKENDS=headless=, each with its own =XDG_RUNTIME_DIR=, so neither can touch a live session), gowl-hop in a third directory, and =tests/hop-test-client.c= behind it, each as a separate process:
 
 - =/hop/migrate=: on A and typed into; moved to B; the same pid, mapped on B with its colour, nothing left on A, typing reaches the same process, =list= shows it;
+- =/hop/seat-capabilities=: moved from A, whose seat has a keyboard, to B, whose seat never had one, and drawing there; then back to A, where typing reaches it again (the test client releases its keyboard when the capability goes, as toolkits do);
 - =/hop/animated=: frame callbacks keep coming after the move, and a subsurface is rebuilt where it was; then back to A;
 - =/hop/target-dies=: B is killed in the middle of the rebuild (=GOWL_HOP_TEST_STALL_MS= holds the rebuild open); the migration fails, the program is still on A and still typed into, and a later migration succeeds;
 - =/hop/detached=: A dies; the program waits, detached, and a migration to B brings it back;
 - =/hop/unreachable=: a target that is not there is refused and nothing moves;
+- =/hop/xrgb=: an XRGB8888 client with a zero padding byte is its colour in a screenshot of a pixman output;
+- =/hop/x11=: an X11 program run =--x11=, on A, typed into, moved to B: the same program and =xwayland-satellite= pids, its colour on B, A empty, typing on B reaches it; when gowl-hop goes, the display's socket file and lock go too;
+- =/hop/x11-on-demand=: the same with the default display, whose server starts when the program connects;
+- =/hop/x11-idle=: a Wayland program has an X display and no X server started for it (these three skip without =xwayland-satellite= and =Xwayland=);
 - =/hop/clipboard=: a program that owns the clipboard on A owns it on B (read back with =wl-paste=, through data-control, on each);
 - =/hop/nested-session=: a whole gowl on the Wayland backend, hopped with =--inhibit-shortcuts=, with a program inside it: the shortcuts are granted while it is focused, taken back when another window is, granted again on focus; typing through the host reaches the program inside; the whole session moves to B with the program still running inside, the shortcuts granted there; then a second program inside the session, hopped on its own, moves out of it onto B;
 - =/hop/dmabuf=, =/hop/syncobj=: GBM buffers (the first made with the asynchronous =create=) on two gles2 compositors, with and without explicit sync: frames keep coming, the feedback is sent again, the picture is right.  Skipped without a render node.  The cross-GPU refusal is not tested: it needs two GPUs.

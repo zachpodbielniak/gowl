@@ -117,6 +117,8 @@ hop_materialize(
 		return NULL;
 	if (hop_hooks_skip_rebuild(obj))
 		return NULL;
+	if (hop_hooks_lacks_capability(obj, mig->conn))
+		return NULL;
 
 	if (obj->global != NULL) {
 		HopUpGlobal *ug;

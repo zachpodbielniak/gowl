@@ -61,7 +61,7 @@ PROTO_C = $(patsubst %.xml,%-protocol.c,$(notdir $(PROTO_XML)))
 PROTO_O = $(PROTO_C:.c=.o)
 
 SRCS = main.c hop-args.c hop-object.c hop-conn.c hop-server.c hop-policy.c \
-       hop-hooks.c hop-migrate.c hop-control.c hop-inhibit.c
+       hop-hooks.c hop-migrate.c hop-control.c hop-inhibit.c hop-x11.c
 OBJS = $(SRCS:.c=.o) hop-proto-table.o $(PROTO_O)
 HDRS = hop.h hop-proto.h linux-dmabuf-v1-client-protocol.h \
        keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h
@@ -87,7 +87,16 @@ TEST_CLIENT_LIBS += $(shell pkg-config --libs gbm libdrm)
 TEST_CLIENT_CFLAGS += $(shell pkg-config --cflags gbm libdrm) -DHOP_TEST_GPU=1
 endif
 
+# The X11 one (run --x11): an Xlib window with the same colour.
+# Without libX11 it is not built and the X11 test skips.
+X11_TEST_CLIENT = $(OUTDIR)/hop-x11-test-client
+X11_TEST_CLIENT_SRC = ../../tests/hop-x11-test-client.c
+HAVE_X11 := $(shell pkg-config --exists x11 && echo 1 || echo 0)
+
 all: $(OUT) $(TEST_CLIENT)
+ifeq ($(HAVE_X11),1)
+all: $(X11_TEST_CLIENT)
+endif
 
 vpath %.xml $(sort $(dir $(PROTO_XML)))
 
@@ -128,11 +137,15 @@ $(TEST_CLIENT): $(TEST_CLIENT_SRC) $(TEST_CLIENT_HDRS) $(TEST_CLIENT_OBJS)
 	$(CC) $(CSTD) $(WARN) -I. $(TEST_CLIENT_CFLAGS) -o $@ \
 	    $(TEST_CLIENT_SRC) $(TEST_CLIENT_OBJS) $(TEST_CLIENT_LIBS)
 
+$(X11_TEST_CLIENT): $(X11_TEST_CLIENT_SRC)
+	$(CC) $(CSTD) $(WARN) $(shell pkg-config --cflags x11) -o $@ \
+	    $(X11_TEST_CLIENT_SRC) $(shell pkg-config --libs x11)
+
 clean:
 	rm -f $(OBJS) $(PROTO_C) hop-proto-table.c hop-gen \
 	    xdg-shell-client-protocol.h linux-dmabuf-v1-client-protocol.h \
 	    linux-drm-syncobj-v1-client-protocol.h \
 	    keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h \
-	    $(OUT) $(TEST_CLIENT)
+	    $(OUT) $(TEST_CLIENT) $(X11_TEST_CLIENT)
 
 .PHONY: all clean

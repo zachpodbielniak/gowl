@@ -862,6 +862,9 @@ hop_app_new(
 	app->id = g_strdup(id);
 	app->target = g_strdup(target);
 	app->orphan_timeout = 30;
+	app->x11_display = -1;
+	app->x11_fds[0] = -1;
+	app->x11_fds[1] = -1;
 	app->started_us = g_get_real_time();
 	app->stable = g_hash_table_new(g_str_hash, g_str_equal);
 	app->server = wl_display_create();
@@ -958,6 +961,19 @@ hop_app_status(
 	json_builder_add_string_value(b, cmd);
 	json_builder_set_member_name(b, "socket");
 	json_builder_add_string_value(b, app->socket_path);
+	json_builder_set_member_name(b, "x11_display");
+	if (app->x11_display >= 0) {
+		g_autofree gchar *x = g_strdup_printf(":%d", app->x11_display);
+
+		json_builder_add_string_value(b, x);
+	} else
+		json_builder_add_null_value(b);
+	json_builder_set_member_name(b, "x11");
+	json_builder_add_string_value(b, app->x11_mode == HOP_X11_ALWAYS ? "always"
+	                              : app->x11_mode == HOP_X11_DEMAND ? "on-demand"
+	                              : "off");
+	json_builder_set_member_name(b, "satellite_pid");
+	json_builder_add_int_value(b, (gint64)app->satellite_pid);
 	json_builder_set_member_name(b, "display");
 	if (app->detached)
 		json_builder_add_null_value(b);

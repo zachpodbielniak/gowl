@@ -16,7 +16,8 @@ gowl-hop: $(OUTDIR)/gowl-hop
 
 HOP_SOURCES := $(filter-out %-protocol.c tools/gowl-hop/hop-proto-table.c, \
 	$(wildcard tools/gowl-hop/*.c tools/gowl-hop/*.h)) \
-	tools/gowl-hop/Makefile tests/hop-test-client.c
+	tools/gowl-hop/Makefile tests/hop-test-client.c \
+	tests/hop-x11-test-client.c
 
 # One sub-make builds both: the proxy and the test client it is
 # tested with share the scanner output.

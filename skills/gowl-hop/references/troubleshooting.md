@@ -11,6 +11,7 @@ Read this when a `run` or `migrate` did not do what was expected. Start with `go
 | `B has IFACE version N; the application uses M` | target too old | as above |
 | `... GPU buffers cannot move between GPUs` | the two compositors render on different devices | start the target on the same render node, gles2/vulkan, not pixman |
 | `B: connection lost` / `protocol error ...` | the target died or rejected the rebuild | check the target's own log; the program is untouched |
+| `protocol error 0 on wl_seat@N` | a gowl-hop older than the seat probe asked a seat with no pointer/keyboard (a headless desktop) for one | update gowl-hop: it now leaves missing devices out of the rebuild |
 | `B did not answer in time` | the target is stalled (or the timeout too short) | retry with `--timeout`; check the target is not stopped |
 | `a migration is already running` | two callers at once | wait, then retry |
 | `already on B` | nothing to do | -- |
@@ -35,7 +36,8 @@ Its compositor went away. The program is alive and its windows are kept as recor
 - **Super goes to the host, not the nested session**: start the nested session with `--inhibit-shortcuts`, and check `shortcuts_inhibited` in `status` -- it is true only while that window has the keyboard. The host's escape keys are never given away.
 - **The clipboard is empty on the new compositor**: ownership is re-asserted with an input serial of the new compositor; until the program gets the keyboard there once, it waits.
 - **A drag stopped**: drags in progress are cancelled at a move.
-- **X11 programs**: not moved yet (phase 4 of `docs/hop.org`).
+- **An X11 program says it cannot open the display**: `xwayland-satellite` is not installed (`status` shows `x11: off`), or every display from `:64` to `:511` is taken. Install it; `$GOWL_HOP_SATELLITE` names another binary.
+- **An X11 window is a transparent hole in a screenshot**: a gowl older than the XRGB screenshot fix (`/hop/xrgb`); the window itself is fine.
 
 ## A nested gowl dies at start under gowl-hop
 

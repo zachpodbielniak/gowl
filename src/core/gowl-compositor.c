@@ -4037,6 +4037,57 @@ gowl_compositor_emit_stage_changed(
 	              c, what, note);
 }
 
+/*
+ * screenshot_normalize:
+ * @pixels: a copy of a buffer's pixels, 4 bytes each
+ * @width: its width in pixels
+ * @height: its height in pixels
+ * @stride: its stride in bytes
+ * @fmt: the DRM format the buffer said it is
+ *
+ * Every screenshot is ARGB8888 ([B, G, R, A] in memory, cairo's
+ * ARGB32) from here on.  A buffer read straight from memory is in
+ * whatever format it has, and an X format's fourth byte is padding,
+ * not alpha: a pixman output is XRGB8888, so an XRGB8888 client
+ * (Xwayland, weston-simple-shm) copied into it left that byte at 0,
+ * and the screenshot came out fully transparent where the window was.
+ * X formats get an opaque alpha; the ABGR/XBGR byte orders get their
+ * red and blue swapped.
+ */
+static void
+screenshot_normalize(
+	guint8   *pixels,
+	gint      width,
+	gint      height,
+	size_t    stride,
+	uint32_t  fmt
+){
+	gboolean opaque;
+	gboolean swap;
+	gint x, y;
+
+	opaque = fmt == DRM_FORMAT_XRGB8888 || fmt == DRM_FORMAT_XBGR8888;
+	swap = fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888;
+	if (!opaque && !swap)
+		return;
+	for (y = 0; y < height; y++) {
+		guint8 *row = pixels + (gsize)y * stride;
+
+		for (x = 0; x < width; x++) {
+			guint8 *px = row + (gsize)x * 4;
+
+			if (swap) {
+				guint8 t = px[0];
+
+				px[0] = px[2];
+				px[2] = t;
+			}
+			if (opaque)
+				px[3] = 0xff;
+		}
+	}
+}
+
 /**
  * gowl_compositor_read_scene_output:
  * @self: a #GowlCompositor
@@ -4119,6 +4170,8 @@ gowl_compositor_read_scene_output(
 			pixels = g_malloc(size);
 			memcpy(pixels, data, size);
 			wlr_buffer_end_data_ptr_access(buffer);
+			screenshot_normalize(pixels, buffer->width, buffer->height,
+			                     stride, fmt);
 			wlr_output_state_finish(&state);
 			return g_bytes_new_take(pixels, size);
 		}
@@ -4282,6 +4335,7 @@ gowl_compositor_screenshot_client(
 	memcpy(pixels, data, size);
 
 	wlr_buffer_end_data_ptr_access(buffer);
+	screenshot_normalize(pixels, buffer->width, buffer->height, stride, fmt);
 
 	return g_bytes_new_take(pixels, size);
 }

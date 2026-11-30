@@ -124,15 +124,23 @@ typedef struct {
 	 * says it is done, and why. */
 	gboolean                 ready;
 	gchar                   *note;
+
+	/* The pid of the every-window entry that staged it, or 0: presenting
+	 * the window, or the program's last staged window going away, takes
+	 * that entry back (see gowl_compositor_stage_pid_full()). */
+	pid_t                    every_pid;
 } GowlStage;
 
 /*
- * A pid whose next window is to be staged, and at what size.
+ * A pid whose next window is to be staged, and at what size.  An
+ * @every entry stages each window the program maps, not only the first,
+ * until it is taken back.
  */
 typedef struct {
-	pid_t pid;
-	gint  width;
-	gint  height;
+	pid_t    pid;
+	gint     width;
+	gint     height;
+	gboolean every;
 } GowlStagePidEntry;
 
 /* ------------------------------------------------------------------ */
@@ -506,11 +514,58 @@ gowl_stage_owns_output(GowlCompositor *self, struct wlr_output *output)
  *
  * Returns: %TRUE when @c was claimed
  */
+/*
+ * stage_drop_every:
+ *
+ * Takes back the every-window entry for @pid, if there is one.
+ * Returns TRUE when one was removed.
+ */
+static gboolean
+stage_drop_every(GowlCompositor *self, pid_t pid)
+{
+	guint i;
+	gboolean removed = FALSE;
+
+	if (self->stage_pids == NULL || pid <= 0)
+		return FALSE;
+	for (i = self->stage_pids->len; i > 0; i--) {
+		GowlStagePidEntry *e = &g_array_index(self->stage_pids,
+			GowlStagePidEntry, i - 1);
+
+		if (e->pid == pid && e->every) {
+			g_array_remove_index_fast(self->stage_pids, i - 1);
+			removed = TRUE;
+		}
+	}
+	return removed;
+}
+
+/*
+ * stage_every_left:
+ *
+ * Whether a staged window other than @except came from the every-window
+ * entry for @pid.
+ */
+static gboolean
+stage_every_left(GowlCompositor *self, pid_t pid, GowlStage *except)
+{
+	GList *l;
+
+	for (l = self->stages; l != NULL; l = l->next) {
+		GowlStage *st = (GowlStage *)l->data;
+
+		if (st != except && st->every_pid == pid)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 gboolean
 gowl_stage_claim_on_map(GowlCompositor *self, GowlClient *c, GowlClient *parent)
 {
 	gint width = 0, height = 0;
 	gboolean claim = FALSE;
+	pid_t every_pid = 0;
 	gint slot;
 
 	if (self->stage_backend == NULL || c->isstaged || c->isembedded)
@@ -535,7 +590,12 @@ gowl_stage_claim_on_map(GowlCompositor *self, GowlClient *c, GowlClient *parent)
 					continue;
 				width = e->width;
 				height = e->height;
-				g_array_remove_index_fast(self->stage_pids, i);
+				/* A one-shot entry is spent; an every-window one
+				 * stays for the program's next window. */
+				if (e->every)
+					every_pid = e->pid;
+				else
+					g_array_remove_index_fast(self->stage_pids, i);
 				claim = TRUE;
 				break;
 			}
@@ -556,6 +616,7 @@ gowl_stage_claim_on_map(GowlCompositor *self, GowlClient *c, GowlClient *parent)
 	c->stage = stage_new(self, c, (guint)slot,
 	                     stage_clamp(width, GOWL_STAGE_DEFAULT_W),
 	                     stage_clamp(height, GOWL_STAGE_DEFAULT_H));
+	stage_of(c)->every_pid = every_pid;
 	c->isstaged = TRUE;
 	c->isembedded = TRUE;
 	c->isfloating = TRUE;
@@ -611,6 +672,11 @@ gowl_stage_client_unmapped(GowlCompositor *self, GowlClient *c)
 		return;
 	stage_event(self, c, "closed");
 	gowl_compositor_emit_stage_changed(self, c, "closed", NULL);
+	/* The program's last staged window is gone (it quit, or it moved
+	 * to another compositor): its every-window entry goes too, so a
+	 * process that later reuses the pid is not staged by it. */
+	if (st->every_pid > 0 && !stage_every_left(self, st->every_pid, st))
+		stage_drop_every(self, st->every_pid);
 	self->stages = g_list_remove(self->stages, st);
 	c->stage = NULL;
 	c->isstaged = FALSE;
@@ -679,6 +745,34 @@ gowl_compositor_stage_pid(
 	gint            width,
 	gint            height
 ){
+	gowl_compositor_stage_pid_full(self, pid, width, height, FALSE);
+}
+
+/**
+ * gowl_compositor_stage_pid_full:
+ * @self: a #GowlCompositor
+ * @pid: a process about to open windows
+ * @width: the stage width, or 0 for the default
+ * @height: the stage height, or 0 for the default
+ * @every: %FALSE to stage only the next window, as
+ *   gowl_compositor_stage_pid() does; %TRUE to stage every window @pid
+ *   (or a descendant) maps
+ *
+ * An @every entry is for a program moved in from another compositor
+ * (gowl-hop), whose windows all map at once and which may open more
+ * while it is staged.  It is taken back when one of its windows is
+ * presented, when its last staged window goes away, or by
+ * gowl_compositor_forget_stage_pid().  A second @every entry for the
+ * same pid replaces the first.
+ */
+void
+gowl_compositor_stage_pid_full(
+	GowlCompositor *self,
+	pid_t           pid,
+	gint            width,
+	gint            height,
+	gboolean        every
+){
 	GowlStagePidEntry e;
 
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
@@ -686,10 +780,47 @@ gowl_compositor_stage_pid(
 
 	if (self->stage_pids == NULL)
 		return;
+	if (every)
+		stage_drop_every(self, pid);
 	e.pid = pid;
 	e.width = width;
 	e.height = height;
+	e.every = every ? TRUE : FALSE;
 	g_array_append_val(self->stage_pids, e);
+}
+
+/**
+ * gowl_compositor_forget_stage_pid:
+ * @self: a #GowlCompositor
+ * @pid: a pid given to gowl_compositor_stage_pid() or
+ *   gowl_compositor_stage_pid_full()
+ *
+ * Takes back every entry for @pid that no window has used yet, and its
+ * every-window entry: windows @pid maps from now on are shown as usual.
+ * Windows already staged stay staged.
+ *
+ * Returns: %TRUE when there was an entry to take back
+ */
+gboolean
+gowl_compositor_forget_stage_pid(
+	GowlCompositor *self,
+	pid_t           pid
+){
+	guint i;
+	gboolean removed = FALSE;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+
+	if (self->stage_pids == NULL || pid <= 0)
+		return FALSE;
+	for (i = self->stage_pids->len; i > 0; i--) {
+		if (g_array_index(self->stage_pids, GowlStagePidEntry,
+		                  i - 1).pid == pid) {
+			g_array_remove_index_fast(self->stage_pids, i - 1);
+			removed = TRUE;
+		}
+	}
+	return removed;
 }
 
 /**
@@ -836,6 +967,11 @@ gowl_compositor_present_client(
 
 	if (monitor == NULL)
 		monitor = self->selmon != NULL ? self->selmon : client->mon;
+
+	/* Presenting a window presents its program: windows it opens from
+	 * now on are shown like any other's. */
+	if (st->every_pid > 0)
+		stage_drop_every(self, st->every_pid);
 
 	/* The stage goes first: from here the window is ordinary again. */
 	w = st->width;

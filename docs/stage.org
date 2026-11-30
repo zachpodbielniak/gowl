@@ -106,6 +106,8 @@ gowl_compositor_present_client (compositor, client, NULL);
 |----------+--------------|
 | =gowl_compositor_stage_available()= | whether this session can stage |
 | =gowl_compositor_stage_pid()= | the next window of a pid (or a descendant, a few levels down) maps staged |
+| =gowl_compositor_stage_pid_full()= | the same, or with =every= TRUE, every window it maps (see [[#stage-every][Every window of a program]]) |
+| =gowl_compositor_forget_stage_pid()= | take back what was asked for a pid and not used yet |
 | =gowl_compositor_stage_client()= | take a mapped window off the screen |
 | =gowl_compositor_present_client()= | onto a monitor's current tags, focused |
 | =gowl_compositor_stage_ready()= | the driving program is done; emits ="ready"= |
@@ -114,8 +116,20 @@ gowl_compositor_present_client (compositor, client, NULL);
 | =gowl_compositor_stage_pointer()= | pointer events, window-local, one gesture |
 | =gowl_compositor_get_staged_clients()=, =gowl_compositor_get_stage_info()= | what is staged, its size, ready state and note |
 
+** Every window of a program
+:PROPERTIES:
+:CUSTOM_ID: stage-every
+:END:
+A pid entry made by =gowl_compositor_stage_pid()= is spent by the first window that maps.  A program that arrives from another compositor -- moved in by gowl-hop ([[file:hop.org][hop.org]]), as cmacs does when an agent hands over a program from its desktop -- maps all of its windows at once, and may open more while it is staged, so =gowl_compositor_stage_pid_full(..., TRUE)= makes an *every-window* entry: each window the pid (or a descendant) maps is staged, until
+
+- one of its windows is presented: presenting a window presents its program, and what it opens from then on is shown like anyone's;
+- its last staged window goes away (it quit, or moved to another compositor), so a process that later reuses the pid is not staged by it;
+- or =gowl_compositor_forget_stage_pid()= takes it back (cmacs does, when a move fails).
+
+A second every-window entry for the same pid replaces the first.  A window the program closes and opens again after its last staged window is gone maps on screen, like any other.
+
 ** Tests
 :PROPERTIES:
 :CUSTOM_ID: stage-tests
 :END:
-=test-stage= runs a real Wayland client in a real headless compositor: staging leaves the monitor and layout counts alone and takes the window off every tag and the focus; frame callbacks keep arriving while staged; a screenshot is the stage's size and holds what the client drew; a click lands at window-local coordinates and the seat's pointer focus goes back; presenting puts it on the selected monitor's tags, focused; and a pid named before its window maps makes it map staged.
+=test-stage= runs a real Wayland client in a real headless compositor: staging leaves the monitor and layout counts alone and takes the window off every tag and the focus; frame callbacks keep arriving while staged; a screenshot is the stage's size and holds what the client drew; a click lands at window-local coordinates and the seat's pointer focus goes back; presenting puts it on the selected monitor's tags, focused; a pid named before its window maps makes it map staged; an every-window entry stages a program's second window too, and after one of them is presented a third maps on screen; and a forgotten entry stages nothing, nor does one whose program's last staged window has gone.

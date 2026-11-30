@@ -1811,6 +1811,13 @@ void       gowl_compositor_stage_pid          (GowlCompositor *self,
                                                pid_t           pid,
                                                gint            width,
                                                gint            height);
+void       gowl_compositor_stage_pid_full     (GowlCompositor *self,
+                                               pid_t           pid,
+                                               gint            width,
+                                               gint            height,
+                                               gboolean        every);
+gboolean   gowl_compositor_forget_stage_pid   (GowlCompositor *self,
+                                               pid_t           pid);
 gboolean   gowl_compositor_stage_client       (GowlCompositor *self,
                                                GowlClient     *client,
                                                gint            width,

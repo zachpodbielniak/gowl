@@ -722,6 +722,123 @@ test_stage_pid_on_map(void)
 	rig_down(&r);
 }
 
+/* Another client of this process, titled @title; returns its window. */
+static GowlClient *
+extra_connect(Rig *r, Client *c, GThread **thread, const gchar *title)
+{
+	gint64 deadline;
+	GList *l;
+
+	memset(c, 0, sizeof(*c));
+	g_mutex_init(&c->lock);
+	c->socket = gowl_compositor_get_socket_name(r->compositor);
+	c->title = title;
+	*thread = g_thread_new("wl-client-extra", client_thread, c);
+
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (g_get_monotonic_time() < deadline) {
+		pump(r, 10);
+		if (g_atomic_int_get(&c->stop))
+			return NULL;
+		for (l = gowl_compositor_get_clients(r->compositor); l; l = l->next)
+			if (g_strcmp0(gowl_client_get_title(l->data), title) == 0
+			    && gowl_client_get_wlr_surface(l->data) != NULL) {
+				pump(r, 100);
+				return l->data;
+			}
+	}
+	return NULL;
+}
+
+static void
+extra_down(Rig *r, Client *c, GThread *thread)
+{
+	if (thread == NULL)
+		return;
+	g_atomic_int_set(&c->stop, 1);
+	g_thread_join(thread);
+	pump(r, 20);
+	g_mutex_clear(&c->lock);
+}
+
+/* An every-window entry (what cmacs gives a program gowl-hop moves in)
+ * stages each window the program maps, until one of them is presented;
+ * after that its windows are shown like anyone's. */
+static void
+test_stage_pid_every(void)
+{
+	Rig r;
+	Client second, third;
+	GThread *second_thread = NULL, *third_thread = NULL;
+	GowlClient *w2, *w3;
+
+	if (!rig_start(&r)) {
+		g_test_skip("no headless compositor");
+		rig_down(&r);
+		return;
+	}
+	gowl_compositor_stage_pid_full(r.compositor, getpid(), 400, 300, TRUE);
+	if (!rig_connect(&r)) {
+		g_test_skip("no client");
+		rig_down(&r);
+		return;
+	}
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, r.win));
+
+	/* The second window of the same program is staged too. */
+	w2 = extra_connect(&r, &second, &second_thread, "stage-me-2");
+	g_assert_nonnull(w2);
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w2));
+	g_assert_cmpuint(w2->tags, ==, 0);
+
+	/* Presenting one presents the program: the next window is shown. */
+	g_assert_true(gowl_compositor_present_client(r.compositor, r.win, NULL));
+	g_assert_false(gowl_compositor_forget_stage_pid(r.compositor, getpid()));
+	w3 = extra_connect(&r, &third, &third_thread, "stage-me-3");
+	g_assert_nonnull(w3);
+	g_assert_false(gowl_compositor_client_is_staged(r.compositor, w3));
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w2));
+
+	extra_down(&r, &third, third_thread);
+	extra_down(&r, &second, second_thread);
+	rig_down(&r);
+}
+
+/* A forgotten entry stages nothing; nor does one whose program's last
+ * staged window has gone. */
+static void
+test_stage_pid_forget(void)
+{
+	Rig r;
+	Client second;
+	GThread *second_thread = NULL;
+	GowlClient *w2;
+
+	if (!rig_start(&r)) {
+		g_test_skip("no headless compositor");
+		rig_down(&r);
+		return;
+	}
+	gowl_compositor_stage_pid_full(r.compositor, getpid(), 0, 0, TRUE);
+	g_assert_true(gowl_compositor_forget_stage_pid(r.compositor, getpid()));
+	g_assert_false(gowl_compositor_forget_stage_pid(r.compositor, getpid()));
+	if (!rig_connect(&r)) {
+		g_test_skip("no client");
+		rig_down(&r);
+		return;
+	}
+	g_assert_false(gowl_compositor_client_is_staged(r.compositor, r.win));
+
+	/* Staged, then the window goes: the entry goes with it. */
+	gowl_compositor_stage_pid_full(r.compositor, getpid(), 0, 0, TRUE);
+	w2 = extra_connect(&r, &second, &second_thread, "stage-me-2");
+	g_assert_nonnull(w2);
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w2));
+	extra_down(&r, &second, second_thread);
+	g_assert_false(gowl_compositor_forget_stage_pid(r.compositor, getpid()));
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -733,5 +850,7 @@ main(int argc, char *argv[])
 	g_test_add_func("/stage/click", test_staged_click);
 	g_test_add_func("/stage/present", test_present);
 	g_test_add_func("/stage/pid-on-map", test_stage_pid_on_map);
+	g_test_add_func("/stage/pid-every", test_stage_pid_every);
+	g_test_add_func("/stage/pid-forget", test_stage_pid_forget);
 	return g_test_run();
 }

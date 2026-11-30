@@ -78,7 +78,9 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   the stage's size and holds what the client drew; a click lands at
   window-local coordinates and the seat's pointer focus goes back;
   presenting puts it on the selected monitor's tags, focused; a pid named
-  before its window maps makes it map staged
+  before its window maps makes it map staged; an every-window entry (what
+  a program gowl-hop moves in gets) stages each window until one is
+  presented, and a forgotten one stages nothing
 - `test-interactive-resize` -- A real Wayland client that can hold
   its acks: while it holds, fifty resize motion events send ONE
   configure (the old core sent fifty, plus one per commit); when it

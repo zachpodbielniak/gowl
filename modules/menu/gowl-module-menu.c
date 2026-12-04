@@ -47,6 +47,11 @@
  * so a keybind, `gowl menu ...' and cmacs all reach it the same way and
  * none of them has to know this module exists.
  *
+ * STICKERS ARE A GRID.  When every row is a sticker (the `:' search, a
+ * `stickers*' provider) the rows are drawn as thumbnails, several to a
+ * line, on barkit canvases, and the arrows move in two dimensions; see
+ * menu_grid_update().  `menu-state' says which the card is showing.
+ *
  * THE KEYBOARD, once it is up: type to search the whole tree, arrows
  * and Page Up/Down to move, Return or Right to choose, Backspace or
  * Left to go back, Escape to clear the search and then to close.  And
@@ -64,6 +69,8 @@
 #include "core/gowl-frame-sink.h"
 #include "config/gowl-config.h"
 #include "menu/gowl-menu.h"
+#include "stickers/gowl-sticker.h"
+#include "stickers/gowl-sticker-store.h"
 #include "barkit/gowl-bar-panel.h"
 #include "barkit/gowl-bar-panel-render.h"
 #include "barkit/gowl-bar-theme.h"
@@ -102,6 +109,19 @@
 /* The longest filter worth typing.  Past this the search is not
  * narrowing anything and the string stops fitting in the header. */
 #define MENU_FILTER_MAX (64)
+
+/* A sticker thumbnail's side when menu.sticker-size says nothing: big
+ * enough to tell two reaction faces apart, small enough for five or six
+ * across a card of the usual width. */
+#define MENU_GRID_THUMB (96)
+
+/* The space round a thumbnail inside its cell: the cursor ring and the
+ * hover wash are drawn in it, so the picture is never under either. */
+#define MENU_GRID_PAD (6)
+
+/* Thumbnail requests to the icon worker start with this, which no icon
+ * name and no absolute path can: `thumb:PX:PATH<TAB>ID'. */
+#define MENU_THUMB_PREFIX "thumb:"
 
 #define GOWL_TYPE_MODULE_MENU (gowl_module_menu_get_type())
 G_DECLARE_FINAL_TYPE(GowlModuleMenu, gowl_module_menu, GOWL, MODULE_MENU,
@@ -163,6 +183,24 @@ struct _GowlModuleMenu {
 	gint             hover;             /* index into rows, or -1 */
 	guint            n_recent;          /* rows at the top from history */
 	guint            n_special;         /* rows made from the typed text */
+
+	/*
+	 * THE STICKER GRID.  When every row on the card is a sticker (the
+	 * `:' search, or a `stickers*' provider) the list is drawn as
+	 * thumbnails, @grid_cols across, one barkit canvas per line of
+	 * them -- so scrolling, clipping and hit rectangles stay barkit's.
+	 * A line's canvas stands for its FIRST row in @item_rows, and every
+	 * row of the line maps to that canvas in @row_items, so the
+	 * list's scroll-to-cursor works unchanged.  The cursor is still an
+	 * index into @rows; only the keys that move it learn a second
+	 * dimension.
+	 */
+	gboolean         grid;
+	gint             grid_cols;
+	gint             grid_cell_w;       /* as last drawn */
+	gint             grid_cell_h;
+	gint             grid_thumb;        /* logical px, menu.sticker-size */
+	gint             grid_px;           /* device px they are loaded at */
 
 	/* The entrance: a fade and a short rise, on the compositor's loop. */
 	struct wl_event_source *anim_timer;
@@ -271,6 +309,8 @@ menu_read_style(GowlModuleMenu *self)
 	self->animate     = config_bool(cfg, "animate", TRUE);
 	self->show_hints  = config_bool(cfg, "hints", TRUE);
 	self->recent_max  = CLAMP(config_int(cfg, "recent", 5), 0, 20);
+	self->grid_thumb  = CLAMP(config_int(cfg, "sticker-size",
+	                                     MENU_GRID_THUMB), 32, 256);
 
 	/*
 	 * Icons are loaded ONCE at a fixed size and scaled to fit the row,
@@ -312,6 +352,49 @@ menu_icon_free(gpointer data)
 }
 
 /*
+ * A sticker's thumbnail, on the worker.
+ *
+ * @key is `thumb:PX:PATH<TAB>ID'.  The store's cached PNG is preferred:
+ * it is made once per sticker and size and kept under
+ * $XDG_CACHE_HOME/gowl/stickers/thumbs, so the second opening of the
+ * grid decodes a 96-pixel PNG rather than a two-megabyte GIF.  A sticker
+ * the store no longer knows (the library changed under an open card)
+ * still gets a picture, straight from its file.
+ */
+static cairo_surface_t *
+menu_thumb_load(const gchar *key)
+{
+	const gchar *rest = key + strlen(MENU_THUMB_PREFIX);
+	const gchar *colon = strchr(rest, ':');
+	const gchar *tab;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *thumb = NULL;
+	g_autoptr(GowlSticker) sticker = NULL;
+	guint64 px = 0;
+
+	if (colon == NULL)
+		return NULL;
+	{
+		g_autofree gchar *num = g_strndup(rest, (gsize)(colon - rest));
+
+		if (!g_ascii_string_to_unsigned(num, 10, 8, 1024, &px, NULL))
+			return NULL;
+	}
+	tab = strchr(colon + 1, '\t');
+	path = tab != NULL ? g_strndup(colon + 1, (gsize)(tab - colon - 1))
+	                   : g_strdup(colon + 1);
+	if (tab != NULL && tab[1] != '\0') {
+		sticker = gowl_sticker_store_lookup(
+			gowl_sticker_store_get_default(), tab + 1);
+		if (sticker != NULL)
+			thumb = gowl_sticker_store_thumbnail(
+				gowl_sticker_store_get_default(), sticker,
+				(guint)px, NULL);
+	}
+	return gowl_bar_icon_from_file(thumb != NULL ? thumb : path, (gint)px);
+}
+
+/*
  * The worker.
  *
  * Resolves one name at a time, for as long as the queue gives it names,
@@ -334,11 +417,17 @@ menu_icon_worker(gpointer data)
 		if (name == NULL || *name == '\0')
 			return NULL;
 
-		path = gowl_bar_icon_find_file(name, NULL, self->icon_px);
 		icon = g_new0(GowlMenuIcon, 1);
 		icon->name = g_strdup(name);
-		icon->surface = path != NULL
-			? gowl_bar_icon_from_file(path, self->icon_px) : NULL;
+		if (g_str_has_prefix(name, MENU_THUMB_PREFIX)) {
+			icon->surface = menu_thumb_load(name);
+		} else {
+			path = gowl_bar_icon_find_file(name, NULL,
+			                               self->icon_px);
+			icon->surface = path != NULL
+				? gowl_bar_icon_from_file(path, self->icon_px)
+				: NULL;
+		}
 
 		g_async_queue_push(self->results, icon);
 		if (self->wake_fd >= 0) {
@@ -505,6 +594,132 @@ menu_choose_begin(GowlModuleMenu *self, const gchar *args)
 
 /* ── Rows ────────────────────────────────────────────────────────── */
 
+/*
+ * The card's width for the open output: menu.width, or the bar's panel
+ * width plus room, never wider than the output allows.  One function
+ * because the grid has to know how many thumbnails fit before the
+ * render that draws them.
+ */
+static gint
+menu_card_width(GowlModuleMenu *self)
+{
+	gint mon_w = self->monitor != NULL ? self->monitor->w.width : 0;
+	gint width;
+
+	width = self->want_width > 0
+		? self->want_width
+		: gowl_bar_theme_metric(self->theme,
+		                        GOWL_BAR_METRIC_PANEL_WIDTH) + 120;
+	if (mon_w > 0 && width > mon_w - 40)
+		width = mon_w - 40;
+	if (width < 240)
+		width = 240;
+	return width;
+}
+
+/* The label line under a thumbnail: one line of the small text. */
+static gint
+menu_grid_label_h(GowlModuleMenu *self)
+{
+	gint row_h = gowl_bar_theme_metric(self->theme,
+	                                   GOWL_BAR_METRIC_ROW_HEIGHT);
+
+	return row_h > 0 ? (row_h * 6) / 10 : 18;
+}
+
+/*
+ * Grid or list, and how many across.
+ *
+ * A grid only when EVERY row is a sticker.  One that is not -- the
+ * `No sticker matches' line, or the root's recent choices mixing a
+ * sticker with an application -- is text, and a thumbnail grid with a
+ * hole where a sentence should be says nothing.  Choose mode is never a
+ * grid: its lines are a stranger's.
+ *
+ * The columns come from the card's inner width (barkit insets canvases
+ * by PAD_X on each side) over the narrowest a cell may be; the cells
+ * then share out whatever is left, so the grid fills the card.
+ */
+static void
+menu_grid_update(GowlModuleMenu *self)
+{
+	gint inner_w, cell_min, thumb;
+	guint i;
+
+	self->grid = FALSE;
+	self->grid_cols = 1;
+	if (self->choose_items != NULL || self->rows == NULL
+	    || self->rows->len == 0)
+		return;
+	for (i = 0; i < self->rows->len; i++) {
+		const GowlMenuRow *row = g_ptr_array_index(self->rows, i);
+
+		if (row->sticker == NULL || row->disabled)
+			return;
+	}
+	self->grid = TRUE;
+
+	thumb = self->grid_thumb > 0 ? self->grid_thumb : MENU_GRID_THUMB;
+	inner_w = menu_card_width(self) - 2 * gowl_bar_theme_metric(
+		self->theme, GOWL_BAR_METRIC_PAD_X);
+	cell_min = thumb + 2 * MENU_GRID_PAD;
+	self->grid_cols = MAX(1, inner_w / cell_min);
+	self->grid_cell_w = MAX(cell_min, inner_w / self->grid_cols);
+	self->grid_cell_h = thumb + 2 * MENU_GRID_PAD
+	                    + menu_grid_label_h(self);
+}
+
+/*
+ * Where the cursor goes from @from by @dx cells across and @dy lines
+ * down, on a grid of @n cells @cols across.  Pure, so the test reads
+ * the same rule the keys use.
+ *
+ * Across walks reading order -- Right off the end of a line is the
+ * first cell of the next -- and stops at either end.  Up and down keep
+ * the column; down into a short last line that has nothing under the
+ * cursor lands on its last cell (the line is there, and stopping one
+ * short of it reads as a key that did nothing); past the first or the
+ * last line it stays put rather than wrapping, because a grid that
+ * wraps vertically loses its column.
+ */
+static gint
+menu_grid_step(gint from, gint dx, gint dy, gint cols, gint n)
+{
+	gint at, want, last_line;
+
+	if (n <= 0)
+		return -1;
+	if (cols < 1)
+		cols = 1;
+	at = CLAMP(from, 0, n - 1);
+	if (dx != 0)
+		at = CLAMP(at + dx, 0, n - 1);
+	if (dy != 0) {
+		last_line = (n - 1) / cols;
+		want = at / cols + dy;
+		if (want < 0)
+			want = dy < -1 ? 0 : at / cols;
+		if (want > last_line)
+			want = dy > 1 ? last_line : at / cols;
+		at = MIN(want * cols + at % cols, n - 1);
+	}
+	return at;
+}
+
+/* Move the grid's cursor and redraw with it in view. */
+static void menu_scroll_to_cursor(GowlModuleMenu *self);
+
+static void
+menu_grid_move(GowlModuleMenu *self, gint dx, gint dy)
+{
+	gint n = self->rows != NULL ? (gint)self->rows->len : 0;
+
+	self->cursor = menu_grid_step(self->cursor, dx, dy, self->grid_cols,
+	                              n);
+	menu_scroll_to_cursor(self);
+	menu_render(self);
+}
+
 static void
 menu_reload_rows(GowlModuleMenu *self)
 {
@@ -597,6 +812,7 @@ menu_reload_rows(GowlModuleMenu *self)
 	self->cursor = -1;
 	self->hover  = -1;
 	self->scroll = 0;
+	menu_grid_update(self);
 }
 
 /* The first selectable row at or after @from, walking in @direction. */
@@ -648,6 +864,7 @@ menu_hide(GowlModuleMenu *self)
 	}
 	self->hover   = -1;
 	self->cursor  = -1;
+	self->grid    = FALSE;
 	g_string_truncate(self->filter, 0);
 	g_clear_pointer(&self->rows, g_ptr_array_unref);
 	if (self->hits != NULL)
@@ -933,6 +1150,32 @@ menu_build_panel(GowlModuleMenu *self)
 		return panel;
 	}
 
+	/*
+	 * Stickers: one canvas per line of thumbnails.  The canvas is
+	 * noted as standing for its line's first row, and every row on the
+	 * line maps to it, which is what menu_grid_draw() and the hit test
+	 * read back.
+	 */
+	if (self->grid) {
+		gint cols = MAX(1, self->grid_cols);
+		gint n = (gint)self->rows->len;
+		gint first;
+
+		for (first = 0; first < n; first += cols) {
+			g_autofree gchar *id = g_strdup_printf("grid:%d",
+			                                       first / cols);
+			gint item;
+			gint k;
+
+			gowl_bar_panel_add_canvas(panel, id, self->grid_cell_h);
+			g_array_append_val(self->item_rows, first);
+			item = (gint)self->item_rows->len - 1;
+			for (k = first; k < MIN(first + cols, n); k++)
+				g_array_append_val(self->row_items, item);
+		}
+		return panel;
+	}
+
 	positions = g_array_new(FALSE, FALSE, sizeof(guint));
 
 	for (i = 0; i < self->rows->len; i++) {
@@ -1035,6 +1278,142 @@ menu_text_layout(GowlModuleMenu *self, cairo_t *cr, gdouble scale,
 	pango_layout_set_font_description(layout, desc);
 	pango_font_description_free(desc);
 	return layout;
+}
+
+/*
+ * A sticker's thumbnail, if the worker has made it.  Keyed by the
+ * image's absolute path and the pixel size, so a change of output scale
+ * or of menu.sticker-size asks again rather than stretching what is
+ * cached; the id rides along for the store's thumbnail cache.
+ */
+static cairo_surface_t *
+menu_thumb_for(GowlModuleMenu *self, const GowlMenuRow *row)
+{
+	g_autofree gchar *key = NULL;
+
+	if (row->icon_name == NULL || !g_path_is_absolute(row->icon_name)
+	    || row->sticker == NULL || self->grid_px <= 0)
+		return NULL;
+	key = g_strdup_printf(MENU_THUMB_PREFIX "%d:%s\t%s", self->grid_px,
+	                      row->icon_name, row->sticker);
+	return menu_icon_for(self, key);
+}
+
+/*
+ * One line of the sticker grid: barkit's canvas painter.
+ *
+ * The cell under the keyboard cursor gets the surface wash and an
+ * accent ring, the one under the pointer the wash alone -- the same two
+ * states a list row has, drawn round a picture instead of along a line.
+ * A thumbnail still on the worker is a faint well of its size, so the
+ * grid does not reflow when the pictures arrive.
+ */
+static void
+menu_grid_draw(gpointer data, gint item_index, GowlBarPanelItem *item,
+               cairo_t *cr, gint width, gint height)
+{
+	GowlModuleMenu *self = data;
+	gint first = menu_row_of_item(self, item_index);
+	gint cols = MAX(1, self->grid_cols);
+	gint n, k, cell_w, thumb, radius;
+
+	(void)item;
+	if (first < 0 || self->rows == NULL)
+		return;
+	n = (gint)self->rows->len;
+	cell_w = MAX(1, width / cols);
+	self->grid_cell_w = cell_w;
+	thumb = self->grid_thumb > 0 ? self->grid_thumb : MENU_GRID_THUMB;
+	radius = MAX(4, gowl_bar_theme_metric(self->theme,
+	                                      GOWL_BAR_METRIC_RADIUS) - 2);
+
+	for (k = 0; k < cols && first + k < n; k++) {
+		gint idx = first + k;
+		const GowlMenuRow *row = g_ptr_array_index(self->rows, idx);
+		gint cx = k * cell_w;
+		gint tx = cx + (cell_w - thumb) / 2;
+		gint ty = MENU_GRID_PAD;
+		gboolean focused = idx == self->cursor;
+		gboolean hovered = idx == self->hover;
+		cairo_surface_t *img;
+
+		/* The cell's own wash and ring. */
+		if (focused || hovered) {
+			gowl_bar_cairo_rounded_rect(cr, cx + 2, 1, cell_w - 4,
+			                            height - 2, radius);
+			gowl_bar_theme_cairo_set_alpha(self->theme, cr,
+				GOWL_BAR_COLOR_SURFACE, focused ? 1.0 : 0.6);
+			cairo_fill(cr);
+		}
+		if (focused) {
+			gowl_bar_cairo_rounded_rect(cr, cx + 2.75, 1.75,
+			                            cell_w - 5.5, height - 3.5,
+			                            radius);
+			cairo_set_line_width(cr, 1.5);
+			gowl_bar_theme_cairo_set(self->theme, cr,
+			                         GOWL_BAR_COLOR_ACCENT);
+			cairo_stroke(cr);
+		}
+
+		/* The picture, loaded at device pixels and drawn at its
+		 * logical size. */
+		img = menu_thumb_for(self, row);
+		if (img != NULL && cairo_image_surface_get_width(img) > 0) {
+			gdouble f = (gdouble)thumb
+			            / (gdouble)cairo_image_surface_get_width(img);
+
+			cairo_save(cr);
+			cairo_translate(cr, tx, ty);
+			cairo_scale(cr, f, f);
+			cairo_set_source_surface(cr, img, 0, 0);
+			cairo_pattern_set_filter(cairo_get_source(cr),
+			                         CAIRO_FILTER_GOOD);
+			cairo_paint(cr);
+			cairo_restore(cr);
+		} else {
+			gowl_bar_cairo_rounded_rect(cr, tx, ty, thumb, thumb,
+			                            radius);
+			gowl_bar_theme_cairo_set_alpha(self->theme, cr,
+				GOWL_BAR_COLOR_CRUST, 0.5);
+			cairo_fill(cr);
+		}
+
+		/* The name, one line, centred under it. */
+		{
+			PangoLayout *layout = menu_text_layout(self, cr, 0.8,
+			                                       FALSE);
+			PangoRectangle logical;
+
+			pango_layout_set_text(layout, row->label != NULL
+			                      ? row->label : "", -1);
+			pango_layout_set_width(layout,
+				MAX(1, cell_w - 2 * MENU_GRID_PAD) * PANGO_SCALE);
+			pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+			pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+			pango_layout_get_pixel_extents(layout, NULL, &logical);
+			gowl_bar_theme_cairo_set(self->theme, cr, focused
+				? GOWL_BAR_COLOR_TEXT : GOWL_BAR_COLOR_SUBTEXT);
+			cairo_move_to(cr, cx + MENU_GRID_PAD,
+				ty + thumb + (height - ty - thumb
+				              - logical.height) / 2);
+			pango_cairo_show_layout(cr, layout);
+
+			/* A favourite: a star in the picture's corner, where
+			 * the list puts its tick. */
+			if (row->checked) {
+				pango_layout_set_width(layout, -1);
+				pango_layout_set_text(layout, "\xe2\x98\x85", -1);
+				pango_layout_get_pixel_extents(layout, NULL,
+				                               &logical);
+				gowl_bar_theme_cairo_set(self->theme, cr,
+				                         GOWL_BAR_COLOR_YELLOW);
+				cairo_move_to(cr, tx + thumb - logical.width,
+				              ty);
+				pango_cairo_show_layout(cr, layout);
+			}
+			g_object_unref(layout);
+		}
+	}
 }
 
 /* The header's height, from the same metrics it is drawn with. */
@@ -1212,7 +1591,11 @@ menu_draw_footer(GowlModuleMenu *self, cairo_t *cr, gint x, gint y,
 	if (footer_h <= 0)
 		return;
 
-	if (self->filter->len > 0)
+	if (self->grid)
+		hint = "\xe2\x86\x90\xe2\x86\x91\xe2\x86\x93\xe2\x86\x92 move   "
+		       "\xe2\x8f\x8e paste   type to narrow   "
+		       "\xe2\x8c\xab back   esc close";
+	else if (self->filter->len > 0)
 		hint = "\xe2\x86\x91\xe2\x86\x93 move   \xe2\x8f\x8e open   "
 		       "esc clear   ctrl+u clear   alt+1..9 pick";
 	else if (g_strcmp0(self->route, "root") == 0)
@@ -1347,14 +1730,7 @@ menu_render(GowlModuleMenu *self)
 	if (mon_w <= 0 || mon_h <= 0)
 		return;
 
-	width = self->want_width > 0
-		? self->want_width
-		: gowl_bar_theme_metric(self->theme,
-		                        GOWL_BAR_METRIC_PANEL_WIDTH) + 120;
-	if (width > mon_w - 40)
-		width = mon_w - 40;
-	if (width < 240)
-		width = 240;
+	width = menu_card_width(self);
 
 	max_h = self->want_height > 0 ? self->want_height : (mon_h * 7) / 10;
 	if (max_h < 160)
@@ -1428,6 +1804,8 @@ menu_render(GowlModuleMenu *self)
 	}
 	cr = cairo_create(cs);
 	cairo_scale(cr, scale, scale);
+	self->grid_px = (gint)ceil((gdouble)(self->grid_thumb > 0
+		? self->grid_thumb : MENU_GRID_THUMB) * scale);
 
 	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
 	cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
@@ -1468,6 +1846,15 @@ menu_render(GowlModuleMenu *self)
 		 * are rows.  The two maps built with the panel translate. */
 		ctx.focus_item = menu_item_of_row(self, self->cursor);
 		ctx.hover_item = menu_item_of_row(self, self->hover);
+		/* A grid line is one canvas holding several rows: the cell
+		 * draws the cursor itself, and barkit's ring would circle
+		 * the whole line. */
+		if (self->grid) {
+			ctx.focus_item  = -1;
+			ctx.hover_item  = -1;
+			ctx.canvas_draw = menu_grid_draw;
+			ctx.canvas_data = self;
+		}
 
 		gowl_bar_panel_render(panel, cr, layout, self->theme, &ctx);
 		g_object_unref(layout);
@@ -1655,6 +2042,78 @@ menu_back(GowlModuleMenu *self)
 }
 
 /*
+ * The keys that move in two dimensions, while the card is a grid.
+ *
+ * Left and Right move ACROSS here instead of across levels: a grid has
+ * a horizontal axis, and the tree's two keys for it would leave none.
+ * Backspace on an empty search still goes up a level, and Return still
+ * chooses.  Ctrl+h/j/k/l are the same four directions, for the same
+ * reason they exist on the list.  Returns %FALSE for anything else, which
+ * the list's handling then takes as usual -- typing included.
+ */
+static gboolean
+menu_grid_key(GowlModuleMenu *self, guint modifiers, guint keysym)
+{
+	gint page = self->grid_cell_h > 0
+		? MAX(1, self->list_h / self->grid_cell_h) : 1;
+
+	if ((modifiers & (WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) != 0)
+		return FALSE;
+	if ((modifiers & WLR_MODIFIER_CTRL) != 0) {
+		switch (keysym) {
+		case XKB_KEY_h:
+		case XKB_KEY_H:
+			menu_grid_move(self, -1, 0);
+			return TRUE;
+		case XKB_KEY_l:
+		case XKB_KEY_L:
+			menu_grid_move(self, 1, 0);
+			return TRUE;
+		case XKB_KEY_k:
+		case XKB_KEY_K:
+		case XKB_KEY_p:
+		case XKB_KEY_P:
+			menu_grid_move(self, 0, -1);
+			return TRUE;
+		case XKB_KEY_j:
+		case XKB_KEY_J:
+		case XKB_KEY_n:
+		case XKB_KEY_N:
+			menu_grid_move(self, 0, 1);
+			return TRUE;
+		default:
+			return FALSE;
+		}
+	}
+	switch (keysym) {
+	case XKB_KEY_Left:
+		menu_grid_move(self, -1, 0);
+		return TRUE;
+	case XKB_KEY_Right:
+	case XKB_KEY_Tab:
+		menu_grid_move(self, 1, 0);
+		return TRUE;
+	case XKB_KEY_ISO_Left_Tab:
+		menu_grid_move(self, -1, 0);
+		return TRUE;
+	case XKB_KEY_Up:
+		menu_grid_move(self, 0, -1);
+		return TRUE;
+	case XKB_KEY_Down:
+		menu_grid_move(self, 0, 1);
+		return TRUE;
+	case XKB_KEY_Page_Up:
+		menu_grid_move(self, 0, -page);
+		return TRUE;
+	case XKB_KEY_Page_Down:
+		menu_grid_move(self, 0, page);
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+/*
  * Every key while the card is up, and nothing gets past.
  *
  * Modules are offered a key only after the user's own binds have
@@ -1674,6 +2133,9 @@ menu_handle_key(GowlKeybindHandler *handler, guint modifiers, guint keysym,
 	/* Releases are swallowed but do nothing: without this the release
 	 * of the key that opened the card would be read as typing. */
 	if (!pressed)
+		return TRUE;
+
+	if (self->grid && menu_grid_key(self, modifiers, keysym))
 		return TRUE;
 
 	switch (keysym) {
@@ -1871,6 +2333,21 @@ menu_row_at(GowlModuleMenu *self, gdouble lx, gdouble ly)
 	hit = gowl_bar_hit_find(self->hits, x, y);
 	if (hit < 0)
 		return -1;
+	/* A grid line's hit is the whole line: the column is the cell. */
+	if (self->grid) {
+		GowlBarHitRect *r = &g_array_index(self->hits, GowlBarHitRect,
+		                                   hit);
+		gint first = menu_row_of_item(self, r->item_index);
+		gint col;
+
+		if (first < 0 || self->grid_cell_w <= 0)
+			return -1;
+		col = (x - r->x) / self->grid_cell_w;
+		if (col < 0 || col >= self->grid_cols || self->rows == NULL
+		    || first + col >= (gint)self->rows->len)
+			return -1;
+		return first + col;
+	}
 	return menu_row_of_item(self,
 		g_array_index(self->hits, GowlBarHitRect, hit).item_index);
 }
@@ -2146,6 +2623,27 @@ menu_handle_command(GowlIpcHandler *handler, const gchar *command,
 		menu_activate_index(self, (gint)n - 1);
 		return g_strdup("OK");
 	}
+	/*
+	 * menu-state: what the card is showing, for a script or a test that
+	 * cannot see it -- `OK closed', or `OK open grid|list COLS CURSOR
+	 * WHAT', WHAT being the cursor's sticker id in a grid and its route
+	 * in a list (`-' for none).  COLS is 1 for a list.
+	 */
+	if (g_strcmp0(command, "menu-state") == 0) {
+		const GowlMenuRow *row = NULL;
+
+		if (!self->open)
+			return g_strdup("OK closed");
+		if (self->rows != NULL && self->cursor >= 0
+		    && self->cursor < (gint)self->rows->len)
+			row = g_ptr_array_index(self->rows, self->cursor);
+		return g_strdup_printf("OK open %s %d %d %s",
+			self->grid ? "grid" : "list",
+			self->grid ? self->grid_cols : 1, self->cursor,
+			row == NULL ? "-"
+			: self->grid ? row->sticker
+			: row->route != NULL ? row->route : "-");
+	}
 	if (g_strcmp0(command, "menu-list") == 0)
 		return menu_list_reply(self, route);
 	if (g_strcmp0(command, "menu-forget") == 0) {
@@ -2396,6 +2894,7 @@ gowl_module_menu_init(GowlModuleMenu *self)
 	                                       g_free, NULL);
 	self->requests = g_async_queue_new_full(g_free);
 	self->results  = g_async_queue_new_full(menu_icon_free);
+	self->grid_thumb = MENU_GRID_THUMB;
 	self->route    = g_strdup("root");
 	self->icon_px  = 24;
 	self->wake_fd  = -1;

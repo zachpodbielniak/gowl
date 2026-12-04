@@ -110,6 +110,11 @@ typedef enum {
  * @checked: %TRUE when this row is the current choice
  * @disabled: %TRUE when the row is listed but cannot be chosen
  * @children: how many rows are under a submenu
+ * @sticker: (nullable): the sticker id when choosing this row pastes a
+ *   sticker --- a `sticker:' row from the `:' search, or a provider row
+ *   whose action is `sticker-paste ID'.  A front end that sees only
+ *   such rows may draw them as pictures rather than as lines (the card
+ *   shows a thumbnail grid); %NULL for every other row
  *
  * One row, as a front end needs it.  Everything a renderer has to know
  * and nothing it does not: guards are already evaluated, providers are
@@ -127,6 +132,7 @@ typedef struct {
 	gboolean  checked;
 	gboolean  disabled;
 	guint     children;
+	gchar    *sticker;
 } GowlMenuRow;
 
 #define GOWL_TYPE_MENU_ROW (gowl_menu_row_get_type())

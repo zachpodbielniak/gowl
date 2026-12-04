@@ -35,6 +35,7 @@
 
 #include <gmodule.h>
 #include <glib/gstdio.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -42,6 +43,8 @@
 #include "core/gowl-compositor.h"
 #include "core/gowl-monitor.h"
 #include "menu/gowl-menu.h"
+#include "stickers/gowl-sticker.h"
+#include "stickers/gowl-sticker-store.h"
 #include "module/gowl-module.h"
 #include "module/gowl-module-manager.h"
 #include "interfaces/gowl-ipc-handler.h"
@@ -959,11 +962,375 @@ test_choose_needs_lines_and_an_unlocked_session(Fixture *f, gconstpointer data)
 	f->comp->locked = FALSE;
 }
 
+/* ── The sticker grid ────────────────────────────────────────────── */
+
+/*
+ * When every row is a sticker the card is a grid of thumbnails, and the
+ * cursor moves in two dimensions.  What is tested is what a screenshot
+ * cannot show: which cell each key lands on.  The column count depends
+ * on the card's width and the theme, so it is READ from `menu-state'
+ * and every expectation is worked out from it, never assumed.
+ *
+ * The library is built in a scratch directory before the default store
+ * is first asked for (main() points $GOWL_STICKER_DIR at it): five cats,
+ * so a grid of two or more columns has a short last line.
+ */
+
+static gchar *sticker_library = NULL;
+
+#define N_STICKERS (5)
+
+/* Removes the scratch directory this test made, and everything in it. */
+static void
+rm_scratch(const gchar *path)
+{
+	g_autoptr(GDir) dir = g_dir_open(path, 0, NULL);
+	const gchar *e;
+
+	if (dir != NULL) {
+		while ((e = g_dir_read_name(dir)) != NULL) {
+			g_autofree gchar *p = g_build_filename(path, e, NULL);
+
+			if (g_file_test(p, G_FILE_TEST_IS_DIR)
+			    && !g_file_test(p, G_FILE_TEST_IS_SYMLINK))
+				rm_scratch(p);
+			else
+				g_unlink(p);
+		}
+	}
+	g_rmdir(path);
+}
+
+static void
+build_sticker_library(void)
+{
+	static const gchar *const names[N_STICKERS] = {
+		"Happy", "Grumpy", "Sleepy", "Hungry", "Wave"
+	};
+	static const gchar *const tags[] = { "cat", NULL };
+	g_autoptr(GowlStickerStore) store = NULL;
+	g_autofree gchar *pack = NULL;
+	guint i;
+
+	store = gowl_sticker_store_new(sticker_library, NULL, NULL);
+	pack = gowl_sticker_store_create_pack(store, NULL, "Cats", NULL, NULL);
+	g_assert_nonnull(pack);
+	for (i = 0; i < N_STICKERS; i++) {
+		g_autoptr(GdkPixbuf) pix = NULL;
+		g_autoptr(GBytes) png = NULL;
+		gchar *buf = NULL;
+		gsize len = 0;
+
+		pix = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 16, 16);
+		gdk_pixbuf_fill(pix, ((0x30u + i * 0x20u) << 24) | 0xFFu);
+		g_assert_true(gdk_pixbuf_save_to_buffer(pix, &buf, &len, "png",
+		                                        NULL, NULL));
+		png = g_bytes_new_take(buf, len);
+		g_free(gowl_sticker_store_add_bytes(store, NULL, pack, png,
+		                                    names[i], tags, FALSE, NULL));
+	}
+}
+
+/* `menu-state', split: grid or not, columns, cursor, and what the
+ * cursor is on. */
+typedef struct {
+	gboolean grid;
+	gint     cols;
+	gint     cursor;
+	gchar   *what;
+} MenuState;
+
+static void
+menu_state_clear(MenuState *st)
+{
+	g_clear_pointer(&st->what, g_free);
+}
+
+static void
+read_state(Fixture *f, MenuState *st)
+{
+	g_autofree gchar *reply = run(f, "menu-state", NULL);
+	g_auto(GStrv) parts = NULL;
+
+	g_assert_nonnull(reply);
+	parts = g_strsplit(reply, " ", 6);
+	g_assert_cmpuint(g_strv_length(parts), ==, 6);
+	g_assert_cmpstr(parts[0], ==, "OK");
+	g_assert_cmpstr(parts[1], ==, "open");
+	menu_state_clear(st);
+	st->grid = g_strcmp0(parts[2], "grid") == 0;
+	st->cols = (gint)g_ascii_strtoll(parts[3], NULL, 10);
+	st->cursor = (gint)g_ascii_strtoll(parts[4], NULL, 10);
+	st->what = g_strdup(parts[5]);
+}
+
+static gint
+cursor_of(Fixture *f)
+{
+	MenuState st = { 0 };
+	gint at;
+
+	read_state(f, &st);
+	at = st.cursor;
+	menu_state_clear(&st);
+	return at;
+}
+
+/* The name of the sticker under the cursor, through the store. */
+static gchar *
+cursor_sticker_name(Fixture *f)
+{
+	MenuState st = { 0 };
+	g_autoptr(GowlSticker) sticker = NULL;
+
+	read_state(f, &st);
+	g_assert_true(st.grid);
+	sticker = gowl_sticker_store_lookup(gowl_sticker_store_get_default(),
+	                                    st.what);
+	menu_state_clear(&st);
+	g_assert_nonnull(sticker);
+	return g_strdup(gowl_sticker_get_name(sticker));
+}
+
+/* Opens the `:' search on the whole library and returns its columns. */
+static gint
+open_sticker_grid(Fixture *f)
+{
+	MenuState st = { 0 };
+	gint cols;
+
+	g_free(run(f, "menu-filter", ":"));
+	read_state(f, &st);
+	g_assert_true(st.grid);
+	g_assert_cmpint(st.cursor, ==, 0);
+	cols = st.cols;
+	menu_state_clear(&st);
+	/* A grid of one column would leave half of every test vacuous. */
+	g_assert_cmpint(cols, >=, 2);
+	g_assert_cmpint(cols, <, N_STICKERS);
+	return cols;
+}
+
+static void
+test_sticker_search_is_a_grid(Fixture *f, gconstpointer data)
+{
+	MenuState st = { 0 };
+
+	NEED_MODULE(f);
+	(void)data;
+
+	open_sticker_grid(f);
+
+	/* An ordinary list is still a list, one column across. */
+	g_free(run(f, "menu-open", "style"));
+	read_state(f, &st);
+	g_assert_false(st.grid);
+	g_assert_cmpint(st.cols, ==, 1);
+	g_assert_cmpstr(st.what, ==, "style.one");
+	menu_state_clear(&st);
+}
+
+static void
+test_sticker_arrows_move_in_two_dimensions(Fixture *f, gconstpointer data)
+{
+	gint cols;
+
+	NEED_MODULE(f);
+	(void)data;
+	cols = open_sticker_grid(f);
+
+	/* Right walks the first line. */
+	g_assert_true(key(f, XKB_KEY_Right));
+	g_assert_cmpint(cursor_of(f), ==, 1);
+	/* Down keeps the column. */
+	g_assert_true(key(f, XKB_KEY_Down));
+	g_assert_cmpint(cursor_of(f), ==, 1 + cols);
+	/* Up comes back to it, and at the top stays put. */
+	g_assert_true(key(f, XKB_KEY_Up));
+	g_assert_cmpint(cursor_of(f), ==, 1);
+	g_assert_true(key(f, XKB_KEY_Up));
+	g_assert_cmpint(cursor_of(f), ==, 1);
+	/* Left back to the first, and no further. */
+	g_assert_true(key(f, XKB_KEY_Left));
+	g_assert_cmpint(cursor_of(f), ==, 0);
+	g_assert_true(key(f, XKB_KEY_Left));
+	g_assert_cmpint(cursor_of(f), ==, 0);
+	/* Left does not leave the grid for the level above, which is what
+	 * it means on a list: the card is still open, still a grid. */
+	g_assert_true(is_open(f));
+}
+
+static void
+test_sticker_right_wraps_into_the_next_line(Fixture *f, gconstpointer data)
+{
+	gint cols;
+	gint i;
+
+	NEED_MODULE(f);
+	(void)data;
+	cols = open_sticker_grid(f);
+
+	/* Reading order: Right off the end of a line is the next line's
+	 * first cell, and the last cell is as far as it goes. */
+	for (i = 0; i < cols; i++)
+		g_assert_true(key(f, XKB_KEY_Right));
+	g_assert_cmpint(cursor_of(f), ==, cols);
+	for (i = 0; i < N_STICKERS * 2; i++)
+		g_assert_true(key(f, XKB_KEY_Right));
+	g_assert_cmpint(cursor_of(f), ==, N_STICKERS - 1);
+	/* Tab and Shift+Tab are the same walk. */
+	g_assert_true(key(f, XKB_KEY_ISO_Left_Tab));
+	g_assert_cmpint(cursor_of(f), ==, N_STICKERS - 2);
+	g_assert_true(key(f, XKB_KEY_Tab));
+	g_assert_cmpint(cursor_of(f), ==, N_STICKERS - 1);
+}
+
+static void
+test_sticker_down_into_a_short_line(Fixture *f, gconstpointer data)
+{
+	gint cols, at, last_line, i;
+
+	NEED_MODULE(f);
+	(void)data;
+	cols = open_sticker_grid(f);
+
+	/* The last column of the first line.  Walking Down from it ends
+	 * on the last sticker when the last line is too short to have that
+	 * column -- the line is there, and a key that did nothing would
+	 * read as the end of the list. */
+	for (i = 0; i < cols - 1; i++)
+		g_assert_true(key(f, XKB_KEY_Right));
+	at = cols - 1;
+	g_assert_cmpint(cursor_of(f), ==, at);
+	last_line = (N_STICKERS - 1) / cols;
+	for (i = 0; i < last_line; i++) {
+		g_assert_true(key(f, XKB_KEY_Down));
+		at = MIN(at + cols, N_STICKERS - 1);
+		g_assert_cmpint(cursor_of(f), ==, at);
+	}
+	/* Past the last line it stays. */
+	g_assert_true(key(f, XKB_KEY_Down));
+	g_assert_cmpint(cursor_of(f), ==, at);
+	/*
+	 * Page Up and Down move a card's height of lines (one here: a card
+	 * that was never drawn has no height) and keep the column; enough
+	 * of them reach the first line and stop there.
+	 */
+	for (i = 0; i < last_line + 2; i++)
+		g_assert_true(key(f, XKB_KEY_Page_Up));
+	g_assert_cmpint(cursor_of(f), ==, at % cols);
+	for (i = 0; i < last_line + 2; i++)
+		g_assert_true(key(f, XKB_KEY_Page_Down));
+	g_assert_cmpint(cursor_of(f) / cols, ==, last_line);
+}
+
+static void
+test_sticker_ctrl_hjkl_move_in_the_grid(Fixture *f, gconstpointer data)
+{
+	gint cols;
+
+	NEED_MODULE(f);
+	(void)data;
+	cols = open_sticker_grid(f);
+
+	g_assert_true(ctrl_key(f, XKB_KEY_l));
+	g_assert_cmpint(cursor_of(f), ==, 1);
+	g_assert_true(ctrl_key(f, XKB_KEY_j));
+	g_assert_cmpint(cursor_of(f), ==, 1 + cols);
+	g_assert_true(ctrl_key(f, XKB_KEY_k));
+	g_assert_cmpint(cursor_of(f), ==, 1);
+	g_assert_true(ctrl_key(f, XKB_KEY_h));
+	g_assert_cmpint(cursor_of(f), ==, 0);
+	/* Ctrl+l is a move here, not a choice: still open. */
+	g_assert_true(is_open(f));
+}
+
+static void
+test_sticker_typing_still_filters(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *name = NULL;
+	MenuState st = { 0 };
+
+	NEED_MODULE(f);
+	(void)data;
+	open_sticker_grid(f);
+
+	/* Move off the first cell, then type: the narrower grid starts on
+	 * its first sticker, which is the one that matched. */
+	g_assert_true(key(f, XKB_KEY_Right));
+	g_assert_true(key(f, XKB_KEY_g));
+	g_assert_true(key(f, XKB_KEY_r));
+	g_assert_true(key(f, XKB_KEY_u));
+	name = cursor_sticker_name(f);
+	g_assert_cmpstr(name, ==, "Grumpy");
+
+	/* Nothing matching is a sentence, not an empty grid. */
+	g_free(run(f, "menu-filter", ":zzzzqq"));
+	read_state(f, &st);
+	g_assert_false(st.grid);
+	menu_state_clear(&st);
+}
+
+/* A `stickers' provider row pastes through `sticker-paste ID', and a
+ * submenu of nothing else is a grid too. */
+static const gchar *const STICKER_TREE =
+	"menu:\n"
+	"  - id: stickers\n"
+	"    label: Stickers\n"
+	"    items:\n"
+	"      - {id: all, label: All, provider: stickers}\n"
+	"      - {id: other, label: Other, spawn: \"/bin/true\"}\n";
+
+static void
+test_sticker_provider_rows_are_a_grid(Fixture *f, gconstpointer data)
+{
+	MenuState st = { 0 };
+	g_autofree gchar *name = NULL;
+
+	NEED_MODULE(f);
+	(void)data;
+	g_assert_true(gowl_menu_load_data(gowl_menu_get_default(),
+	                                  STICKER_TREE, FALSE, NULL));
+
+	g_free(run(f, "menu-open", "stickers.all"));
+	read_state(f, &st);
+	g_assert_true(st.grid);
+	g_assert_cmpint(st.cursor, ==, 0);
+	menu_state_clear(&st);
+	g_assert_true(key(f, XKB_KEY_Right));
+	name = cursor_sticker_name(f);
+	g_assert_nonnull(name);
+
+	/* The level above mixes a submenu with an action: a list. */
+	g_assert_true(key(f, XKB_KEY_BackSpace));
+	read_state(f, &st);
+	g_assert_false(st.grid);
+	g_assert_cmpstr(st.what, ==, "stickers.all");
+	menu_state_clear(&st);
+}
+
 int
 main(int argc, char *argv[])
 {
 	g_test_init(&argc, &argv, NULL);
 	g_setenv("GOWL_MENU_NO_HISTORY", "1", TRUE);
+
+	/* The sticker library, before anything opens the default store;
+	 * the thumbnail cache goes beside it, never into the real one. */
+	sticker_library = g_dir_make_tmp("gowl-menu-stickers-XXXXXX", NULL);
+	g_assert_nonnull(sticker_library);
+	g_setenv("GOWL_STICKER_DIR", sticker_library, TRUE);
+	{
+		g_autofree gchar *cache = g_build_filename(sticker_library,
+		                                           ".cache", NULL);
+
+		g_autofree gchar *state = g_build_filename(sticker_library,
+		                                           ".state", NULL);
+
+		g_setenv("XDG_CACHE_HOME", cache, TRUE);
+		g_setenv("XDG_STATE_HOME", state, TRUE);
+	}
+	build_sticker_library();
 
 #define ADD(path, fn) \
 	g_test_add(path, Fixture, NULL, fixture_setup, fn, fixture_teardown)
@@ -1027,7 +1394,29 @@ main(int argc, char *argv[])
 	ADD("/menu-module/choose-needs-lines-and-an-unlocked-session",
 	    test_choose_needs_lines_and_an_unlocked_session);
 
+	ADD("/menu-module/sticker-grid/search-is-a-grid",
+	    test_sticker_search_is_a_grid);
+	ADD("/menu-module/sticker-grid/arrows-move-in-two-dimensions",
+	    test_sticker_arrows_move_in_two_dimensions);
+	ADD("/menu-module/sticker-grid/right-wraps-into-the-next-line",
+	    test_sticker_right_wraps_into_the_next_line);
+	ADD("/menu-module/sticker-grid/down-into-a-short-line",
+	    test_sticker_down_into_a_short_line);
+	ADD("/menu-module/sticker-grid/ctrl-hjkl-move-in-the-grid",
+	    test_sticker_ctrl_hjkl_move_in_the_grid);
+	ADD("/menu-module/sticker-grid/typing-still-filters",
+	    test_sticker_typing_still_filters);
+	ADD("/menu-module/sticker-grid/provider-rows-are-a-grid",
+	    test_sticker_provider_rows_are_a_grid);
+
 #undef ADD
 
-	return g_test_run();
+	{
+		gint rc = g_test_run();
+
+		/* The scratch library is this test's own mkdtemp directory. */
+		rm_scratch(sticker_library);
+		g_free(sticker_library);
+		return rc;
+	}
 }

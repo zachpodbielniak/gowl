@@ -107,7 +107,7 @@ You may edit the library by hand: drop a pack folder in, edit a =pack.json=, del
 :PROPERTIES:
 :CUSTOM_ID: stickers-using
 :END:
-- *Super+space → Stickers* :: /Recent/, /Favourites/ and /All stickers/, each row the image itself; Return pastes.  /Manage stickers/ opens the manager (=M-x cmacs-stickers= under cmacs, =gowl-sticker-manager= otherwise); /Make a sticker from a screen region/ (cmacs) captures a region into a pack.
+- *Super+space → Stickers* :: /Recent/, /Favourites/ and /All stickers/, shown as a grid of thumbnails (below); Return pastes.  /Manage stickers/ opens the manager (=M-x cmacs-stickers= under cmacs, =gowl-sticker-manager= otherwise); /Make a sticker from a screen region/ (cmacs) captures a region into a pack.
 - *Type =:= in the menu* :: the sticker search.  Every word must match a name, tag, mood, pack or collection; names count most, then tags; stickers you use often and favourites rank higher.  =:= alone lists favourites and recent stickers.  Under cmacs, Super+semicolon opens the menu with the =:= already typed.
 - *A pack of its own in the menu* :: a =menu.yaml= entry with =provider: "stickers:COLLECTION/PACK"= (or =stickers:COLLECTION=, =stickers:recent=, =stickers:favorites=).
 
@@ -119,6 +119,33 @@ menu:
     label: Objection!
     provider: "stickers:wonton-lawyer/wonton-lawyer"
 #+end_src
+
+*** The thumbnail grid
+:PROPERTIES:
+:CUSTOM_ID: stickers-grid
+:END:
+When every row on the card is a sticker --- the =:= search, or a list made by a =stickers*= provider --- the card draws them as a grid of thumbnails, each with its name under it, instead of one per line.  A list that mixes a sticker with anything else (the root's recent choices, or the /No sticker matches/ line) stays a list: a grid with a sentence in one cell says nothing.
+
+- *Size.*  Each thumbnail is =sticker-size= logical pixels square (=modules.menu.sticker-size=, default =96=, 32--256), loaded at that size times the output's scale so it is sharp on a HiDPI screen.  As many fit across as the card's width allows (four on the default card); the cells share out the rest so the grid fills it.  Make the card wider with =modules.menu.width= for more columns.
+- *Keys.*  The arrows move in two dimensions, and so do Ctrl+h/j/k/l (Ctrl+p/n as up/down).  Left and Right walk in reading order --- Right off the end of a line is the start of the next --- and stop at the first and last sticker; Up and Down keep the column, stop at the top and bottom lines rather than wrapping, and Down into a shorter last line lands on its last sticker.  Tab and Shift+Tab are Right and Left; Page Up and Page Down move a card's height of lines; Home and End go to the first and last sticker.  Return pastes the sticker under the cursor (=sticker-paste ID=), Alt+1..9 pastes the Nth outright, typing still narrows the search, Backspace on an empty search goes up a level, and Escape clears and then closes.  Left and Ctrl+h do not go up a level here as they do on a list: a grid needs its horizontal axis.
+- *Mouse.*  The cell under the pointer is washed; a click pastes it; the wheel scrolls.
+- *Loading.*  A thumbnail is made off the compositor's thread by the menu's icon worker, keyed by the image's path and pixel size, through the store's thumbnail cache (=$XDG_CACHE_HOME/gowl/stickers/thumbs/SHA-SIZE.png=), so the second opening decodes a small PNG rather than a large GIF.  Until it arrives the cell shows a faint square of its size, so nothing moves when the pictures land.  An animated sticker shows its first frame.
+- *Favourites* carry a star in the thumbnail's corner.
+- *Scripts and tests* can read what the card shows with =menu-state=: =OK open grid COLS CURSOR STICKER-ID= (or =OK open list 1 CURSOR ROUTE=, =OK closed=).
+
+Drawing a sticker grid in a private headless gowl, never on the live session:
+
+#+begin_src bash
+rd=$(mktemp -d /run/user/$UID/gw.XXXX)   # short: the socket path limit is 108 bytes
+env -i HOME=$HOME PATH=/usr/bin XDG_RUNTIME_DIR=$rd \
+    WLR_BACKENDS=headless WLR_RENDERER=gles2 GOWL_DISABLE_SYSTEMD=1 \
+    GOWL_OUTPUT_SIZE=1600x1000 GOWL_STICKER_DIR=$HOME/scratch/stickers \
+    build/release/gowl --no-c-config --config grid.yaml &   # menu: and stickers: enabled
+GOWL_SOCKET=$rd/gowl.sock build/release/gowl-msg menu-filter :cat
+XDG_RUNTIME_DIR=$rd WAYLAND_DISPLAY=wayland-0 grim grid.png
+#+end_src
+
+*** What Return does
 
 What Return does depends on the focused window and the rules below:
 
@@ -282,7 +309,7 @@ The module answers text commands on gowl's socket (=gowl-msg=, a =ipc_command= k
 
 Events (=gowl-msg -s=): =EVENT stickers pasted ID=, =copied ID REASON=, =insert-emacs ID=, =failed ID REASON=.
 
-The menu module also takes =menu-filter TEXT=: open the card with TEXT typed, as if it had been -- =menu-filter := is the sticker search, ready for a name; bind it to a key for a sticker key of your own.
+The menu module also takes =menu-filter TEXT=: open the card with TEXT typed, as if it had been -- =menu-filter := is the sticker search, ready for a name; bind it to a key for a sticker key of your own.  =menu-state= says what the card shows: =OK open grid COLS CURSOR STICKER-ID= while it is a sticker grid (see [[#stickers-grid][the thumbnail grid]]).
 
 gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] PATH= (see [[file:gabbrev.org][gabbrev]]).
 

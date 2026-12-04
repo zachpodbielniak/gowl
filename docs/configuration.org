@@ -867,6 +867,10 @@ the section off; =GOWL_MENU_NO_HISTORY= in the environment keeps
 nothing at all, which is what the tests set. A =keep-open= row such as
 volume up is never recorded: pressing it nine times is one choice.
 
+***** Stickers as a grid
+
+When every row on the card is a sticker --- the =:= search, or a submenu whose =provider:= is =stickers=, =stickers:recent=, =stickers:favorites= or =stickers:COLLECTION[/PACK]= --- the card is a grid of thumbnails instead of a list: =sticker-size= pixels square (default 96), as many across as the card is wide, each with its name underneath and a star on a favourite. The arrows and Ctrl+h/j/k/l move in two dimensions (Left and Right walk in reading order; Up and Down keep the column and stop at the edges; Down into a short last line lands on its last sticker), Tab and Shift+Tab step, Page Up/Down move a card's height of lines, Return pastes the sticker under the cursor, typing narrows, Backspace on an empty search goes up a level and Escape closes. Left does not go up a level while the card is a grid. Thumbnails are made by the menu's icon worker, off the compositor's thread, through the sticker store's thumbnail cache; a cell shows a faint square until its picture arrives. A list that mixes a sticker with anything else stays a list. =menu-state= over IPC answers =OK open grid COLS CURSOR STICKER-ID= (or =list 1 CURSOR ROUTE=, or =OK closed=) for a script that needs to know. See [[file:stickers.org::#stickers-grid][Stickers: the thumbnail grid]].
+
 ***** Choosing for another program
 
 A program that needs a person to pick one thing --- the screen-share and screenshot portal asking /what/ to share --- can put its list on this card instead of popping up a launcher of its own: =menu-choose PROMPT<TAB>LINE<TAB>LINE...= over the IPC socket opens the card on exactly those lines, with the prompt as the title, typing filtering them and Return choosing as usual. The answer is an event, =menu chosen TOKEN INDEX= or =menu cancelled TOKEN= (Escape, a click outside, or the ordinary menu opened over it), so the asker subscribes to =menu= events first and waits. None of those lines are recorded in the recent choices --- they are window titles, not menu rows. See [[file:ipc.org][ipc.org]] for =menu-choice= and =menu-pick=.
@@ -880,6 +884,7 @@ A program that needs a person to pick one thing --- the screen-share and screens
 | =animate=      | bool   | =true=  | Fade and rise on open, 140 ms |
 | =hints=        | bool   | =true=  | The key hints in the footer |
 | =recent=       | int    | =5=     | Recent rows at the root; =0= for none |
+| =sticker-size= | int    | =96=    | Sticker thumbnails in the grid, logical pixels (32--256) |
 
 There are few settings because the card is the bar's own panel: the
 palette, the corner radius, the row height and the font all come from

@@ -968,6 +968,7 @@ modules:
     # font: ""          # defaults to the bar's font
     # icon-size: 0      # application icons, in pixels; 0 follows
     #                   # the theme's row height
+    # sticker-size: 96  # sticker thumbnails when the card is a grid
   crt:
     enabled: false  # opt in here; CMacs loads this module by default
                     # needed for `crt: true' and for the tour's last

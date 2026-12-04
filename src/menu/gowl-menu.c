@@ -198,6 +198,7 @@ gowl_menu_row_copy(const GowlMenuRow *self)
 	copy->checked  = self->checked;
 	copy->disabled = self->disabled;
 	copy->children = self->children;
+	copy->sticker  = g_strdup(self->sticker);
 	return copy;
 }
 
@@ -212,6 +213,7 @@ gowl_menu_row_free(GowlMenuRow *self)
 	g_free(self->label);
 	g_free(self->detail);
 	g_free(self->value);
+	g_free(self->sticker);
 	g_free(self);
 }
 
@@ -2468,6 +2470,12 @@ row_from_provider(GowlMenuEntry *parent, GowlMenuProviderRow *p)
 	row->value   = g_strdup(p->value);
 	row->checked  = p->checked;
 	row->runnable = TRUE;
+	/* A row that pastes a sticker says which, so the card can draw the
+	 * list as pictures; the action is the only place that is written. */
+	if (p->action == GOWL_ACTION_IPC_COMMAND && p->arg != NULL
+	    && g_str_has_prefix(p->arg, "sticker-paste ")
+	    && p->arg[14] != '\0')
+		row->sticker = g_strdup(p->arg + 14);
 	return row;
 }
 
@@ -3345,6 +3353,7 @@ special_rows(GPtrArray *out, const gchar *text)
 			row = special_row(route, "\xf3\xb0\x8b\xa9",
 			                  gowl_sticker_get_name(st), detail);
 			row->icon_name = g_strdup(gowl_sticker_get_path(st));
+			row->sticker = g_strdup(gowl_sticker_get_id(st));
 			row->checked = gowl_sticker_get_favorite(st);
 			g_ptr_array_add(out, row);
 		}

@@ -152,6 +152,8 @@ Bundled modules include: autostart, notifyd (an org.freedesktop.Notifications da
 
 The **menu** is one card listing everything the session can be told to do — power, audio, network, layouts, backdrops, and the applications on the machine — opened with `Super+space` and driven by typing. Its tree is data, in `menu.yaml`, overlaid by `~/.config/gowl/menu.yaml`; a row is a keybind without a key, so anything bindable can be put in it. Opt in with `modules.menu.enabled: true`. See [the menu](docs/configuration.org) in the configuration reference.
 
+**Stickers** — a sticker library compatible with libresticker (the Android sticker keyboard): import its pack zips, make packs of your own, and paste a sticker into any window from `Super+space` (`:name` searches). Terminals and anything you name only get a copy. `gowl-sticker` manages the library from a shell and `gowl-sticker-manager` in a GTK4 window. See [docs/stickers.org](docs/stickers.org).
+
 `make install` puts modules in `$(LIBDIR)/gowl/modules/`, and a development build loads them from `build/release/modules/`. A module is only loaded when it is set `enabled: true` under `modules:` in the YAML config. There is no per-user module directory; per-user compositor code belongs in `~/.config/gowl/config.c`.
 
 See [docs/modules.org](docs/modules.org) for the module development guide.

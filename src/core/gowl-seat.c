@@ -567,6 +567,10 @@ static const struct wlr_data_source_impl gowl_text_source_impl = {
 struct gowl_bytes_source {
 	struct wlr_data_source base;
 	GBytes *data;
+	/* MIME type -> GBytes, for a source offering several forms of one
+	   thing (a sticker as WebP, as PNG and as a file URI); NULL when
+	   there is one form, which is @data */
+	GHashTable *offers;
 	/* the compositor's event loop, where the payload is written from */
 	struct wl_event_loop *loop;
 };
@@ -650,9 +654,32 @@ gowl_bytes_source_send(
 	if (gowl_seat_send_transient_hint(mime_type, fd))
 		return;
 
-	if (bs->data == NULL || bs->loop == NULL) {
-		close(fd);
-		return;
+	{
+		GBytes *offer;
+
+		offer = (bs->offers != NULL && mime_type != NULL)
+			? g_hash_table_lookup(bs->offers, mime_type) : NULL;
+		if (offer == NULL)
+			offer = bs->data;
+		if (offer == NULL || bs->loop == NULL) {
+			close(fd);
+			return;
+		}
+		/* Write this form, not necessarily the first. */
+		if (offer != bs->data) {
+			if (!g_unix_set_fd_nonblocking(fd, TRUE, NULL)) {
+				close(fd);
+				return;
+			}
+			w = g_new0(GowlClipboardWrite, 1);
+			w->data = g_bytes_ref(offer);
+			w->fd = fd;
+			w->source = wl_event_loop_add_fd(bs->loop, fd, WL_EVENT_WRITABLE,
+			                                 gowl_clipboard_write_cb, w);
+			if (w->source == NULL)
+				gowl_clipboard_write_free(w);
+			return;
+		}
 	}
 
 	/* Non-blocking, or the very first write of a large payload fills
@@ -679,6 +706,7 @@ gowl_bytes_source_destroy(struct wlr_data_source *source)
 
 	bs = wl_container_of(source, bs, base);
 	g_clear_pointer(&bs->data, g_bytes_unref);
+	g_clear_pointer(&bs->offers, g_hash_table_unref);
 	g_free(bs);
 }
 
@@ -996,21 +1024,28 @@ gowl_seat_clipboard_is_transient(GowlSeat *self)
 	return FALSE;
 }
 
-/* The bytes source, under @mime_type, and marked transient when asked */
+/*
+ * gowl_seat_set_offers_selection:
+ *
+ * The bytes source offering @n forms of one thing, @mime_types[i] as
+ * @data[i], the first being the one a reader that names no type gets;
+ * marked transient when asked.
+ */
 static void
-gowl_seat_set_bytes_selection(
-	GowlSeat    *self,
-	GBytes      *data,
-	const gchar *mime_type,
-	gboolean     transient
+gowl_seat_set_offers_selection(
+	GowlSeat            *self,
+	const gchar * const *mime_types,
+	GBytes * const      *data,
+	guint                n,
+	gboolean             transient
 ){
 	static gsize sigpipe_once = 0;
 	struct wlr_seat *seat;
 	struct gowl_bytes_source *bs;
-	char **slot;
+	guint i;
 
 	seat = (struct wlr_seat *)self->wlr_seat;
-	if (seat == NULL)
+	if (seat == NULL || n == 0)
 		return;
 
 	/*
@@ -1026,12 +1061,22 @@ gowl_seat_set_bytes_selection(
 	}
 
 	bs = g_new0(struct gowl_bytes_source, 1);
-	bs->data = g_bytes_ref(data);
+	bs->data = g_bytes_ref(data[0]);
 	bs->loop = wl_display_get_event_loop(seat->display);
 	wlr_data_source_init(&bs->base, &gowl_bytes_source_impl);
+	if (n > 1)
+		bs->offers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		                                   (GDestroyNotify)g_bytes_unref);
 
-	slot = wl_array_add(&bs->base.mime_types, sizeof(char *));
-	*slot = g_strdup(mime_type);
+	for (i = 0; i < n; i++) {
+		char **slot;
+
+		slot = wl_array_add(&bs->base.mime_types, sizeof(char *));
+		*slot = g_strdup(mime_types[i]);
+		if (bs->offers != NULL)
+			g_hash_table_replace(bs->offers, g_strdup(mime_types[i]),
+			                     g_bytes_ref(data[i]));
+	}
 	if (transient)
 		gowl_seat_offer_transient_hint(&bs->base);
 
@@ -1041,6 +1086,57 @@ gowl_seat_set_bytes_selection(
 	/* See gowl_seat_set_text_selection(): a screenshot on the
 	   clipboard is a clipboard change too. */
 	g_signal_emit(self, seat_signals[SIGNAL_CLIPBOARD_CHANGED], 0);
+}
+
+/* The bytes source, under @mime_type, and marked transient when asked */
+static void
+gowl_seat_set_bytes_selection(
+	GowlSeat    *self,
+	GBytes      *data,
+	const gchar *mime_type,
+	gboolean     transient
+){
+	const gchar *types[1];
+	GBytes *datas[1];
+
+	types[0] = mime_type;
+	datas[0] = data;
+	gowl_seat_set_offers_selection(self, types, datas, 1, transient);
+}
+
+/**
+ * gowl_seat_set_clipboard_offers:
+ * @self: a #GowlSeat
+ * @mime_types: (array length=n): the MIME types to advertise
+ * @data: (array length=n): the bytes for each type, in the same order
+ * @n: how many forms
+ * @transient: also offer %GOWL_SEAT_TRANSIENT_MIME, so clipboard
+ *   histories leave it out
+ *
+ * Offer one thing in several forms: a reader picks the type it wants
+ * and gets that form.  A sticker goes up as its own bytes (say
+ * image/webp), as image/png for the many applications that accept
+ * nothing else, and as text/uri-list naming the file.  Written from the
+ * compositor's loop like gowl_seat_set_clipboard_bytes(), whatever the
+ * size.  Emits #GowlSeat::clipboard-changed before returning.
+ */
+void
+gowl_seat_set_clipboard_offers(
+	GowlSeat            *self,
+	const gchar * const *mime_types,
+	GBytes * const      *data,
+	guint                n,
+	gboolean             transient
+){
+	guint i;
+
+	g_return_if_fail(GOWL_IS_SEAT(self));
+	g_return_if_fail(n > 0);
+	g_return_if_fail(mime_types != NULL && data != NULL);
+	for (i = 0; i < n; i++)
+		g_return_if_fail(mime_types[i] != NULL && data[i] != NULL);
+
+	gowl_seat_set_offers_selection(self, mime_types, data, n, transient);
 }
 
 /**

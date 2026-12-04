@@ -867,7 +867,8 @@ row_is_special(const GowlMenuRow *row)
 	return row->route != NULL
 	       && (g_str_has_prefix(row->route, "calc:")
 	           || g_str_has_prefix(row->route, "run:")
-	           || g_str_has_prefix(row->route, "open:"));
+	           || g_str_has_prefix(row->route, "open:")
+	           || g_str_has_prefix(row->route, "sticker:"));
 }
 
 /* One panel item appended, and which row (or none) it stands for. */
@@ -1161,7 +1162,7 @@ menu_draw_header(GowlModuleMenu *self, cairo_t *cr, gint x, gint y,
 			? "Search apps and programs on $PATH  \xc2\xb7  = sum  "
 			  "\xc2\xb7  ! run"
 			: "Type to search  \xc2\xb7  = sum  \xc2\xb7  ! run  "
-			  "\xc2\xb7  a URL or a path", -1);
+			  "\xc2\xb7  : sticker  \xc2\xb7  a URL or a path", -1);
 		gowl_bar_theme_cairo_set(self->theme, cr, GOWL_BAR_COLOR_MUTED);
 	}
 	pango_layout_set_width(layout,
@@ -2056,6 +2057,20 @@ menu_handle_command(GowlIpcHandler *handler, const gchar *command,
 	if (g_strcmp0(command, "menu-close") == 0) {
 		menu_hide(self);
 		return g_strdup("OK");
+	}
+	/*
+	 * menu-filter TEXT: open the card with TEXT already typed, as if it
+	 * had been -- `menu-filter :' is the sticker search, ready for a
+	 * name.  A key bound to it gives the stickers a key of their own,
+	 * and a script or a test can drive the search without a keyboard.
+	 */
+	if (g_strcmp0(command, "menu-filter") == 0) {
+		if (!self->open)
+			menu_open_route(self, NULL);
+		if (!self->open)
+			return g_strdup("ERROR the menu could not open");
+		menu_set_filter(self, args != NULL ? args : "");
+		return g_strdup("OK open");
 	}
 	if (g_strcmp0(command, "menu-refresh") == 0) {
 		g_autoptr(GError) error = NULL;

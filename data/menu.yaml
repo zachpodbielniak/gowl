@@ -385,6 +385,58 @@ menu:
         label: Forget the clipboard history
         command: "clipboard-clear"
 
+  # ── Stickers ────────────────────────────────────────────────────
+  # The sticker library ($XDG_DATA_HOME/gowl/stickers; docs/stickers.org).
+  # Return on a sticker pastes it into the window you were in -- or
+  # copies it, in a terminal or anything the stickers module's rules
+  # name.  Faster than browsing: type `:' and a name, tag or mood
+  # anywhere in the menu (`:objection').  A pack of your own can have an
+  # entry of its own: `provider: "stickers:COLLECTION/PACK"'.
+  - id: stickers
+    icon: "󰋩"
+    label: Stickers
+    title: Stickers
+    desc: paste a sticker -- or type `:' and a name
+    aliases: [sticker, emoji, emote, gif, meme]
+    when: {module: stickers}
+    items:
+      - id: recent
+        icon: "󰋚"
+        label: Recent
+        desc: the stickers you used last
+        provider: "stickers:recent"
+        private: true
+      - id: favorites
+        icon: "󰓎"
+        label: Favourites
+        desc: marked with f in the manager
+        provider: "stickers:favorites"
+        private: true
+      - id: all
+        icon: "󰋩"
+        label: All stickers
+        desc: the whole library, most used first
+        provider: stickers
+        private: true
+      - id: from-screenshot
+        icon: "󰹑"
+        label: Make a sticker from a screen region
+        desc: drag a region; it goes into a pack you choose
+        elisp: "(cmacs-stickers-add-screenshot)"
+        when: {embedder: true}
+      - id: manage
+        icon: "󰏫"
+        label: Manage stickers
+        desc: collections, packs, import, make your own
+        elisp: "(cmacs-stickers)"
+        when: {embedder: true}
+      - id: manage-app
+        icon: "󰏫"
+        label: Manage stickers
+        desc: collections, packs, import, make your own
+        spawn: "gowl-sticker-manager"
+        when: {embedder: false}
+
   # ── The machine around the compositor ───────────────────────────
   - id: display
     icon: "󰍹"

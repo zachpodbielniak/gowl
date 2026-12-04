@@ -152,6 +152,7 @@ LIB_SRCS := \
 	src/core/gowl-monitor.c \
 	src/core/gowl-client.c \
 	src/core/gowl-seat.c \
+	src/core/gowl-app-class.c \
 	src/core/gowl-keyboard-group.c \
 	src/core/gowl-cursor.c \
 	src/core/gowl-layer-surface.c \
@@ -172,6 +173,10 @@ LIB_SRCS := \
 	src/core/gowl-xwayland-sync.c \
 	src/macro/gowl-macro.c \
 	src/gabbrev/gowl-gabbrev.c \
+	src/stickers/gowl-sticker-image.c \
+	src/stickers/gowl-sticker-manifest.c \
+	src/stickers/gowl-sticker.c \
+	src/stickers/gowl-sticker-store.c \
 	src/hotkey/gowl-hotkey.c \
 	src/hotkey/gowl-hotkey-spec.c \
 	src/core/gowl-decor.c \
@@ -253,6 +258,10 @@ LIB_HDRS := \
 	src/interfaces/gowl-input-observer.h \
 	src/macro/gowl-macro.h \
 	src/gabbrev/gowl-gabbrev.h \
+	src/stickers/gowl-sticker-image.h \
+	src/stickers/gowl-sticker-manifest.h \
+	src/stickers/gowl-sticker.h \
+	src/stickers/gowl-sticker-store.h \
 	src/hotkey/gowl-hotkey.h \
 	src/config/gowl-config.h \
 	src/config/gowl-config-compiler.h \
@@ -273,6 +282,7 @@ LIB_HDRS := \
 	src/core/gowl-monitor.h \
 	src/core/gowl-client.h \
 	src/core/gowl-seat.h \
+	src/core/gowl-app-class.h \
 	src/core/gowl-keyboard-group.h \
 	src/core/gowl-cursor.h \
 	src/core/gowl-layer-surface.h \
@@ -317,6 +327,11 @@ TEST_SRCS := $(wildcard tests/test-*.c)
 # test-portal-eis-zones compiles the portal's EIS server, which needs libeis.
 ifneq ($(LIBEIS_AVAILABLE),1)
 TEST_SRCS := $(filter-out tests/test-portal-eis-zones.c,$(TEST_SRCS))
+endif
+# test-stickers-archive compiles gowl-sticker's archive code, which needs
+# libarchive; without it there is no gowl-sticker to test either.
+ifneq ($(shell $(PKG_CONFIG) --exists libarchive && echo 1),1)
+TEST_SRCS := $(filter-out tests/test-stickers-archive.c,$(TEST_SRCS))
 endif
 
 # Source-level guard scripts.  These assert invariants no unit test can
@@ -426,6 +441,44 @@ $(OUTDIR)/gowl-msg: tools/gowl-msg/gowl-msg.c | $(OUTDIR)
 ifeq ($(LIBEIS_AVAILABLE),1)
 all: xdg-desktop-portal-gowl
 endif
+
+# gowl-sticker: the sticker library's command line (import/export of
+# libresticker zips, authoring).  Links libgowl and libarchive; built
+# when libarchive is there, skipped with a note otherwise -- the
+# library, the menu and the stickers module do not need it.
+.PHONY: gowl-sticker
+gowl-sticker: $(OUTDIR)/gowl-sticker
+
+$(OUTDIR)/gowl-sticker: tools/gowl-sticker/gowl-sticker.c \
+                        tools/gowl-sticker/sticker-archive.c \
+                        tools/gowl-sticker/sticker-archive.h \
+                        $(OUTDIR)/$(LIB_SHARED_FULL) | $(OUTDIR)
+	@if $(PKG_CONFIG) --exists libarchive; then \
+		$(MAKE) -C tools/gowl-sticker OUTDIR=$(abspath $(OUTDIR)) \
+			SRCDIR=$(abspath src) YAMLGLIB_DIR=$(abspath $(YAMLGLIB_DIR)) \
+			VERSION=$(VERSION); \
+	else \
+		echo "skipping gowl-sticker: libarchive-devel is not installed"; \
+	fi
+all: gowl-sticker
+
+# gowl-sticker-manager: the GTK4 window over the sticker library, for a
+# session without cmacs.  Built when gtk4, libadwaita and libarchive are
+# all there; skipped with a note otherwise.
+.PHONY: gowl-sticker-manager
+gowl-sticker-manager: $(OUTDIR)/gowl-sticker-manager
+
+$(OUTDIR)/gowl-sticker-manager: apps/sticker-manager/gowl-sticker-manager.c \
+                                tools/gowl-sticker/sticker-archive.c \
+                                $(OUTDIR)/$(LIB_SHARED_FULL) | $(OUTDIR)
+	@if $(PKG_CONFIG) --exists gtk4 libadwaita-1 libarchive; then \
+		$(MAKE) -C apps/sticker-manager OUTDIR=$(abspath $(OUTDIR)) \
+			SRCDIR=$(abspath src) TOOLDIR=$(abspath tools/gowl-sticker) \
+			YAMLGLIB_DIR=$(abspath $(YAMLGLIB_DIR)) VERSION=$(VERSION); \
+	else \
+		echo "skipping gowl-sticker-manager: needs gtk4-devel, libadwaita-devel and libarchive-devel"; \
+	fi
+all: gowl-sticker-manager
 
 # Build dependencies (yaml-glib, crispy)
 deps: $(YAMLGLIB_OBJS) $(CRISPY_OBJS)
@@ -813,6 +866,11 @@ $(OBJDIR)/tests/test-tray-menu-panel.o: TEST_CFLAGS += -DGOWL_TEST_BAR_MODULE='"
 # does is asserted here rather than by logging in and pressing keys.
 $(OUTDIR)/test-scratchpad-module: $(OUTDIR)/modules/scratchpad.so
 $(OBJDIR)/tests/test-scratchpad-module.o: TEST_CFLAGS += -DGOWL_TEST_SCRATCHPAD_MODULE='"$(abspath $(OUTDIR)/modules/scratchpad.so)"'
+$(OBJDIR)/tests/test-stickers-archive.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags libarchive json-glib-1.0) -Itools/gowl-sticker
+$(OBJDIR)/tests/test-stickers-archive.o: tools/gowl-sticker/sticker-archive.c tools/gowl-sticker/sticker-archive.h
+$(OUTDIR)/test-stickers-archive: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs libarchive json-glib-1.0)
+$(OUTDIR)/test-stickers-module: $(OUTDIR)/modules/stickers.so
+$(OBJDIR)/tests/test-stickers-module.o: TEST_CFLAGS += -DGOWL_TEST_STICKERS_MODULE='"$(abspath $(OUTDIR)/modules/stickers.so)"'
 
 # Per-device input remapping against the real module in a headless
 # compositor: software keyboards and pointers plugged into the backend,
@@ -1006,7 +1064,7 @@ TEARDOWN_MODULES := wallpaper tile monocle float scrolling animation cube \
 	fizz leaves snow hints soapfilm embers submerged dew crt \
 	layout-indicator alpha \
 	vanitygaps roundcorners windowrules dropdown scratchpad screenshot \
-	osd clipboard bar menu gabbrev hotkey $(TRANSITION_MODULES)
+	osd clipboard bar menu gabbrev stickers hotkey $(TRANSITION_MODULES)
 $(OUTDIR)/test-compositor-teardown: $(patsubst %,$(OUTDIR)/modules/%.so,$(TEARDOWN_MODULES))
 $(OBJDIR)/tests/test-compositor-teardown.o: TEST_CFLAGS += -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 

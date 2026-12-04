@@ -256,6 +256,7 @@ gabbrev_match_unref(GabbrevMatch *match)
 		g_regex_unref(match->regex);
 	g_free(match->replace);
 	g_free(match->image_path);
+	g_free(match->image_png);
 	g_free(match->html);
 	g_ptr_array_unref(match->vars);
 	g_free(match->paste_shortcut);

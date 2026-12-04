@@ -84,6 +84,9 @@ static const gchar *const cmacs_modules[] = {
 	 * job timers on it, and a weak compositor pointer -- all of which
 	 * must be let go when the display goes, not when the module does. */
 	"gabbrev",
+	/* Stickers: an eventfd watched on the event loop for the PNG-twin
+	 * worker, grab-wait timers, and a weak compositor pointer. */
+	"stickers",
 	/* AutoHotkey: opt-in under cmacs, but when it is on it holds an
 	 * eventfd and timers on the event loop, a weak compositor pointer
 	 * with a weak ref beside it, signal handlers, JSON-RPC methods and

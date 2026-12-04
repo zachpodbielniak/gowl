@@ -82,6 +82,10 @@
 
 /* Text expansion (the API the gabbrev module and its extenders share) */
 #include "gabbrev/gowl-gabbrev.h"
+#include "stickers/gowl-sticker-image.h"
+#include "stickers/gowl-sticker-manifest.h"
+#include "stickers/gowl-sticker.h"
+#include "stickers/gowl-sticker-store.h"
 
 /* Hotkeys (the API the hotkey module and its extenders share) */
 #include "hotkey/gowl-hotkey.h"
@@ -105,6 +109,7 @@
 #include "core/gowl-monitor.h"
 #include "core/gowl-client.h"
 #include "core/gowl-seat.h"
+#include "core/gowl-app-class.h"
 #include "core/gowl-keyboard-group.h"
 #include "core/gowl-cursor.h"
 #include "core/gowl-layer-surface.h"

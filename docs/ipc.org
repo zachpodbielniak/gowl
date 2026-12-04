@@ -583,6 +583,15 @@ reply = g_data_input_stream_read_line_utf8(in, NULL, NULL, &error);
 
 =tools/gowl-msg/gowl-msg.c= is a complete client in two hundred lines.
 
+** Module text commands
+:PROPERTIES:
+:CUSTOM_ID: ipc-module-commands
+:END:
+Beside the wire protocol, every module answers its own text commands on the same socket.  Two added with the sticker library:
+
+- =sticker-paste ID=, =sticker-copy ID=, =sticker-search QUERY=, =sticker-status=, =sticker-config=, =sticker-rule-test APP_ID=, =sticker-favorite ID on|off=, =sticker-reload= --- the stickers module ([[file:stickers.org::#stickers-ipc][Stickers: IPC]]);
+- =menu-filter TEXT= --- open the Super+space menu with TEXT already typed (=menu-filter := is the sticker search).
+
 ** Under =cmacs --gowl=
 :PROPERTIES:
 :CUSTOM_ID: wire-protocol-cmacs

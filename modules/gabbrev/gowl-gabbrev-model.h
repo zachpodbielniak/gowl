@@ -155,6 +155,8 @@ typedef struct {
 	GRegex           *regex;         /* anchored at the end of the buffer */
 	gchar            *replace;       /* NULL with image/html */
 	gchar            *image_path;
+	gchar            *image_png;     /* a PNG of image_path, also offered */
+	gboolean          no_restore;    /* leave the pasted thing on the clipboard */
 	gchar            *html;
 	gboolean          markdown;      /* replace came from `markdown:' */
 	GPtrArray        *vars;          /* GabbrevVar* */

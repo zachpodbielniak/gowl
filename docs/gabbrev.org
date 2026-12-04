@@ -122,7 +122,7 @@ Keys go to that one window through =gowl_compositor_send_key_to_client()= / =_se
 
 The =backend= option chooses between keys and paste.  =auto= (the default) types text that is short (=clipboard_threshold=, 100 characters) and that every character of can be typed with this keyboard layout without AltGr; anything else is pasted --- =¯\_(ツ)_/¯= is pasted, =2026-10-19= is typed.  =keys= (espanso's =inject=) always types, skipping characters the layout cannot produce; =clipboard= always pastes.  A match can force either with =force_mode=.
 
-Terminals paste with Ctrl+Shift+V and copy with Ctrl+Shift+C.  gabbrev knows the usual terminal app-ids (=gst=, =foot=, =kitty=, =alacritty=, =wezterm=, =ghostty=, GNOME Terminal and Console, Konsole, xterm, ...; the module's =terminals= setting changes the list) and uses those chords there --- espanso's one patch every Linux user needs.  =apply_patch: false= turns that off, and =paste_shortcut= sets the chord outright.
+Terminals paste with Ctrl+Shift+V and copy with Ctrl+Shift+C.  gabbrev knows the usual terminal app-ids (=gst=, =foot=, =kitty=, =alacritty=, =wezterm=, =ghostty=, GNOME Terminal and Console, Ptyxis, Konsole, xterm, ...; the module's =terminals= setting changes the list) and uses those chords there --- espanso's one patch every Linux user needs.  The built-in list is libgowl's (=gowl_app_class_default_terminals()=), shared with the stickers module's copy-only default, and its entries are case-insensitive globs (=gnome-terminal*=).  =apply_patch: false= turns that off, and =paste_shortcut= sets the chord outright.
 
 *text-input-v3.*  =backend: text-input= (or =force_mode: text-input= on one match) replaces the trigger the way an input method does: one =delete_surrounding_text= for the trigger's bytes and one =commit_string= for the text, applied by the application on =done= as a single edit.  No keymap is involved, so =café →= arrives intact without a paste, nothing touches the clipboard, and the application can undo the expansion as one step.  It needs the window to have a text field that speaks text-input-v3 (GTK, Qt, Firefox, Chromium with Wayland IME on).  When an input method (fcitx5, ibus) is running, gowl's relay has already entered and enabled the field; when none is, gowl enters the window's text input for the length of the edit and leaves it again --- the application enables it if a text field has focus, and if it does not within 250 ms the expansion is typed with keys instead.  A window with no text-input-v3 at all gets =auto=.  Images and HTML are always pasted.
 
@@ -233,7 +233,7 @@ Keys may be spelled with =_= or =-= (=left_word=, =left-word=).  Every key not u
 | =word=, =left_word=, =right_word= | yes  | word boundaries                                                              |
 | =propagate_case=, =uppercase_style= | yes | case                                                                       |
 | =form=, =form_fields=          | yes     | the form shorthand: =Hi [[name]]=                                            |
-| =image_path=                   | yes     | paste a picture (PNG, JPEG, SVG) instead of text                             |
+| =image_path=                   | yes     | paste a picture (PNG, GIF, WebP, JPEG, SVG; the type is read from the bytes) instead of text, offered also as =text/uri-list= |
 | =html=                         | yes     | paste rich text (=text/html=)                                                |
 | =markdown=, =paragraph=        | yes     | accepted; the text is typed as written (no Markdown renderer)               |
 | =force_mode=, =force_clipboard= | yes    | =clipboard= or =keys=, whatever the backend says                             |
@@ -629,6 +629,7 @@ Replace one by giving its trigger again; drop them all with =builtin: false=.
 | =gabbrev-remove NAME=, =gabbrev-clear=    | drop runtime sources                                         |
 | =gabbrev-expand ID=                       | type a match into the focused window, as if triggered        |
 | =gabbrev-insert TEXT=                     | type TEXT (keys or paste, by the backend)                    |
+| =gabbrev-insert-image [--no-restore] [--chord C] [--png P] PATH= | paste the image at PATH into the focused window: its own type, the PNG at P when given, and its file URI; what the stickers module pastes with |
 | =gabbrev-search=                          | the expand key: expand the trigger just typed (word rules waived); else pick a match, starting from the word being typed, which the pick replaces |
 | =gabbrev-search-all=                      | pick from every match and type it                            |
 | =gabbrev-render [--id ID] [--custom FORM -- ] ID= | render only: =EVENT gabbrev rendered ID "TEXT"=; =--custom= also runs FORM with =%r= as the text (cmacs: Lisp) |

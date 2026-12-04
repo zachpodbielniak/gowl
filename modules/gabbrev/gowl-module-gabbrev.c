@@ -66,6 +66,9 @@
  *   gabbrev-clear                  drop every runtime source
  *   gabbrev-expand TRIGGER|ID      type a match into the focused window
  *   gabbrev-insert TEXT            type TEXT (keys or paste, as configured)
+ *   gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] PATH
+ *                                  paste an image (its own type, PNG,
+ *                                  and a file URI) into the focused window
  *   gabbrev-render [--id ID] [--custom FORM] TRIGGER|ID
  *                                  render only: the result goes to the
  *                                  event stream (and a custom action)
@@ -118,6 +121,8 @@
 #include "config/gowl-config.h"
 #include "util/gowl-subprocess.h"
 #include "util/gowl-filter.h"
+#include "stickers/gowl-sticker-image.h"
+#include "core/gowl-app-class.h"
 #include "gabbrev/gowl-gabbrev.h"
 #include "gabbrev/gowl-gabbrev-private.h"
 #include "macro/gowl-macro.h"
@@ -152,13 +157,9 @@
 	"or title ~ '(?i)(password|passphrase|pin entry|unlock)'"
 
 /* Terminals paste with Ctrl+Shift+V and copy with Ctrl+Shift+C: the
-   one patch of espanso's every Linux user needs. */
-#define GABBREV_DEFAULT_TERMINALS \
-	"gst,foot,footclient,kitty,alacritty,Alacritty,org.wezfurlong.wezterm," \
-	"com.mitchellh.ghostty,org.gnome.Terminal,org.gnome.Ptyxis,konsole," \
-	"org.kde.konsole,xterm,XTerm,st,st-256color,urxvt,URxvt,tilix," \
-	"com.gexperts.Tilix,terminator,xfce4-terminal,io.elementary.terminal," \
-	"Kgx,org.gnome.Console,contour,rio,wezterm"
+   one patch of espanso's every Linux user needs.  The list is libgowl's
+   (gowl_app_class_default_terminals()), shared with the stickers
+   module, so the two never disagree about what a terminal is. */
 
 #define GOWL_TYPE_MODULE_GABBREV (gowl_module_gabbrev_get_type())
 G_DECLARE_FINAL_TYPE(GowlModuleGabbrev, gowl_module_gabbrev,
@@ -192,6 +193,8 @@ typedef struct {
 	gchar    *text;
 	GBytes   *bytes;
 	gchar    *mime;
+	GPtrArray *offer_mimes; /* STEP_SET_CLIPBOARD: several forms, */
+	GPtrArray *offer_bytes; /* each mime with its bytes (an image) */
 	guint     ms;
 	guint     bytes_before; /* STEP_COMMIT: bytes to delete first */
 	guint     chars_before; /* STEP_COMMIT: the same, in characters */
@@ -631,12 +634,9 @@ is_terminal(
 	GowlModuleGabbrev *self,
 	const gchar       *app_id
 ){
-	guint i;
-
-	for (i = 0; self->terminals != NULL && self->terminals[i] != NULL; i++)
-		if (app_id != NULL && g_ascii_strcasecmp(self->terminals[i], app_id) == 0)
-			return TRUE;
-	return FALSE;
+	/* Globs, case-insensitive: `gnome-terminal*' covers the family. */
+	return gowl_app_class_match_any((const gchar * const *)self->terminals,
+	                                app_id, NULL, NULL, NULL);
 }
 
 /* Everything known about the window one keystroke is going to. */
@@ -1659,6 +1659,10 @@ step_free(Step *s)
 	if (s->bytes != NULL)
 		g_bytes_unref(s->bytes);
 	g_free(s->mime);
+	if (s->offer_mimes != NULL)
+		g_ptr_array_unref(s->offer_mimes);
+	if (s->offer_bytes != NULL)
+		g_ptr_array_unref(s->offer_bytes);
 	if (s->destroy != NULL && s->data != NULL)
 		s->destroy(s->data);
 	g_free(s);
@@ -2002,7 +2006,12 @@ play_one(
 			return TRUE;
 		/* On the clipboard only to be pasted: marked so histories (and
 		   cmacs's kill ring) leave it out, unless asked to keep it */
-		if (s->bytes != NULL) {
+		if (s->offer_mimes != NULL && s->offer_mimes->len > 0) {
+			gowl_seat_set_clipboard_offers(seat,
+				(const gchar * const *)s->offer_mimes->pdata,
+				(GBytes * const *)s->offer_bytes->pdata,
+				s->offer_mimes->len, !self->clipboard_history);
+		} else if (s->bytes != NULL) {
 			if (self->clipboard_history)
 				gowl_seat_set_clipboard_bytes(seat, s->bytes, s->mime);
 			else
@@ -2374,6 +2383,84 @@ step_job_done(
 }
 
 /* The paste chord for the job's window. */
+/*
+ * add_offer:
+ *
+ * One more form of the thing on the clipboard.
+ */
+static void
+add_offer(
+	Step        *set,
+	const gchar *mime,
+	GBytes      *bytes
+){
+	if (set->offer_mimes == NULL) {
+		set->offer_mimes = g_ptr_array_new_with_free_func(g_free);
+		set->offer_bytes = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)g_bytes_unref);
+	}
+	g_ptr_array_add(set->offer_mimes, g_strdup(mime));
+	g_ptr_array_add(set->offer_bytes, bytes);
+}
+
+/*
+ * image_offers:
+ *
+ * What an image match puts on the clipboard: the file's own bytes as
+ * the type they are (read from the bytes, not the name: a sticker pack
+ * may call a WebP `x.png'), then a PNG of it when the match names one
+ * (match->image_png; many applications take nothing but PNG, and an
+ * animated GIF or WebP pasted into one of those would otherwise paste
+ * nothing), then the file as text/uri-list, which file managers and
+ * chat clients that upload attachments prefer.
+ *
+ * Nothing here decodes: converting a GIF or WebP would run an image
+ * loader on the compositor thread.  The caller (the stickers module)
+ * makes the PNG beforehand, off the thread.
+ */
+static gboolean
+image_offers(
+	GabbrevMatch  *m,
+	Step          *set,
+	GError       **error
+){
+	GowlStickerImageInfo info;
+	g_autofree gchar *uri = NULL;
+	const gchar *mime;
+	gchar *data;
+	gsize len;
+
+	if (!g_file_get_contents(m->image_path, &data, &len, error))
+		return FALSE;
+	if (gowl_sticker_image_sniff((const guint8 *)data, len, &info))
+		mime = info.mime;
+	else if (g_str_has_suffix(m->image_path, ".svg"))
+		mime = "image/svg+xml";
+	else if (g_str_has_suffix(m->image_path, ".jpg") ||
+	         g_str_has_suffix(m->image_path, ".jpeg"))
+		mime = "image/jpeg";
+	else
+		mime = "image/png";
+	add_offer(set, mime, g_bytes_new_take(data, len));
+
+	if (m->image_png != NULL && g_strcmp0(mime, "image/png") != 0) {
+		gchar *png;
+		gsize plen;
+
+		if (g_file_get_contents(m->image_png, &png, &plen, NULL))
+			add_offer(set, "image/png", g_bytes_new_take(png, plen));
+	}
+
+	uri = g_filename_to_uri(m->image_path, NULL, NULL);
+	if (uri != NULL) {
+		gchar *line;
+
+		line = g_strdup_printf("%s\r\n", uri);
+		add_offer(set, "text/uri-list", g_bytes_new_take(line, strlen(line)));
+	}
+	return TRUE;
+}
+
 static const gchar *
 paste_chord(Job *job)
 {
@@ -2501,25 +2588,16 @@ job_inject(
 	} else {
 		Step *set = step_new(STEP_SET_CLIPBOARD, job);
 
-		if (job->opts.preserve_clipboard)
+		if (job->opts.preserve_clipboard && !job->match->no_restore)
 			push_step(self, step_new(STEP_SAVE_CLIPBOARD, job));
 		if (job->match->image_path != NULL) {
-			gchar *data = NULL;
-			gsize len = 0;
 			g_autoptr(GError) error = NULL;
 
-			if (!g_file_get_contents(job->match->image_path, &data, &len,
-			                         &error)) {
+			if (!image_offers(job->match, set, &error)) {
 				step_free(set);
 				job_fail(self, job, error->message);
 				return;
 			}
-			set->bytes = g_bytes_new_take(data, len);
-			set->mime = g_strdup(g_str_has_suffix(job->match->image_path, ".jpg")
-			                     || g_str_has_suffix(job->match->image_path, ".jpeg")
-			                     ? "image/jpeg"
-			                     : g_str_has_suffix(job->match->image_path, ".svg")
-			                     ? "image/svg+xml" : "image/png");
 		} else if (html != NULL) {
 			set->bytes = g_bytes_new(html, strlen(html));
 			set->mime = g_strdup("text/html");
@@ -2540,7 +2618,7 @@ job_inject(
 
 		push_key(self, job, KEY_LEFT, 0, 0, back);
 	}
-	if (paste && job->opts.preserve_clipboard) {
+	if (paste && job->opts.preserve_clipboard && !job->match->no_restore) {
 		push_wait(self, job, job->opts.restore_delay_ms);
 		push_step(self, step_new(STEP_RESTORE_CLIPBOARD, job));
 	} else if (job->have_saved) {
@@ -5251,6 +5329,54 @@ gab_handle_command(
 
 		return expand_now(self, m, ORIGIN_EXPAND, NULL, NULL);
 	}
+	if (g_strcmp0(verb, "insert-image") == 0) {
+		g_autoptr(GabbrevMatch) m = NULL;
+		g_autofree gchar *chord = NULL;
+		g_autofree gchar *png = NULL;
+		gboolean no_restore = FALSE;
+		const gchar *rest = arg;
+
+		/* [--no-restore] [--chord CHORD] [--png PNG] PATH; PATH runs to the end, so
+		   it may hold spaces. */
+		for (;;) {
+			const gchar *v;
+			const gchar *sp;
+
+			if (g_str_has_prefix(rest, "--no-restore ")) {
+				no_restore = TRUE;
+				rest += 13;
+				continue;
+			}
+			if (g_str_has_prefix(rest, "--chord "))
+				v = rest + 8;
+			else if (g_str_has_prefix(rest, "--png "))
+				v = rest + 6;
+			else
+				break;
+			sp = strchr(v, ' ');
+			if (sp == NULL)
+				return g_strdup("ERROR usage: gabbrev-insert-image "
+				                "[--no-restore] [--chord CHORD] [--png PNG] PATH");
+			if (rest[2] == 'c') {
+				g_free(chord);
+				chord = g_strndup(v, (gsize)(sp - v));
+			} else {
+				g_free(png);
+				png = g_strndup(v, (gsize)(sp - v));
+			}
+			rest = sp + 1;
+		}
+		if (*rest == '\0' || !g_path_is_absolute(rest) ||
+		    !g_file_test(rest, G_FILE_TEST_IS_REGULAR))
+			return g_strdup_printf("ERROR no image file `%s'", rest);
+		m = plain_match("<image>", NULL);
+		g_clear_pointer(&m->replace, g_free);
+		m->image_path = g_strdup(rest);
+		m->image_png = g_steal_pointer(&png);
+		m->paste_shortcut = g_steal_pointer(&chord);
+		m->no_restore = no_restore;
+		return expand_now(self, m, ORIGIN_EXPAND, NULL, NULL);
+	}
 	if (g_strcmp0(verb, "search") == 0)
 		return expand_typed_or_search(self);
 	if (g_strcmp0(verb, "search-all") == 0) {
@@ -5429,8 +5555,10 @@ gab_configure(
 	if ((v = g_hash_table_lookup(settings, "deny-filter")) != NULL)
 		set_deny(self, v);
 	if ((v = g_hash_table_lookup(settings, "terminals")) != NULL) {
+		g_autofree gchar *defaults = g_strjoinv(",",
+			(gchar **)gowl_app_class_default_terminals());
 		g_autofree gchar *list = v[0] == '+'
-			? g_strdup_printf("%s,%s", GABBREV_DEFAULT_TERMINALS, v + 1)
+			? g_strdup_printf("%s,%s", defaults, v + 1)
 			: g_strdup(v);
 
 		g_strfreev(self->terminals);
@@ -5703,7 +5831,7 @@ gowl_module_gabbrev_init(GowlModuleGabbrev *self)
 	self->expand_synthetic = TRUE;
 	self->max_jobs = GABBREV_MAX_JOBS;
 	self->c_timeout_ms = GABBREV_C_TIMEOUT_MS;
-	self->terminals = g_strsplit(GABBREV_DEFAULT_TERMINALS, ",", -1);
+	self->terminals = g_strdupv((gchar **)gowl_app_class_default_terminals());
 	self->cache_dir = g_build_filename(g_get_user_cache_dir(), "gowl",
 	                                   "gabbrev", NULL);
 	set_deny(self, GABBREV_DEFAULT_DENY);

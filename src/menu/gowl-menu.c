@@ -58,6 +58,8 @@
 #include "gowl-enums.h"
 
 #include "core/gowl-seat.h"
+#include "stickers/gowl-sticker.h"
+#include "stickers/gowl-sticker-store.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -1639,6 +1641,95 @@ provider_clipboard(GPtrArray *out, GowlCompositor *comp)
 }
 
 /*
+ * The sticker library (src/stickers), as rows.
+ *
+ * `stickers' lists the whole library, `stickers:recent' and
+ * `stickers:favorites' what their names say, and `stickers:COLLECTION'
+ * or `stickers:COLLECTION/PACK' one part of it -- so a menu.yaml can
+ * give a favourite pack its own entry.  Each row's icon is the image
+ * itself (the card's icon worker reads an absolute path as a file),
+ * and choosing it runs `sticker-paste ID', which the stickers module
+ * turns into a paste or a copy by its rules.
+ *
+ * The store is read here rather than asked over IPC like the clipboard
+ * is: it is libgowl's, so the menu lists stickers even before the
+ * module is loaded -- choosing one then says the module is missing.
+ */
+static void
+provider_stickers(GPtrArray *out, const gchar *filter)
+{
+	GowlStickerStore *store;
+	g_autoptr(GPtrArray) list = NULL;
+	guint i;
+
+	store = gowl_sticker_store_get_default();
+	gowl_sticker_store_refresh(store);
+
+	if (filter == NULL || *filter == '\0') {
+		list = gowl_sticker_store_search(store, NULL, 0);
+	} else if (g_strcmp0(filter, "recent") == 0) {
+		list = gowl_sticker_store_recent(store, 40);
+	} else if (g_strcmp0(filter, "favorites") == 0 ||
+	           g_strcmp0(filter, "favourites") == 0) {
+		list = gowl_sticker_store_favorites(store, 0);
+	} else {
+		g_autoptr(GPtrArray) all = NULL;
+		const gchar *slash;
+		g_autofree gchar *col = NULL;
+		const gchar *pack;
+
+		/* COLLECTION or COLLECTION/PACK, in library order. */
+		slash = strchr(filter, '/');
+		col = slash ? g_strndup(filter, (gsize)(slash - filter)) : g_strdup(filter);
+		pack = slash ? slash + 1 : NULL;
+		all = gowl_sticker_store_list_collections(store);
+		list = g_ptr_array_new_with_free_func(g_object_unref);
+		for (i = 0; i < all->len; i++) {
+			GowlStickerCollection *c;
+			GPtrArray *packs;
+			guint j;
+
+			c = g_ptr_array_index(all, i);
+			if (g_strcmp0(gowl_sticker_collection_get_id(c), col) != 0)
+				continue;
+			packs = gowl_sticker_collection_get_packs(c);
+			for (j = 0; j < packs->len; j++) {
+				GowlStickerPack *p;
+				GPtrArray *st;
+				guint k;
+
+				p = g_ptr_array_index(packs, j);
+				if (pack != NULL && g_strcmp0(gowl_sticker_pack_get_id(p), pack) != 0)
+					continue;
+				st = gowl_sticker_pack_get_stickers(p);
+				for (k = 0; k < st->len; k++)
+					g_ptr_array_add(list, g_object_ref(g_ptr_array_index(st, k)));
+			}
+		}
+	}
+
+	for (i = 0; i < list->len; i++) {
+		GowlSticker *s;
+		GowlMenuProviderRow *r;
+		g_autofree gchar *id = NULL;
+		g_autofree gchar *detail = NULL;
+
+		s = g_ptr_array_index(list, i);
+		id = g_strdup_printf("s-%s", gowl_sticker_get_id(s));
+		detail = g_strdup_printf("%s \xc2\xb7 %s%s",
+		                         gowl_sticker_get_pack_name(s),
+		                         gowl_sticker_get_collection_name(s),
+		                         gowl_sticker_get_animated(s) ? " \xc2\xb7 animated" : "");
+		provider_add(out, id, "\xf3\xb0\x8b\xa9",          /* image */
+		             gowl_sticker_get_name(s), detail, NULL,
+		             gowl_sticker_get_favorite(s), GOWL_ACTION_IPC_COMMAND,
+		             g_strdup_printf("sticker-paste %s", gowl_sticker_get_id(s)));
+		r = g_ptr_array_index(out, out->len - 1);
+		r->icon_name = g_strdup(gowl_sticker_get_path(s));
+	}
+}
+
+/*
  * The keybindings, read out of the running compositor.
  *
  * Nothing here is a list somebody wrote: every row comes from the live
@@ -2270,6 +2361,10 @@ provider_run(GowlMenu *self, const gchar *name, GowlCompositor *comp)
 		provider_path(out);
 	else if (g_strcmp0(name, "clipboard") == 0)
 		provider_clipboard(out, comp);
+	else if (g_strcmp0(name, "stickers") == 0)
+		provider_stickers(out, NULL);
+	else if (g_str_has_prefix(name, "stickers:"))
+		provider_stickers(out, name + 9);
 	else
 		g_warning("menu: unknown provider `%s'", name);
 
@@ -3215,6 +3310,54 @@ special_rows(GPtrArray *out, const gchar *text)
 			return;
 	}
 
+	/* A sticker: `:objection' searches the sticker library. */
+	if (trimmed[0] == ':') {
+		GowlStickerStore *store;
+		g_autoptr(GPtrArray) hits = NULL;
+		const gchar *q = trimmed + 1;
+		guint i;
+
+		while (*q == ' ')
+			q++;
+		store = gowl_sticker_store_get_default();
+		gowl_sticker_store_refresh(store);
+		if (gowl_sticker_store_count(store) == 0) {
+			GowlMenuRow *row = special_row("sticker:", "\xf3\xb0\x8b\xa9",
+				"No stickers yet",
+				"gowl-sticker import PACK.zip, or M-x cmacs-stickers");
+
+			row->disabled = TRUE;
+			g_ptr_array_add(out, row);
+			return;
+		}
+		hits = gowl_sticker_store_search(store, q, 40);
+		for (i = 0; i < hits->len; i++) {
+			GowlSticker *st = g_ptr_array_index(hits, i);
+			g_autofree gchar *route = NULL;
+			g_autofree gchar *detail = NULL;
+			GowlMenuRow *row;
+
+			route = g_strdup_printf("sticker:%s", gowl_sticker_get_id(st));
+			detail = g_strdup_printf("%s \xc2\xb7 %s%s",
+				gowl_sticker_get_pack_name(st),
+				gowl_sticker_get_collection_name(st),
+				gowl_sticker_get_animated(st) ? " \xc2\xb7 animated" : "");
+			row = special_row(route, "\xf3\xb0\x8b\xa9",
+			                  gowl_sticker_get_name(st), detail);
+			row->icon_name = g_strdup(gowl_sticker_get_path(st));
+			row->checked = gowl_sticker_get_favorite(st);
+			g_ptr_array_add(out, row);
+		}
+		if (hits->len == 0) {
+			GowlMenuRow *row = special_row("sticker:", "\xf3\xb0\x8b\xa9",
+				"No sticker matches", "names, tags, moods, packs");
+
+			row->disabled = TRUE;
+			g_ptr_array_add(out, row);
+		}
+		return;
+	}
+
 	/* A command to run. */
 	if (trimmed[0] == '!' || trimmed[0] == '>') {
 		const gchar *cmd = trimmed + 1;
@@ -3295,6 +3438,20 @@ activate_special(GowlCompositor *comp, const gchar *route,
 		quoted = g_shell_quote(cmd);
 		line = g_strdup_printf("sh -c %s", quoted);
 		if (run_entry_action(comp, GOWL_ACTION_SPAWN, line))
+			*result = GOWL_MENU_RESULT_RAN;
+		return TRUE;
+	}
+	if (g_str_has_prefix(route, "sticker:")) {
+		const gchar *id = route + 8;
+		g_autofree gchar *line = NULL;
+
+		*result = GOWL_MENU_RESULT_NONE;
+		if (*id == '\0')
+			return TRUE;
+		/* The stickers module decides paste or copy for the window
+		 * that had focus before the card opened. */
+		line = g_strdup_printf("sticker-paste %s", id);
+		if (run_entry_action(comp, GOWL_ACTION_IPC_COMMAND, line))
 			*result = GOWL_MENU_RESULT_RAN;
 		return TRUE;
 	}
@@ -3526,7 +3683,7 @@ gowl_menu_search(GowlMenu *self, GowlCompositor *comp, const gchar *text)
 	 * place to open answers before anything that merely contains the
 	 * letters. */
 	special_rows(out, text);
-	if (text[0] == '=' || text[0] == '!' || text[0] == '>')
+	if (text[0] == '=' || text[0] == '!' || text[0] == '>' || text[0] == ':')
 		return out;
 
 	hits = g_array_new(FALSE, FALSE, sizeof(SearchHit));

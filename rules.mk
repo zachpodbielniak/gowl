@@ -505,6 +505,16 @@ install-bin: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
 		-Wl,-rpath,$(LIBDIR)
 	chmod 755 $(DESTDIR)$(BINDIR)/gowl
 	$(INSTALL_PROGRAM) $(OUTDIR)/gowl-msg $(DESTDIR)$(BINDIR)/gowl-msg
+	@# The sticker manager window, when GTK4 and libadwaita were there.
+	@if [ -x "$(OUTDIR)/gowl-sticker-manager" ]; then \
+		$(INSTALL_PROGRAM) $(OUTDIR)/gowl-sticker-manager \
+			$(DESTDIR)$(BINDIR)/gowl-sticker-manager; \
+	fi
+	@# The sticker library's command line, when libarchive was there.
+	@if [ -x "$(OUTDIR)/gowl-sticker" ]; then \
+		$(INSTALL_PROGRAM) $(OUTDIR)/gowl-sticker \
+			$(DESTDIR)$(BINDIR)/gowl-sticker; \
+	fi
 	@# The macro module's default voice-command: a bash script, so
 	@# nothing to build -- recorder and whisper.cpp are found at run time.
 	$(INSTALL_PROGRAM) tools/gowl-stt/gowl-stt $(DESTDIR)$(BINDIR)/gowl-stt
@@ -704,6 +714,8 @@ uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/gowlbar
 	rm -f $(DESTDIR)$(BINDIR)/gowl-mcp
 	rm -f $(DESTDIR)$(BINDIR)/gowl-msg
+	rm -f $(DESTDIR)$(BINDIR)/gowl-sticker
+	rm -f $(DESTDIR)$(BINDIR)/gowl-sticker-manager
 	rm -f $(DESTDIR)$(BINDIR)/gowl-stt
 	rm -f $(DESTDIR)$(BINDIR)/gowl-lock
 	rm -f $(DESTDIR)$(BINDIR)/xdg-desktop-portal-gowl

@@ -243,6 +243,23 @@ void      gowl_seat_set_clipboard_bytes_transient (GowlSeat     *self,
                                           const gchar  *mime_type);
 
 /**
+ * gowl_seat_set_clipboard_offers:
+ * @self: a #GowlSeat
+ * @mime_types: (array length=n): the MIME types to advertise
+ * @data: (array length=n): the bytes for each type, in the same order
+ * @n: how many forms
+ * @transient: also offer %GOWL_SEAT_TRANSIENT_MIME
+ *
+ * One thing in several forms, each written from the compositor's loop
+ * like gowl_seat_set_clipboard_bytes().  The stickers paste this way.
+ */
+void      gowl_seat_set_clipboard_offers (GowlSeat            *self,
+                                          const gchar * const *mime_types,
+                                          GBytes * const      *data,
+                                          guint                n,
+                                          gboolean             transient);
+
+/**
  * gowl_seat_clipboard_is_transient:
  * @self: a #GowlSeat
  *

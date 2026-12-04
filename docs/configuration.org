@@ -847,6 +847,7 @@ The text itself can be the answer:
 |-------+-----|
 | ==2*21= or =17*23= | The sum, worked out; Return copies it to the clipboard |
 | =!make -C ~/src= | Run it in a shell, detached |
+| =:objection= | Stickers matching it, each row the image; Return pastes it into the window you were in (or copies it, by the stickers module's rules; [[file:stickers.org][Stickers]]) |
 | =example.org=, =https://...= | Open it in the browser |
 | =~/notes=, =/var/log= | Open the folder or file (if it exists) |
 
@@ -998,6 +999,7 @@ A submenu with =provider: NAME= gets its rows when it opens:
 | =mousebinds= | the =mousebinds:= section |
 | =gestures= | the =gestures:= section |
 | =input-remaps= | per-device input-remap targets that run a macro, a command or an action (not key-to-key remaps) |
+| =stickers= | the sticker library, most used first, each row the image; choosing one pastes it ([[file:stickers.org][Stickers]]). =stickers:recent=, =stickers:favorites=, =stickers:COLLECTION= and =stickers:COLLECTION/PACK= narrow it |
 
 *The Keybindings entry* (=Super+?=) is read out of the running
 compositor every time it opens, so a bind added a second ago from Elisp,

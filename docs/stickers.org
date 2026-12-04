@@ -1,0 +1,313 @@
+#+title: Stickers
+#+description: The sticker library: libresticker-compatible packs in collections, pasted into any window from the Super+space menu, made and managed with gowl-sticker, gowl-sticker-manager or cmacs.
+#+authors: Zach Podbielniak
+#+categories: gowl modules
+#+created: 2026-12-04T01:45:00-05:00
+#+updated: 2026-12-04T01:45:00-05:00
+#+version: 1.0.0
+
+* Stickers
+:PROPERTIES:
+:CUSTOM_ID: stickers
+:END:
+** Overview
+:PROPERTIES:
+:CUSTOM_ID: stickers-overview
+:END:
+gowl keeps a library of stickers and puts one into whatever window you are in: press Super+space, type =:= and part of a name (=:objection=), press Return.  The sticker is pasted into the window that had focus -- or, in a terminal or any application you name, only copied, so you paste it yourself.
+
+The library is compatible with *libresticker*, an AGPL Android sticker keyboard: its packs import as they are, and packs you make here export in the three shapes the app (and Matrix clients) read.  Nothing is bundled with gowl; you download packs and import them.
+
+Four pieces share one library:
+
+| Piece | What it is | Where |
+|-------+------------+-------|
+| the store | collections, packs, search, usage counts, thumbnails | libgowl, =src/stickers/= |
+| the =stickers= module | paste or copy into the focused window, by rules | =modules/stickers/= |
+| the menu | Super+space → Stickers, and =:name= search | =src/menu/=, =data/menu.yaml= |
+| =gowl-sticker= | import, export, make and edit, from a shell | =tools/gowl-sticker/= |
+| =gowl-sticker-manager= | the same in a GTK4 window | =apps/sticker-manager/= |
+
+Under cmacs there is also =M-x cmacs-stickers= (the manager as a buffer) and Elisp control of the paste rules; see the cmacs manual's /Stickers/ chapter.
+
+** Concepts
+:PROPERTIES:
+:CUSTOM_ID: stickers-concepts
+:END:
+- *Collection* :: a folder of packs.  Every zip you import becomes one new collection, named after the zip (=wonton-lawyer-matrix.zip= becomes "Wonton lawyer"); importing the same zip twice gives two collections, never a merge.  Packs you make yourself go in =mine= ("My stickers").
+- *Pack* :: a folder holding a libresticker =pack.json= and its images.  A pack folder zipped up is a pack the Android app imports.
+- *Sticker* :: one image a pack lists: PNG, GIF, WebP or JPEG (the type is read from the bytes, never the name), animated GIF and WebP included.  Its id is =COLLECTION/PACK/FILE=.
+- *Favourite* :: a flag; favourites sort first and have their own menu entry.
+- *Recent* :: what you used last.  Usage also ranks search results.
+- *Mood* :: one of libresticker's eleven (happy, laughing, smug, angry, sad, surprised, love, tired, confused, cool, calm); searchable.
+
+** Getting packs
+:PROPERTIES:
+:CUSTOM_ID: stickers-getting-packs
+:END:
+libresticker's release page carries each of its packs as a =*-matrix.zip=.  Download the ones you want, then:
+
+#+begin_src bash
+gowl-sticker import ~/Downloads/wonton-lawyer-matrix.zip ~/Downloads/robin-matrix.zip
+#+end_src
+
+Each becomes a collection under =~/.local/share/gowl/stickers/=.  Three shapes of zip are read, told apart by their manifest, not their name:
+
+| Zip | Manifest | Becomes |
+|-----+----------+---------|
+| a libresticker pack | =pack.json= at the top, or in its one top folder: ={name, author, stickers: [{file, name, tags}]}= | one collection, one pack, folders kept |
+| the app's own backup | =libresticker-stickers.json= (=format: libresticker-stickers=, =version: 1=, =packs: [...]=) | one collection, a pack per pack; moods kept; empty packs left out |
+| a Matrix image pack (=*-matrix.zip=) | an MSC2545 =pack.json= (={pack: {display_name}, images: {SHORTCODE: {...}}}=) | one collection, one pack; tags recovered from =body= ("Name (a, b)") |
+
+Two more shapes are read: a zip of several pack folders (each with its own =pack.json=) becomes one collection of those packs, and a zip with no manifest at all is read the way libresticker reads one -- as a Google Takeout export, every folder of images an album, named from =metadata.json=.
+
+*An import is all or nothing.*  The whole archive is unpacked into a private staging folder and checked before the library is touched, and any of these refuses it, leaving the library as it was:
+
+- a path that is absolute, contains =..= or uses a backslash;
+- a symbolic or hard link, or a device;
+- an image over 32 MB, or more than 512 MB in all (counted on the bytes actually inflated, not on what the zip's headers claim);
+- a listed file that is missing, or is not a PNG, GIF, WebP or JPEG;
+- a =pack.json= with no name or no stickers, or the same path twice.
+
+The same image twice in one pack (by SHA-256) is kept once, and the import says so.  macOS =__MACOSX/= and =._= files are ignored.
+
+*Licences.*  libresticker's code is AGPL-3.0-or-later; its packs state no licence.  gowl ships none of them, and you should not redistribute packs you did not make.
+
+** The library on disk
+:PROPERTIES:
+:CUSTOM_ID: stickers-store
+:END:
+The library is =$GOWL_STICKER_DIR=, else =$XDG_DATA_HOME/gowl/stickers= (normally =~/.local/share/gowl/stickers=).
+
+#+begin_example
+stickers/
+  wonton-lawyer/                 a collection (its id is the folder name)
+    collection.yaml              name, description, where it came from
+    wonton-lawyer/               a pack
+      pack.json                  libresticker's manifest -- the pack
+      pack.gowl.yaml             what only gowl keeps (below)
+      objection.png
+  mine/                          stickers you make
+    reaction-faces/
+      pack.json
+      ...
+  .incoming/                     the importer's staging (removed after)
+  .trash/                        removals where there is no desktop trash
+#+end_example
+
+- =collection.yaml= :: =name=, =description=, =source: {kind, file, imported}= and an optional =order:= list of pack ids.  A collection folder without one is fine: its name is its id.
+- =pack.json= :: pure libresticker: =name=, =author=, =stickers= (=file=, =name=, =tags=).  gowl writes nothing else into it, so the app always reads it.
+- =pack.gowl.yaml= :: per sticker, the user's =mood= and =favorite=, and a cache of the image's =sha256=, =mime=, =width=, =height=, =animated=, keyed by its size and mtime.  The cache is what makes a re-read cheap: an unchanged image is never read again.  Delete the file and it is rebuilt (moods and favourites are lost).
+- =$XDG_STATE_HOME/gowl/sticker-stats.tsv= :: usage counts and last-use times, =ID<TAB>COUNT<TAB>UNIX-TIME=.
+- =$XDG_CACHE_HOME/gowl/stickers/= :: thumbnails (=thumbs/SHA-SIZE.png=) and full-size PNG twins of GIF and WebP stickers (=png/SHA.png=).  Safe to delete.
+
+You may edit the library by hand: drop a pack folder in, edit a =pack.json=, delete an image.  Nothing watches the folder (a file monitor would need a GLib main loop the compositor does not run); instead every reader compares the folders' modification times, at most once a second, and re-reads when they moved.  A pack that will not load -- broken JSON, a listed file that is missing or not an image -- is reported by =gowl-sticker doctor= and costs only itself.
+
+** Using stickers
+:PROPERTIES:
+:CUSTOM_ID: stickers-using
+:END:
+- *Super+space → Stickers* :: /Recent/, /Favourites/ and /All stickers/, each row the image itself; Return pastes.  /Manage stickers/ opens the manager (=M-x cmacs-stickers= under cmacs, =gowl-sticker-manager= otherwise); /Make a sticker from a screen region/ (cmacs) captures a region into a pack.
+- *Type =:= in the menu* :: the sticker search.  Every word must match a name, tag, mood, pack or collection; names count most, then tags; stickers you use often and favourites rank higher.  =:= alone lists favourites and recent stickers.  Under cmacs, Super+semicolon opens the menu with the =:= already typed.
+- *A pack of its own in the menu* :: a =menu.yaml= entry with =provider: "stickers:COLLECTION/PACK"= (or =stickers:COLLECTION=, =stickers:recent=, =stickers:favorites=).
+
+#+begin_src yaml
+# ~/.config/gowl/menu.yaml
+menu:
+  - id: lawyer
+    icon: "󰋩"
+    label: Objection!
+    provider: "stickers:wonton-lawyer/wonton-lawyer"
+#+end_src
+
+What Return does depends on the focused window and the rules below:
+
+- *paste* -- the sticker goes on the clipboard in three forms (its own bytes as its own type, e.g. =image/webp=; a PNG of it, for the many applications that take nothing else; and =text/uri-list= naming the file, which file managers and upload-capable chat clients prefer), the paste chord is pressed, and a moment later the old clipboard is put back.  The pasting is gabbrev's pipeline (=gabbrev-insert-image=), so it waits for the menu to let go of the keyboard, uses Ctrl+Shift+V in terminals, refuses password windows (gabbrev's deny filter), and never pastes into a window you switched to in the meantime -- it copies instead and says so.
+- *copy* -- the same three forms on the clipboard, kept there (not marked transient), and a toast saying why it only copied.
+- *Emacs* -- under cmacs, an Emacs frame gets the sticker inserted into its buffer.
+
+A GIF or WebP sticker's PNG twin is made once, by an image loader on a worker thread, never on the compositor's thread.
+
+** Paste configuration
+:PROPERTIES:
+:CUSTOM_ID: stickers-config
+:END:
+All settings live under =modules.stickers=.  Under cmacs, set them from Elisp instead (=cmacs-gowl-stickers-*=; the cmacs manual has every variable) -- cmacs pushes its values into the module at every start.
+
+#+begin_src yaml
+modules:
+  stickers:
+    enabled: true
+    # auto: paste everywhere except copy_only_apps (the default)
+    # allow: paste only into paste_apps; copy everywhere else
+    # copy: never paste
+    paste_mode: auto
+    # Added to the built-in terminal list:
+    copy_only_apps_extra:
+      - "org.libreoffice.*"
+      - signal
+    # Per-application chords, "GLOB=CHORD":
+    paste_chords:
+      - "kitty=ctrl+shift+v"
+#+end_src
+
+| Key | Default | Meaning |
+|-----+---------+---------|
+| =paste_mode= | =auto= | =auto=, =allow= or =copy=, as above |
+| =copy_only_apps= | the terminals | globs that only get a copy; setting it REPLACES the list; =default= restores it |
+| =copy_only_apps_extra= | none | globs ADDED to =copy_only_apps= |
+| =paste_apps= | none | in =allow= mode, the only globs that get a paste |
+| =paste_chord= | =ctrl+v= | the chord pressed |
+| =paste_chords= | none | =GLOB=CHORD= rules; the first match wins over =paste_chord= |
+| =restore_clipboard= | =true= | put the clipboard back after a paste |
+| =toast_on_copy= | =true= | say so when a sticker was only copied |
+| =emacs_insert= | =true= | (cmacs) hand Emacs frames to cmacs to insert |
+| =directory= | =$GOWL_STICKER_DIR= or the XDG folder | another library |
+
+Lists may be YAML sequences or comma-separated strings.  Keys may be spelled with underscores (YAML) or dashes (cmacs).
+
+*Matching.*  A glob is matched case-insensitively against the window's app_id (an XWayland window's app_id is its X11 class); =*= matches any run, =?= one character; a pattern with neither is a plain case-insensitive comparison.
+
+*The default copy-only list* is libgowl's terminal table, which gabbrev also uses to pick Ctrl+Shift+V:
+
+#+begin_example
+gst st st-256color xterm uxterm urxvt rxvt rxvt-unicode alacritty
+com.mitchellh.ghostty ghostty org.gnome.Terminal gnome-terminal*
+org.gnome.Ptyxis ptyxis org.gnome.Console kgx kitty foot footclient
+wezterm org.wezfurlong.wezterm konsole org.kde.konsole xfce4-terminal
+tilix com.gexperts.Tilix terminator qterminal lxterminal mate-terminal
+sakura terminology contour rio blackbox com.raggesilver.BlackBox tabby
+hyper cool-retro-term io.elementary.terminal
+#+end_example
+
+A terminal takes Ctrl+V as a key and has nowhere to put an image, which is why they only copy.  To paste into one anyway, take it off the list (=copy_only_apps=) and give it its chord (=paste_chords=).
+
+*Debugging a rule.*  =gowl-msg sticker-rule-test APP_ID= says what would happen and which rule decided it:
+
+#+begin_example
+$ gowl-msg sticker-rule-test kitty
+OK copy (`kitty' matches copy_only_apps `kitty')
+$ gowl-msg sticker-rule-test org.mozilla.firefox
+OK paste with ctrl+v (no rule makes `org.mozilla.firefox' copy-only)
+#+end_example
+
+=gowl-msg sticker-config= prints the rules in force, as JSON.
+
+** Making your own
+:PROPERTIES:
+:CUSTOM_ID: stickers-making
+:END:
+#+begin_src bash
+# A pack of your own, in `mine'
+gowl-sticker new-pack --author "Zach" "Reaction faces"
+# Images in: stills over 512 px on the long side are scaled to 512,
+# as libresticker's packs are; animations are kept as they are
+gowl-sticker add --pack reaction-faces --tags smug,lol ~/Pictures/smug.png
+# The image on the clipboard (wl-paste)
+gowl-sticker add --pack reaction-faces --name Wave --from-clipboard
+# Names, tags and moods
+gowl-sticker tag mine/reaction-faces/smug.png --name "So smug" --mood smug
+gowl-sticker favorite mine/reaction-faces/smug.png on
+# The first sticker is a pack's cover: move one to the front
+gowl-sticker mv mine/reaction-faces/wave.png --position 0
+#+end_src
+
+Under cmacs: =a= in the manager adds files (the marked ones in Dired), =A= the clipboard's image, /Make a sticker from a screen region/ in the menu captures one, and =M-x cmacs-imgedit-save-as-sticker= saves the image you are editing.
+
+An image already in the pack (same SHA-256) is refused.  A sticker's file keeps its name when you rename the sticker, so its id, usage count and favourite survive.
+
+** Managing
+:PROPERTIES:
+:CUSTOM_ID: stickers-managing
+:END:
+*** gowl-sticker
+:PROPERTIES:
+:CUSTOM_ID: stickers-cli
+:END:
+=gowl-sticker= works on the library folder directly, so it needs no running compositor; only =paste= and =copy= talk to gowl.  =--json= gives machine-readable output, =--dir DIR= another library, =--help= every command with examples, =--license= the licence (AGPL-3.0-or-later).
+
+| Command | Does |
+|---------+------|
+| =import [--name NAME] ZIP...= | each zip becomes a new collection |
+| =export --format pack\vert{}export\vert{}matrix [-o OUT] TARGET...= | zips libresticker or Matrix import; TARGET is =COLLECTION=, =COLLECTION/PACK= or =all= |
+| =list [TARGET]= | collections; a collection's packs; a pack's stickers |
+| =search [QUERY]= | as the menu's =:= search |
+| =new-collection NAME [--description TEXT]= | an empty collection |
+| =new-pack [--collection ID] [--author NAME] NAME= | an empty pack (in =mine= by default) |
+| =add [--collection ID] --pack ID [--name N] [--tags a,b] [--no-scale] FILE...\vert{}--from-clipboard= | images into a pack |
+| =tag ID [--name N] [--tags a,b] [--mood M]= | change a sticker (=""= clears) |
+| =favorite ID on\vert{}off= | |
+| =mv ID [--collection C] [--pack P] [--position N]= | move or reorder |
+| =mv-pack COLLECTION/PACK DEST= | a pack into another collection |
+| =rename COLLECTION[/PACK] NAME [--author A] [--description D]= | |
+| =rm ID\vert{}COLLECTION/PACK\vert{}COLLECTION= | to the desktop trash (restore with =gio trash --restore=); the store's own =.trash= where there is none |
+| =thumb ID [--size PX]= | a cached thumbnail's path |
+| =doctor= | what the library could not use |
+| =paste ID=, =copy ID= | into the focused window, by the rules |
+
+*** gowl-sticker-manager
+:PROPERTIES:
+:CUSTOM_ID: stickers-gtk
+:END:
+A GTK4/libadwaita window over the same library, for a session without cmacs: collections and packs in a sidebar, the selected pack (or a search) as a grid.  Click a sticker to copy it, edit its name, tags and mood, make it a favourite or its pack's cover, or remove it.  /Import…/ or dropping files on the window imports zips and adds images to the selected pack; /Export/ writes the selected pack in any of the three shapes; =+= makes a pack.  It is built when =gtk4=, =libadwaita-1= and =libarchive= are installed.
+
+** Exporting
+:PROPERTIES:
+:CUSTOM_ID: stickers-export
+:END:
+| =--format= | Writes | For |
+|------------+--------+-----|
+| =pack= | =pack.json= and the images, one pack | libresticker's /Import pack/ |
+| =export= | =libresticker-stickers.json= (version 1) with =stickers/N/= folders; any number of packs; moods and hashes included | libresticker's /Restore/; a backup of the whole library (=all=) |
+| =matrix= | an MSC2545 =pack.json= with empty =url= s and =org.libresticker.*= keys, plus the images | FluffyChat, Cinny and Nheko, through libresticker's =matrix-pack-import= tool |
+
+An empty pack is refused: libresticker refuses one.  A pack or Matrix export holds one pack; use =export= for several.  Every export round-trips: importing it gives back the same names, tags and moods.
+
+** IPC
+:PROPERTIES:
+:CUSTOM_ID: stickers-ipc
+:END:
+The module answers text commands on gowl's socket (=gowl-msg=, a =ipc_command= keybind, cmacs's =gowl-run-command=):
+
+| Command | Reply |
+|---------+-------|
+| =sticker-paste ID= | =OK paste ID=, =OK copy ID= or =OK emacs ID= (the work finishes after the reply) |
+| =sticker-copy ID= | =OK copy ID= |
+| =sticker-search [QUERY]= | =OK [...]=, up to 200 stickers as JSON |
+| =sticker-favorite ID on\vert{}off= | =OK ID on= |
+| =sticker-reload= | =OK N stickers= |
+| =sticker-status= | =OK {...}=: counts, collections, problems, the rules |
+| =sticker-config= | =OK {...}=: the rules in force |
+| =sticker-rule-test APP_ID= | =OK paste with CHORD (...)= or =OK copy (REASON)= |
+
+Events (=gowl-msg -s=): =EVENT stickers pasted ID=, =copied ID REASON=, =insert-emacs ID=, =failed ID REASON=.
+
+The menu module also takes =menu-filter TEXT=: open the card with TEXT typed, as if it had been -- =menu-filter := is the sticker search, ready for a name; bind it to a key for a sticker key of your own.
+
+gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] PATH= (see [[file:gabbrev.org][gabbrev]]).
+
+** Troubleshooting
+:PROPERTIES:
+:CUSTOM_ID: stickers-troubleshooting
+:END:
+- *Nothing happens on Return* :: is the module loaded?  =gowl-msg sticker-status= answers =ERROR= or nothing without it; add =modules.stickers.enabled: true= (cmacs loads it by default).
+- *It copies instead of pasting* :: =gowl-msg sticker-rule-test APP_ID= names the rule.  The toast says why too.
+- *It pastes nothing into an application* :: some take only one image type: the PNG twin covers most; =wl-paste -l= right after a copy shows what was offered.
+- *A pack is missing* :: =gowl-sticker doctor= lists packs that did not load and why.
+- *An import was refused* :: the error names the file and the rule; nothing was written.
+- *Thumbnails of WebP or GIF are blank* :: image loading is gdk-pixbuf's (through glycin on current Fedora); install =webp-pixbuf-loader= where gdk-pixbuf has no WebP loader of its own.
+
+** Building
+:PROPERTIES:
+:CUSTOM_ID: stickers-building
+:END:
+The store, the module and the menu need nothing gowl does not already need.  The two programs need more (Fedora package names):
+
+| Package | For |
+|---------+-----|
+| =libarchive-devel= | =gowl-sticker= and =gowl-sticker-manager= (zips) |
+| =gtk4-devel=, =libadwaita-devel= | =gowl-sticker-manager= |
+| =webp-pixbuf-loader= | WebP thumbnails, where gdk-pixbuf has no loader of its own |
+| =wl-clipboard= | =gowl-sticker add --from-clipboard= (run time) |
+
+Each program is skipped with a note when its packages are missing.  Tests: =tests/test-stickers.c= (store and formats), =test-stickers-archive.c= (import, export, refusals), =test-stickers-module.c= (rules), =test-stickers-menu.c= (menu rows).

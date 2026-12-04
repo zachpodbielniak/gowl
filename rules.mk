@@ -510,6 +510,11 @@ install-bin: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
 		$(INSTALL_PROGRAM) $(OUTDIR)/gowl-sticker-manager \
 			$(DESTDIR)$(BINDIR)/gowl-sticker-manager; \
 	fi
+	@# The emoji finder's command line.
+	@if [ -x "$(OUTDIR)/gowl-emoji" ]; then \
+		$(INSTALL_PROGRAM) $(OUTDIR)/gowl-emoji \
+			$(DESTDIR)$(BINDIR)/gowl-emoji; \
+	fi
 	@# The sticker library's command line, when libarchive was there.
 	@if [ -x "$(OUTDIR)/gowl-sticker" ]; then \
 		$(INSTALL_PROGRAM) $(OUTDIR)/gowl-sticker \
@@ -715,6 +720,7 @@ uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/gowl-mcp
 	rm -f $(DESTDIR)$(BINDIR)/gowl-msg
 	rm -f $(DESTDIR)$(BINDIR)/gowl-sticker
+	rm -f $(DESTDIR)$(BINDIR)/gowl-emoji
 	rm -f $(DESTDIR)$(BINDIR)/gowl-sticker-manager
 	rm -f $(DESTDIR)$(BINDIR)/gowl-stt
 	rm -f $(DESTDIR)$(BINDIR)/gowl-lock

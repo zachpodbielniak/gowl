@@ -847,7 +847,8 @@ The text itself can be the answer:
 |-------+-----|
 | ==2*21= or =17*23= | The sum, worked out; Return copies it to the clipboard |
 | =!make -C ~/src= | Run it in a shell, detached |
-| =:objection= | Stickers matching it, each row the image; Return pastes it into the window you were in (or copies it, by the stickers module's rules; [[file:stickers.org][Stickers]]) |
+| =:fire=, =:thumbs up= | Emoji matching it, drawn as a grid of glyphs; Return types it into the window you were in (=:= alone: the ones you used last; [[file:emoji.org][Emoji]]) |
+| =;objection= | Stickers matching it, each row the image; Return pastes it into the window you were in (or copies it, by the stickers module's rules; [[file:stickers.org][Stickers]]) |
 | =example.org=, =https://...= | Open it in the browser |
 | =~/notes=, =/var/log= | Open the folder or file (if it exists) |
 
@@ -869,7 +870,15 @@ volume up is never recorded: pressing it nine times is one choice.
 
 ***** Stickers as a grid
 
-When every row on the card is a sticker --- the =:= search, or a submenu whose =provider:= is =stickers=, =stickers:recent=, =stickers:favorites= or =stickers:COLLECTION[/PACK]= --- the card is a grid of thumbnails instead of a list: =sticker-size= pixels square (default 96), as many across as the card is wide, each with its name underneath and a star on a favourite. The arrows and Ctrl+h/j/k/l move in two dimensions (Left and Right walk in reading order; Up and Down keep the column and stop at the edges; Down into a short last line lands on its last sticker), Tab and Shift+Tab step, Page Up/Down move a card's height of lines, Return pastes the sticker under the cursor, typing narrows, Backspace on an empty search goes up a level and Escape closes. Left does not go up a level while the card is a grid. Thumbnails are made by the menu's icon worker, off the compositor's thread, through the sticker store's thumbnail cache; a cell shows a faint square until its picture arrives. A list that mixes a sticker with anything else stays a list. =menu-state= over IPC answers =OK open grid COLS CURSOR STICKER-ID= (or =list 1 CURSOR ROUTE=, or =OK closed=) for a script that needs to know. See [[file:stickers.org::#stickers-grid][Stickers: the thumbnail grid]].
+Both prefixes need their module (=modules.emoji=, =modules.stickers=): standalone gowl has them off until the config turns them on, and cmacs --gowl loads both.  With the module off, the prefix shows one line saying which key to set, then the ordinary search results.
+
+| Module | standalone =gowl= | =cmacs --gowl= |
+|--------+-------------------+----------------|
+| =emoji= | opt-in: =modules.emoji.enabled: true= | loaded by default (=cmacs-gowl-emoji-enabled=) |
+| =stickers= | opt-in: =modules.stickers.enabled: true= | loaded by default (=cmacs-gowl-stickers-enabled=) |
+| =gabbrev= (both type through it) | opt-in: =modules.gabbrev.enabled: true= | loaded by default |
+
+When every row on the card is a sticker --- the =;= search, or a submenu whose =provider:= is =stickers=, =stickers:recent=, =stickers:favorites= or =stickers:COLLECTION[/PACK]= --- the card is a grid of thumbnails instead of a list: =sticker-size= pixels square (default 96), as many across as the card is wide, each with its name underneath and a star on a favourite. The arrows and Ctrl+h/j/k/l move in two dimensions (Left and Right walk in reading order; Up and Down keep the column and stop at the edges; Down into a short last line lands on its last sticker), Tab and Shift+Tab step, Page Up/Down move a card's height of lines, Return pastes the sticker under the cursor, typing narrows, Backspace on an empty search goes up a level and Escape closes. Left does not go up a level while the card is a grid. Thumbnails are made by the menu's icon worker, off the compositor's thread, through the sticker store's thumbnail cache; a cell shows a faint square until its picture arrives. A list that mixes a sticker with anything else stays a list.  A card of emoji --- the =:= search, or an =emoji*= provider --- is the same grid with the glyph drawn in place of a thumbnail, in smaller cells (=emoji-size=, default 56), and a grid may mix the two ([[file:emoji.org::#emoji-grid][Emoji: the grid]]). =menu-state= over IPC answers =OK open grid COLS CURSOR STICKER-ID= (or =list 1 CURSOR ROUTE=, or =OK closed=) for a script that needs to know. See [[file:stickers.org::#stickers-grid][Stickers: the thumbnail grid]].
 
 ***** Choosing for another program
 
@@ -885,6 +894,7 @@ A program that needs a person to pick one thing --- the screen-share and screens
 | =hints=        | bool   | =true=  | The key hints in the footer |
 | =recent=       | int    | =5=     | Recent rows at the root; =0= for none |
 | =sticker-size= | int    | =96=    | Sticker thumbnails in the grid, logical pixels (32--256) |
+| =emoji-size=   | int    | =56=    | Emoji glyph cells when every cell is an emoji, logical pixels (24--256) |
 
 There are few settings because the card is the bar's own panel: the
 palette, the corner radius, the row height and the font all come from
@@ -1004,6 +1014,7 @@ A submenu with =provider: NAME= gets its rows when it opens:
 | =mousebinds= | the =mousebinds:= section |
 | =gestures= | the =gestures:= section |
 | =input-remaps= | per-device input-remap targets that run a macro, a command or an action (not key-to-key remaps) |
+| =emoji= | every emoji, in Unicode order, each row's icon the emoji itself; choosing one types it ([[file:emoji.org][Emoji]]). =emoji:recent=, =emoji:favorites= and =emoji:GROUP= (a group's name or short id: =emoji:smileys=, =emoji:food=, =emoji:custom=, a group of your own) narrow it. Mark the entry =private: true=, or the whole table joins every search |
 | =stickers= | the sticker library, most used first, each row the image; choosing one pastes it ([[file:stickers.org][Stickers]]). =stickers:recent=, =stickers:favorites=, =stickers:COLLECTION= and =stickers:COLLECTION/PACK= narrow it |
 
 *The Keybindings entry* (=Super+?=) is read out of the running

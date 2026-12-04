@@ -8,7 +8,7 @@
 
 # Version
 VERSION_MAJOR := 0
-VERSION_MINOR := 6
+VERSION_MINOR := 7
 VERSION_MICRO := 0
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
@@ -35,7 +35,7 @@ INCLUDEDIR ?= $(PREFIX)/include
 # today, so adding a subsystem means adding one word here -- and
 # forgetting to is what left src/fx and src/barkit uninstalled.
 HEADER_SUBDIRS := core boxed config menu module interfaces ipc tray util \
-                  barkit fx protocols macro gabbrev hotkey stickers
+                  barkit fx protocols macro gabbrev hotkey stickers emoji
 DATADIR ?= $(PREFIX)/share
 # Where `make install-skills' puts the agent skills under skills/: the
 # per-user skills directory Claude Code (and anything reading the same

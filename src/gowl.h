@@ -86,6 +86,7 @@
 #include "stickers/gowl-sticker-manifest.h"
 #include "stickers/gowl-sticker.h"
 #include "stickers/gowl-sticker-store.h"
+#include "emoji/gowl-emoji.h"
 
 /* Hotkeys (the API the hotkey module and its extenders share) */
 #include "hotkey/gowl-hotkey.h"

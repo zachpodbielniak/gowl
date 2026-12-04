@@ -752,7 +752,8 @@ another.
 | =screenshot=     | Capture an output, a window or a dragged selection    |
 | =osd=            | Centred level overlay for volume, brightness and mic  |
 | =clipboard=      | History of everything that has been on the clipboard  |
-| =stickers=       | Paste a sticker from the library into the focused window, or copy it, by rules ([[file:stickers.org][Stickers]]) |
+| =stickers=       | Paste a sticker from the library into the focused window, or copy it, by rules ([[file:stickers.org][Stickers]]); opt-in standalone, loaded by cmacs |
+| =emoji=          | Type an emoji (or your own kaomoji) into the focused window through gabbrev, or copy it ([[file:emoji.org][Emoji]]); opt-in standalone, loaded by cmacs |
 | =recording=      | Record an output, a window or a region                |
 | =wallpaper=      | Desktop wallpaper, per tag and per output             |
 | =roundcorners=   | Rounded window corners drawn through the decorator    |

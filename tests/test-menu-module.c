@@ -1092,14 +1092,14 @@ cursor_sticker_name(Fixture *f)
 	return g_strdup(gowl_sticker_get_name(sticker));
 }
 
-/* Opens the `:' search on the whole library and returns its columns. */
+/* Opens the `;' search on the whole library and returns its columns. */
 static gint
 open_sticker_grid(Fixture *f)
 {
 	MenuState st = { 0 };
 	gint cols;
 
-	g_free(run(f, "menu-filter", ":"));
+	g_free(run(f, "menu-filter", ";"));
 	read_state(f, &st);
 	g_assert_true(st.grid);
 	g_assert_cmpint(st.cursor, ==, 0);
@@ -1265,7 +1265,38 @@ test_sticker_typing_still_filters(Fixture *f, gconstpointer data)
 	g_assert_cmpstr(name, ==, "Grumpy");
 
 	/* Nothing matching is a sentence, not an empty grid. */
-	g_free(run(f, "menu-filter", ":zzzzqq"));
+	g_free(run(f, "menu-filter", ";zzzzqq"));
+	read_state(f, &st);
+	g_assert_false(st.grid);
+	menu_state_clear(&st);
+}
+
+/* `:' is the emoji search: a grid of glyphs, smaller cells than a
+ * sticker grid so more fit across, and the cursor's emoji in
+ * menu-state.  A miss is a sentence, not a grid. */
+static void
+test_emoji_search_is_a_grid(Fixture *f, gconstpointer data)
+{
+	MenuState st = { 0 };
+	gint emoji_cols;
+
+	(void)data;
+	if (f->comp == NULL)
+		return;
+	g_free(run(f, "menu-filter", ":fire"));
+	read_state(f, &st);
+	g_assert_true(st.grid);
+	g_assert_cmpstr(st.what, ==, "\360\237\224\245");
+	emoji_cols = st.cols;
+	menu_state_clear(&st);
+
+	g_free(run(f, "menu-filter", ";"));
+	read_state(f, &st);
+	g_assert_true(st.grid);
+	g_assert_cmpint(emoji_cols, >, st.cols);
+	menu_state_clear(&st);
+
+	g_free(run(f, "menu-filter", ":qqqzzzxxx"));
 	read_state(f, &st);
 	g_assert_false(st.grid);
 	menu_state_clear(&st);
@@ -1408,6 +1439,8 @@ main(int argc, char *argv[])
 	    test_sticker_typing_still_filters);
 	ADD("/menu-module/sticker-grid/provider-rows-are-a-grid",
 	    test_sticker_provider_rows_are_a_grid);
+	ADD("/menu-module/emoji-grid/search-is-a-grid",
+	    test_emoji_search_is_a_grid);
 
 #undef ADD
 

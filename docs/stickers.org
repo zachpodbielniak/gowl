@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: gowl modules
 #+created: 2026-12-04T01:45:00-05:00
-#+updated: 2026-12-04T01:45:00-05:00
-#+version: 1.0.0
+#+updated: 2026-12-04T09:30:00-05:00
+#+version: 1.1.0
 
 * Stickers
 :PROPERTIES:
@@ -14,7 +14,7 @@
 :PROPERTIES:
 :CUSTOM_ID: stickers-overview
 :END:
-gowl keeps a library of stickers and puts one into whatever window you are in: press Super+space, type =:= and part of a name (=:objection=), press Return.  The sticker is pasted into the window that had focus -- or, in a terminal or any application you name, only copied, so you paste it yourself.
+gowl keeps a library of stickers and puts one into whatever window you are in: press Super+space, type =;= and part of a name (=;objection=), press Return.  The sticker is pasted into the window that had focus -- or, in a terminal or any application you name, only copied, so you paste it yourself.
 
 The library is compatible with *libresticker*, an AGPL Android sticker keyboard: its packs import as they are, and packs you make here export in the three shapes the app (and Matrix clients) read.  Nothing is bundled with gowl; you download packs and import them.
 
@@ -24,11 +24,34 @@ Four pieces share one library:
 |-------+------------+-------|
 | the store | collections, packs, search, usage counts, thumbnails | libgowl, =src/stickers/= |
 | the =stickers= module | paste or copy into the focused window, by rules | =modules/stickers/= |
-| the menu | Super+space → Stickers, and =:name= search | =src/menu/=, =data/menu.yaml= |
+| the menu | Super+space → Stickers, and =;name= search | =src/menu/=, =data/menu.yaml= |
 | =gowl-sticker= | import, export, make and edit, from a shell | =tools/gowl-sticker/= |
 | =gowl-sticker-manager= | the same in a GTK4 window | =apps/sticker-manager/= |
 
 Under cmacs there is also =M-x cmacs-stickers= (the manager as a buffer) and Elisp control of the paste rules; see the cmacs manual's /Stickers/ chapter.
+
+Emoji are their sibling: =:= in the same menu searches every Unicode emoji and your own kaomoji, typed into the window you are in.  See [[file:emoji.org][Emoji]].
+
+** Enabling it
+:PROPERTIES:
+:CUSTOM_ID: stickers-enabling
+:END:
+| Session | The =stickers= module | Turn it on / off |
+|---------+-----------------------+------------------|
+| =cmacs --gowl= | *loaded by default* | =(setopt cmacs-gowl-stickers-enabled nil)= switches it off |
+| standalone =gowl= | *opt-in*: off until your config says so | =modules.stickers.enabled: true= |
+
+Standalone, add this to =~/.config/gowl/gowl.yaml= (the shipped =data/default-config.yaml= has the block, commented, switched off).  The paste goes through gabbrev, so enable that too:
+
+#+begin_src yaml
+modules:
+  stickers:
+    enabled: true
+  gabbrev:
+    enabled: true
+#+end_src
+
+Check it took: =gowl-msg sticker-status= answers =OK {...}=.  Without the module the library still loads -- =gowl-sticker= works, and the menu lists packs -- but =;= in the menu shows one line, /Stickers are off/, naming the key to set, followed by the ordinary search results; and the Stickers entry is hidden.
 
 ** Concepts
 :PROPERTIES:
@@ -108,7 +131,7 @@ You may edit the library by hand: drop a pack folder in, edit a =pack.json=, del
 :CUSTOM_ID: stickers-using
 :END:
 - *Super+space → Stickers* :: /Recent/, /Favourites/ and /All stickers/, shown as a grid of thumbnails (below); Return pastes.  /Manage stickers/ opens the manager (=M-x cmacs-stickers= under cmacs, =gowl-sticker-manager= otherwise); /Make a sticker from a screen region/ (cmacs) captures a region into a pack.
-- *Type =:= in the menu* :: the sticker search.  Every word must match a name, tag, mood, pack or collection; names count most, then tags; stickers you use often and favourites rank higher.  =:= alone lists favourites and recent stickers.  Under cmacs, Super+semicolon opens the menu with the =:= already typed.
+- *Type =;= in the menu* :: the sticker search.  Every word must match a name, tag, mood, pack or collection; names count most, then tags; stickers you use often and favourites rank higher.  =;= alone lists favourites and recent stickers.  Under cmacs, Super+semicolon opens the menu with the =;= already typed.  (=:= is the [[file:emoji.org][emoji]] search; stickers had it before emoji came, until gowl 0.7.)
 - *A pack of its own in the menu* :: a =menu.yaml= entry with =provider: "stickers:COLLECTION/PACK"= (or =stickers:COLLECTION=, =stickers:recent=, =stickers:favorites=).
 
 #+begin_src yaml
@@ -124,7 +147,7 @@ menu:
 :PROPERTIES:
 :CUSTOM_ID: stickers-grid
 :END:
-When every row on the card is a sticker --- the =:= search, or a list made by a =stickers*= provider --- the card draws them as a grid of thumbnails, each with its name under it, instead of one per line.  A list that mixes a sticker with anything else (the root's recent choices, or the /No sticker matches/ line) stays a list: a grid with a sentence in one cell says nothing.
+When every row on the card is a sticker --- the =;= search, or a list made by a =stickers*= provider --- the card draws them as a grid of thumbnails, each with its name under it, instead of one per line.  A list that mixes a sticker with anything else (the root's recent choices, or the /No sticker matches/ line) stays a list: a grid with a sentence in one cell says nothing.
 
 - *Size.*  Each thumbnail is =sticker-size= logical pixels square (=modules.menu.sticker-size=, default =96=, 32--256), loaded at that size times the output's scale so it is sharp on a HiDPI screen.  As many fit across as the card's width allows (four on the default card); the cells share out the rest so the grid fills it.  Make the card wider with =modules.menu.width= for more columns.
 - *Keys.*  The arrows move in two dimensions, and so do Ctrl+h/j/k/l (Ctrl+p/n as up/down).  Left and Right walk in reading order --- Right off the end of a line is the start of the next --- and stop at the first and last sticker; Up and Down keep the column, stop at the top and bottom lines rather than wrapping, and Down into a shorter last line lands on its last sticker.  Tab and Shift+Tab are Right and Left; Page Up and Page Down move a card's height of lines; Home and End go to the first and last sticker.  Return pastes the sticker under the cursor (=sticker-paste ID=), Alt+1..9 pastes the Nth outright, typing still narrows the search, Backspace on an empty search goes up a level, and Escape clears and then closes.  Left and Ctrl+h do not go up a level here as they do on a list: a grid needs its horizontal axis.
@@ -141,7 +164,7 @@ env -i HOME=$HOME PATH=/usr/bin XDG_RUNTIME_DIR=$rd \
     WLR_BACKENDS=headless WLR_RENDERER=gles2 GOWL_DISABLE_SYSTEMD=1 \
     GOWL_OUTPUT_SIZE=1600x1000 GOWL_STICKER_DIR=$HOME/scratch/stickers \
     build/release/gowl --no-c-config --config grid.yaml &   # menu: and stickers: enabled
-GOWL_SOCKET=$rd/gowl.sock build/release/gowl-msg menu-filter :cat
+GOWL_SOCKET=$rd/gowl.sock build/release/gowl-msg menu-filter ';cat'
 XDG_RUNTIME_DIR=$rd WAYLAND_DISPLAY=wayland-0 grim grid.png
 #+end_src
 
@@ -258,7 +281,7 @@ An image already in the pack (same SHA-256) is refused.  A sticker's file keeps 
 | =import [--name NAME] ZIP...= | each zip becomes a new collection |
 | =export --format pack\vert{}export\vert{}matrix [-o OUT] TARGET...= | zips libresticker or Matrix import; TARGET is =COLLECTION=, =COLLECTION/PACK= or =all= |
 | =list [TARGET]= | collections; a collection's packs; a pack's stickers |
-| =search [QUERY]= | as the menu's =:= search |
+| =search [QUERY]= | as the menu's =;= search |
 | =new-collection NAME [--description TEXT]= | an empty collection |
 | =new-pack [--collection ID] [--author NAME] NAME= | an empty pack (in =mine= by default) |
 | =add [--collection ID] --pack ID [--name N] [--tags a,b] [--no-scale] FILE...\vert{}--from-clipboard= | images into a pack |
@@ -309,7 +332,7 @@ The module answers text commands on gowl's socket (=gowl-msg=, a =ipc_command= k
 
 Events (=gowl-msg -s=): =EVENT stickers pasted ID=, =copied ID REASON=, =insert-emacs ID=, =failed ID REASON=.
 
-The menu module also takes =menu-filter TEXT=: open the card with TEXT typed, as if it had been -- =menu-filter := is the sticker search, ready for a name; bind it to a key for a sticker key of your own.  =menu-state= says what the card shows: =OK open grid COLS CURSOR STICKER-ID= while it is a sticker grid (see [[#stickers-grid][the thumbnail grid]]).
+The menu module also takes =menu-filter TEXT=: open the card with TEXT typed, as if it had been -- =menu-filter ;= is the sticker search (and =menu-filter := the emoji search), ready for a name; bind it to a key for a sticker key of your own.  =menu-state= says what the card shows: =OK open grid COLS CURSOR STICKER-ID= while it is a sticker grid (see [[#stickers-grid][the thumbnail grid]]).
 
 gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] PATH= (see [[file:gabbrev.org][gabbrev]]).
 
@@ -317,7 +340,8 @@ gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--cho
 :PROPERTIES:
 :CUSTOM_ID: stickers-troubleshooting
 :END:
-- *Nothing happens on Return* :: is the module loaded?  =gowl-msg sticker-status= answers =ERROR= or nothing without it; add =modules.stickers.enabled: true= (cmacs loads it by default).
+- *Nothing happens on Return* :: is the module loaded?  =gowl-msg sticker-status= answers =ERROR= or nothing without it; add =modules.stickers.enabled: true= (cmacs loads it by default).  See [[#stickers-enabling][Enabling it]].
+- *=;= shows "Stickers are off"* :: the same: standalone gowl has the module off until the config turns it on.
 - *It copies instead of pasting* :: =gowl-msg sticker-rule-test APP_ID= names the rule.  The toast says why too.
 - *It pastes nothing into an application* :: some take only one image type: the PNG twin covers most; =wl-paste -l= right after a copy shows what was offered.
 - *A pack is missing* :: =gowl-sticker doctor= lists packs that did not load and why.

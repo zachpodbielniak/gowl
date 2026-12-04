@@ -628,7 +628,7 @@ Replace one by giving its trigger again; drop them all with =builtin: false=.
 | =gabbrev-add [--name NAME] YAML=          | add matches; one line, so flow YAML or JSON                  |
 | =gabbrev-remove NAME=, =gabbrev-clear=    | drop runtime sources                                         |
 | =gabbrev-expand ID=                       | type a match into the focused window, as if triggered        |
-| =gabbrev-insert TEXT=                     | type TEXT (keys or paste, by the backend)                    |
+| =gabbrev-insert TEXT=                     | type TEXT (keys or paste, by the backend); what the emoji module inserts with ([[file:emoji.org][Emoji]]) |
 | =gabbrev-insert-image [--no-restore] [--chord C] [--png P] PATH= | paste the image at PATH into the focused window: its own type, the PNG at P when given, and its file URI; what the stickers module pastes with |
 | =gabbrev-search=                          | the expand key: expand the trigger just typed (word rules waived); else pick a match, starting from the word being typed, which the pick replaces |
 | =gabbrev-search-all=                      | pick from every match and type it                            |

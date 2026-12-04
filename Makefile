@@ -177,6 +177,7 @@ LIB_SRCS := \
 	src/stickers/gowl-sticker-manifest.c \
 	src/stickers/gowl-sticker.c \
 	src/stickers/gowl-sticker-store.c \
+	src/emoji/gowl-emoji.c \
 	src/hotkey/gowl-hotkey.c \
 	src/hotkey/gowl-hotkey-spec.c \
 	src/core/gowl-decor.c \
@@ -262,6 +263,7 @@ LIB_HDRS := \
 	src/stickers/gowl-sticker-manifest.h \
 	src/stickers/gowl-sticker.h \
 	src/stickers/gowl-sticker-store.h \
+	src/emoji/gowl-emoji.h \
 	src/hotkey/gowl-hotkey.h \
 	src/config/gowl-config.h \
 	src/config/gowl-config-compiler.h \
@@ -461,6 +463,19 @@ $(OUTDIR)/gowl-sticker: tools/gowl-sticker/gowl-sticker.c \
 		echo "skipping gowl-sticker: libarchive-devel is not installed"; \
 	fi
 all: gowl-sticker
+
+# gowl-emoji: find emoji (search, groups, recents shared with the menu
+# and cmacs) and insert one through the emoji module.  Links libgowl
+# only, so it is always built.
+.PHONY: gowl-emoji
+gowl-emoji: $(OUTDIR)/gowl-emoji
+
+$(OUTDIR)/gowl-emoji: tools/gowl-emoji/gowl-emoji.c \
+                      $(wildcard src/emoji/*.h) \
+                      $(OUTDIR)/$(LIB_SHARED_FULL) | $(OUTDIR)
+	$(MAKE) -C tools/gowl-emoji OUTDIR=$(abspath $(OUTDIR)) \
+		SRCDIR=$(abspath src) YAMLGLIB_DIR=$(abspath $(YAMLGLIB_DIR))
+all: gowl-emoji
 
 # gowl-sticker-manager: the GTK4 window over the sticker library, for a
 # session without cmacs.  Built when gtk4, libadwaita and libarchive are
@@ -771,6 +786,14 @@ install-debug-session: $(OUTDIR)/gowl
 	@echo "Installed: $(DESTDIR)$(DATADIR)/wayland-sessions/gowl-debug.desktop"
 	@echo "  Exec: $(CURDIR)/build/debug/gowl --debug"
 
+# emoji-data: regenerate the compiled-in emoji table
+# (src/emoji/gowl-emoji-data.inc) from the vendored Unicode files under
+# data/emoji.  The output is checked in; tests/test-emoji-data.sh fails
+# when it no longer matches its inputs.
+.PHONY: emoji-data
+emoji-data:
+	tools/gowl-emoji-gen.sh
+
 # Help target
 .PHONY: help
 help:
@@ -782,6 +805,7 @@ help:
 	@echo "  gowl-bin     - Build the gowl executable"
 	@echo "  bar          - Build the gowlbar status bar"
 	@echo "  gir          - Generate GObject Introspection data"
+	@echo "  emoji-data   - Regenerate the emoji table from data/emoji"
 	@echo "  modules      - Build all modules"
 	@echo "  test         - Build and run the test suite"
 	@echo "  install      - Install to PREFIX ($(PREFIX))"
@@ -871,6 +895,8 @@ $(OBJDIR)/tests/test-stickers-archive.o: tools/gowl-sticker/sticker-archive.c to
 $(OUTDIR)/test-stickers-archive: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs libarchive json-glib-1.0)
 $(OUTDIR)/test-stickers-module: $(OUTDIR)/modules/stickers.so
 $(OBJDIR)/tests/test-stickers-module.o: TEST_CFLAGS += -DGOWL_TEST_STICKERS_MODULE='"$(abspath $(OUTDIR)/modules/stickers.so)"'
+$(OUTDIR)/test-emoji-module: $(OUTDIR)/modules/emoji.so
+$(OBJDIR)/tests/test-emoji-module.o: TEST_CFLAGS += -DGOWL_TEST_EMOJI_MODULE='"$(abspath $(OUTDIR)/modules/emoji.so)"'
 
 # Per-device input remapping against the real module in a headless
 # compositor: software keyboards and pointers plugged into the backend,

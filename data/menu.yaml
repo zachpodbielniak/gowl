@@ -389,15 +389,15 @@ menu:
   # The sticker library ($XDG_DATA_HOME/gowl/stickers; docs/stickers.org).
   # Return on a sticker pastes it into the window you were in -- or
   # copies it, in a terminal or anything the stickers module's rules
-  # name.  Faster than browsing: type `:' and a name, tag or mood
-  # anywhere in the menu (`:objection').  A pack of your own can have an
+  # name.  Faster than browsing: type `;' and a name, tag or mood
+  # anywhere in the menu (`;objection').  A pack of your own can have an
   # entry of its own: `provider: "stickers:COLLECTION/PACK"'.
   - id: stickers
     icon: "󰋩"
     label: Stickers
     title: Stickers
-    desc: paste a sticker -- or type `:' and a name
-    aliases: [sticker, emoji, emote, gif, meme]
+    desc: paste a sticker -- or type `;' and a name
+    aliases: [sticker, emote, gif, meme]
     when: {module: stickers}
     items:
       - id: recent
@@ -436,6 +436,49 @@ menu:
         desc: collections, packs, import, make your own
         spawn: "gowl-sticker-manager"
         when: {embedder: false}
+
+  # ── Emoji ───────────────────────────────────────────────────────
+  # Every Unicode emoji (docs/emoji.org), plus your own entries from
+  # ~/.config/gowl/emoji.yaml (kaomoji, symbols).  Return types it into
+  # the window you were in -- terminals too, it is text.  Faster than
+  # browsing: type `:' and a name or keyword anywhere in the menu
+  # (`:fire', `:thumbs up'); `:' alone shows the ones you used last,
+  # shared with cmacs and gowl-emoji.
+  - id: emoji
+    icon: "󰞅"
+    label: Emoji
+    title: Emoji
+    desc: insert an emoji -- or type `:' and a name
+    aliases: [emoji, emoticon, smiley, kaomoji, symbol]
+    when: {module: emoji}
+    items:
+      - id: recent
+        icon: "󰋚"
+        label: Recent
+        desc: the emoji you used last
+        provider: "emoji:recent"
+        private: true
+      - id: favorites
+        icon: "󰓎"
+        label: Favourites
+        desc: marked with gowl-emoji fav or in cmacs
+        provider: "emoji:favorites"
+        private: true
+      - {id: smileys, icon: "😀", label: "Smileys & Emotion", provider: "emoji:smileys", private: true}
+      - {id: people, icon: "👋", label: "People & Body", provider: "emoji:people", private: true}
+      - {id: animals, icon: "🐱", label: "Animals & Nature", provider: "emoji:animals", private: true}
+      - {id: food, icon: "🍕", label: "Food & Drink", provider: "emoji:food", private: true}
+      - {id: travel, icon: "🚀", label: "Travel & Places", provider: "emoji:travel", private: true}
+      - {id: activities, icon: "⚽", label: "Activities", provider: "emoji:activities", private: true}
+      - {id: objects, icon: "💡", label: "Objects", provider: "emoji:objects", private: true}
+      - {id: symbols, icon: "❤️", label: "Symbols", provider: "emoji:symbols", private: true}
+      - {id: flags, icon: "🏁", label: "Flags", provider: "emoji:flags", private: true}
+      - id: custom
+        icon: "󰏫"
+        label: Your own
+        desc: entries from ~/.config/gowl/emoji.yaml
+        provider: "emoji:custom"
+        private: true
 
   # ── The machine around the compositor ───────────────────────────
   - id: display

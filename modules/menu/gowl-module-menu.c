@@ -47,10 +47,12 @@
  * so a keybind, `gowl menu ...' and cmacs all reach it the same way and
  * none of them has to know this module exists.
  *
- * STICKERS ARE A GRID.  When every row is a sticker (the `:' search, a
- * `stickers*' provider) the rows are drawn as thumbnails, several to a
- * line, on barkit canvases, and the arrows move in two dimensions; see
- * menu_grid_update().  `menu-state' says which the card is showing.
+ * STICKERS AND EMOJI ARE A GRID.  When every row is a sticker (the `;'
+ * search, a `stickers*' provider) or an emoji (the `:' search, an
+ * `emoji*' provider) the rows are drawn as pictures -- thumbnails, or
+ * the glyph itself -- several to a line, on barkit canvases, and the
+ * arrows move in two dimensions; see menu_grid_update().  `menu-state'
+ * says which the card is showing.
  *
  * THE KEYBOARD, once it is up: type to search the whole tree, arrows
  * and Page Up/Down to move, Return or Right to choose, Backspace or
@@ -114,6 +116,9 @@
  * enough to tell two reaction faces apart, small enough for five or six
  * across a card of the usual width. */
 #define MENU_GRID_THUMB (96)
+/* An emoji glyph's cell when menu.emoji-size says nothing: smaller than
+ * a sticker, since a grid of emoji is for scanning many at once. */
+#define MENU_GRID_EMOJI (56)
 
 /* The space round a thumbnail inside its cell: the cursor ring and the
  * hover wash are drawn in it, so the picture is never under either. */
@@ -185,9 +190,9 @@ struct _GowlModuleMenu {
 	guint            n_special;         /* rows made from the typed text */
 
 	/*
-	 * THE STICKER GRID.  When every row on the card is a sticker (the
-	 * `:' search, or a `stickers*' provider) the list is drawn as
-	 * thumbnails, @grid_cols across, one barkit canvas per line of
+	 * THE GRID.  When every row on the card is a sticker (the `;'
+	 * search, or a `stickers*' provider) or an emoji (the `:' search,
+	 * an `emoji*' provider) the list is drawn as pictures, @grid_cols across, one barkit canvas per line of
 	 * them -- so scrolling, clipping and hit rectangles stay barkit's.
 	 * A line's canvas stands for its FIRST row in @item_rows, and every
 	 * row of the line maps to that canvas in @row_items, so the
@@ -201,6 +206,8 @@ struct _GowlModuleMenu {
 	gint             grid_cell_h;
 	gint             grid_thumb;        /* logical px, menu.sticker-size */
 	gint             grid_px;           /* device px they are loaded at */
+	gint             grid_emoji;        /* logical px of a glyph, menu.emoji-size */
+	gboolean         grid_all_emoji;    /* every cell a glyph: smaller cells */
 
 	/* The entrance: a fade and a short rise, on the compositor's loop. */
 	struct wl_event_source *anim_timer;
@@ -311,6 +318,8 @@ menu_read_style(GowlModuleMenu *self)
 	self->recent_max  = CLAMP(config_int(cfg, "recent", 5), 0, 20);
 	self->grid_thumb  = CLAMP(config_int(cfg, "sticker-size",
 	                                     MENU_GRID_THUMB), 32, 256);
+	self->grid_emoji  = CLAMP(config_int(cfg, "emoji-size",
+	                                     MENU_GRID_EMOJI), 24, 256);
 
 	/*
 	 * Icons are loaded ONCE at a fixed size and scaled to fit the row,
@@ -628,11 +637,44 @@ menu_grid_label_h(GowlModuleMenu *self)
 }
 
 /*
+ * How many characters @text shows, not counting what only joins or
+ * modifies them (ZWJ, variation selectors, the keycap mark, skin tones,
+ * tag characters).  A family of four is 4; a shrug kaomoji is 9.
+ */
+static guint
+menu_glyphs_in(const gchar *text)
+{
+	const gchar *p;
+	guint n = 0;
+
+	for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+		gunichar c = g_utf8_get_char(p);
+
+		if (c == 0x200D || c == 0xFE0E || c == 0xFE0F || c == 0x20E3
+		    || (c >= 0x1F3FB && c <= 0x1F3FF)
+		    || (c >= 0xE0020 && c <= 0xE007F))
+			continue;
+		n++;
+	}
+	return n;
+}
+
+/* The side of a cell's picture: a sticker's thumbnail size, or the
+ * smaller glyph size when every cell is an emoji. */
+static gint
+menu_grid_side(GowlModuleMenu *self)
+{
+	if (self->grid_all_emoji)
+		return self->grid_emoji > 0 ? self->grid_emoji : MENU_GRID_EMOJI;
+	return self->grid_thumb > 0 ? self->grid_thumb : MENU_GRID_THUMB;
+}
+
+/*
  * Grid or list, and how many across.
  *
- * A grid only when EVERY row is a sticker.  One that is not -- the
- * `No sticker matches' line, or the root's recent choices mixing a
- * sticker with an application -- is text, and a thumbnail grid with a
+ * A grid only when EVERY row is a sticker or an emoji.  One that is
+ * not -- the `No sticker matches' line, or the root's recent choices
+ * mixing a sticker with an application -- is text, and a grid with a
  * hole where a sentence should be says nothing.  Choose mode is never a
  * grid: its lines are a stranger's.
  *
@@ -648,18 +690,26 @@ menu_grid_update(GowlModuleMenu *self)
 
 	self->grid = FALSE;
 	self->grid_cols = 1;
+	self->grid_all_emoji = FALSE;
 	if (self->choose_items != NULL || self->rows == NULL
 	    || self->rows->len == 0)
 		return;
+	self->grid_all_emoji = TRUE;
 	for (i = 0; i < self->rows->len; i++) {
 		const GowlMenuRow *row = g_ptr_array_index(self->rows, i);
 
-		if (row->sticker == NULL || row->disabled)
+		if ((row->sticker == NULL && row->emoji == NULL) || row->disabled) {
+			self->grid_all_emoji = FALSE;
 			return;
+		}
+		/* Small cells only for real emoji: a kaomoji (several
+		 * characters) needs a sticker-sized cell to be legible. */
+		if (row->emoji == NULL || menu_glyphs_in(row->emoji) > 4)
+			self->grid_all_emoji = FALSE;
 	}
 	self->grid = TRUE;
 
-	thumb = self->grid_thumb > 0 ? self->grid_thumb : MENU_GRID_THUMB;
+	thumb = menu_grid_side(self);
 	inner_w = menu_card_width(self) - 2 * gowl_bar_theme_metric(
 		self->theme, GOWL_BAR_METRIC_PAD_X);
 	cell_min = thumb + 2 * MENU_GRID_PAD;
@@ -1085,7 +1135,8 @@ row_is_special(const GowlMenuRow *row)
 	       && (g_str_has_prefix(row->route, "calc:")
 	           || g_str_has_prefix(row->route, "run:")
 	           || g_str_has_prefix(row->route, "open:")
-	           || g_str_has_prefix(row->route, "sticker:"));
+	           || g_str_has_prefix(row->route, "sticker:")
+	           || g_str_has_prefix(row->route, "emoji:"));
 }
 
 /* One panel item appended, and which row (or none) it stands for. */
@@ -1300,7 +1351,53 @@ menu_thumb_for(GowlModuleMenu *self, const GowlMenuRow *row)
 }
 
 /*
- * One line of the sticker grid: barkit's canvas painter.
+ * menu_grid_draw_glyph:
+ *
+ * An emoji (or your own entry's text) drawn as the picture of its cell,
+ * centred in the @side square at @tx, @ty.  Pango picks the colour
+ * emoji font through fontconfig; a colour glyph ignores the source
+ * colour, a kaomoji takes the theme's text colour.  Text wider than the
+ * cell -- a kaomoji -- is drawn smaller until it fits, then ellipsized.
+ */
+static void
+menu_grid_draw_glyph(GowlModuleMenu *self, cairo_t *cr, const gchar *text,
+                     gint tx, gint ty, gint side, gint cell_w)
+{
+	PangoLayout *layout;
+	PangoFontDescription *fd;
+	PangoRectangle ink, logical;
+	gint size, avail;
+
+	layout = pango_cairo_create_layout(cr);
+	fd = pango_font_description_from_string("sans");
+	avail = MAX(8, cell_w - 2 * MENU_GRID_PAD);
+	size = side * 3 / 4;
+	pango_layout_set_text(layout, text, -1);
+	for (;;) {
+		pango_font_description_set_absolute_size(fd,
+			(gdouble)size * PANGO_SCALE);
+		pango_layout_set_font_description(layout, fd);
+		pango_layout_get_pixel_extents(layout, &ink, &logical);
+		if (logical.width <= avail || size <= side / 6)
+			break;
+		size = size * 4 / 5;
+	}
+	if (logical.width > avail) {
+		pango_layout_set_width(layout, avail * PANGO_SCALE);
+		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+		pango_layout_get_pixel_extents(layout, &ink, &logical);
+	}
+	gowl_bar_theme_cairo_set(self->theme, cr, GOWL_BAR_COLOR_TEXT);
+	cairo_move_to(cr,
+		tx + (side - logical.width) / 2.0,
+		ty + (side - logical.height) / 2.0);
+	pango_cairo_show_layout(cr, layout);
+	pango_font_description_free(fd);
+	g_object_unref(layout);
+}
+
+/*
+ * One line of the grid: barkit's canvas painter.
  *
  * The cell under the keyboard cursor gets the surface wash and an
  * accent ring, the one under the pointer the wash alone -- the same two
@@ -1323,7 +1420,7 @@ menu_grid_draw(gpointer data, gint item_index, GowlBarPanelItem *item,
 	n = (gint)self->rows->len;
 	cell_w = MAX(1, width / cols);
 	self->grid_cell_w = cell_w;
-	thumb = self->grid_thumb > 0 ? self->grid_thumb : MENU_GRID_THUMB;
+	thumb = menu_grid_side(self);
 	radius = MAX(4, gowl_bar_theme_metric(self->theme,
 	                                      GOWL_BAR_METRIC_RADIUS) - 2);
 
@@ -1356,9 +1453,12 @@ menu_grid_draw(gpointer data, gint item_index, GowlBarPanelItem *item,
 		}
 
 		/* The picture, loaded at device pixels and drawn at its
-		 * logical size. */
-		img = menu_thumb_for(self, row);
-		if (img != NULL && cairo_image_surface_get_width(img) > 0) {
+		 * logical size -- or, for an emoji, the glyph itself. */
+		img = row->emoji != NULL ? NULL : menu_thumb_for(self, row);
+		if (row->emoji != NULL) {
+			menu_grid_draw_glyph(self, cr, row->emoji, tx, ty, thumb,
+			                     cell_w);
+		} else if (img != NULL && cairo_image_surface_get_width(img) > 0) {
 			gdouble f = (gdouble)thumb
 			            / (gdouble)cairo_image_surface_get_width(img);
 
@@ -1541,7 +1641,8 @@ menu_draw_header(GowlModuleMenu *self, cairo_t *cr, gint x, gint y,
 			? "Search apps and programs on $PATH  \xc2\xb7  = sum  "
 			  "\xc2\xb7  ! run"
 			: "Type to search  \xc2\xb7  = sum  \xc2\xb7  ! run  "
-			  "\xc2\xb7  : sticker  \xc2\xb7  a URL or a path", -1);
+			  "\xc2\xb7  : emoji  \xc2\xb7  ; sticker  \xc2\xb7  "
+			  "a URL or a path", -1);
 		gowl_bar_theme_cairo_set(self->theme, cr, GOWL_BAR_COLOR_MUTED);
 	}
 	pango_layout_set_width(layout,
@@ -2537,8 +2638,9 @@ menu_handle_command(GowlIpcHandler *handler, const gchar *command,
 	}
 	/*
 	 * menu-filter TEXT: open the card with TEXT already typed, as if it
-	 * had been -- `menu-filter :' is the sticker search, ready for a
-	 * name.  A key bound to it gives the stickers a key of their own,
+	 * had been -- `menu-filter :' is the emoji search and `menu-filter ;'
+	 * the sticker search, each ready for a name.  A key bound to one
+	 * gives emoji or stickers a key of their own,
 	 * and a script or a test can drive the search without a keyboard.
 	 */
 	if (g_strcmp0(command, "menu-filter") == 0) {
@@ -2641,7 +2743,8 @@ menu_handle_command(GowlIpcHandler *handler, const gchar *command,
 			self->grid ? "grid" : "list",
 			self->grid ? self->grid_cols : 1, self->cursor,
 			row == NULL ? "-"
-			: self->grid ? row->sticker
+			: self->grid ? (row->sticker != NULL ? row->sticker
+			                                    : row->emoji)
 			: row->route != NULL ? row->route : "-");
 	}
 	if (g_strcmp0(command, "menu-list") == 0)
@@ -2895,6 +2998,7 @@ gowl_module_menu_init(GowlModuleMenu *self)
 	self->requests = g_async_queue_new_full(g_free);
 	self->results  = g_async_queue_new_full(menu_icon_free);
 	self->grid_thumb = MENU_GRID_THUMB;
+	self->grid_emoji = MENU_GRID_EMOJI;
 	self->route    = g_strdup("root");
 	self->icon_px  = 24;
 	self->wake_fd  = -1;

@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+#
+# gowl-emoji-gen.sh -- generate gowl's compiled-in emoji table
+#
+# Copyright (C) 2026 Zach Podbielniak
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Reads the two vendored Unicode files under data/emoji/:
+#
+#   emoji-test.txt              every RGI emoji in keyboard order, with
+#                               its group, subgroup and name (UTS #51)
+#   cldr-annotations-en.xml     CLDR's English keywords per emoji
+#
+# and writes src/emoji/gowl-emoji-data.inc, a C fragment that
+# src/emoji/gowl-emoji.c includes.  Only fully-qualified sequences are
+# kept.  A skin-toned variant keeps its own row (so a tone preference
+# can pick it) and names its untoned base by index; it carries no
+# keywords, because search never shows a toned row directly.
+#
+# Bytes outside printable ASCII are written as octal escapes, so the
+# generated file is pure ASCII and no hex escape can swallow the
+# character after it.
+#
+# The output is checked in; `make emoji-data' regenerates it and
+# tests/test-emoji-data.sh fails when it no longer matches its inputs.
+
+set -euo pipefail
+
+usage () {
+	cat <<'EOF'
+gowl-emoji-gen.sh -- generate gowl's compiled-in emoji table
+
+Usage:
+  gowl-emoji-gen.sh [--check] [EMOJI_TEST CLDR_XML OUTPUT]
+
+Options:
+  --check     do not write; exit 1 when OUTPUT differs from what the
+              inputs would generate
+  -h, --help  show this help
+  --license   show the license
+
+Defaults (from the gowl source root):
+  data/emoji/emoji-test.txt data/emoji/cldr-annotations-en.xml
+  src/emoji/gowl-emoji-data.inc
+
+Examples:
+  tools/gowl-emoji-gen.sh
+  tools/gowl-emoji-gen.sh --check
+  make emoji-data
+EOF
+}
+
+check=0
+args=()
+while [[ $# -gt 0 ]]
+do
+	case "${1}" in
+		-h|--help)
+			usage
+			exit 0
+			;;
+		--license)
+			echo 'AGPL-3.0-or-later: https://www.gnu.org/licenses/agpl-3.0.html'
+			exit 0
+			;;
+		--check)
+			check=1
+			;;
+		*)
+			args+=("${1}")
+			;;
+	esac
+	shift
+done
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
+emoji_test="${args[0]:-${root}/data/emoji/emoji-test.txt}"
+cldr_xml="${args[1]:-${root}/data/emoji/cldr-annotations-en.xml}"
+output="${args[2]:-${root}/src/emoji/gowl-emoji-data.inc}"
+
+for f in "${emoji_test}" "${cldr_xml}"
+do
+	if [[ ! -r "${f}" ]]
+	then
+		echo "gowl-emoji-gen: cannot read ${f}" >&2
+		exit 1
+	fi
+done
+
+tmp="$(mktemp)"
+trap 'rm -f -- "${tmp}"' EXIT
+
+# One awk pass per file, in byte mode: LC_ALL=C makes every string
+# function count bytes, which is what the escaping needs.
+LC_ALL=C awk -v version_src="${emoji_test}" '
+# C string literal of S: printable ASCII as is (bar " and \), every
+# other byte as a three-digit octal escape.
+function cstr(s,    out, i, c, n) {
+	out = ""
+	n = length(s)
+	for (i = 1; i <= n; i++) {
+		c = substr(s, i, 1)
+		if (c == "\"" || c == "\\")
+			out = out "\\" c
+		else if (ORD[c] >= 32 && ORD[c] < 127)
+			out = out c
+		else
+			out = out sprintf("\\%03o", ORD[c])
+	}
+	return "\"" out "\""
+}
+# Remove U+FE0F (EF B8 8F): CLDR keys every emoji without it.
+function nofe0f(s) {
+	gsub(/\357\270\217/, "", s)
+	return s
+}
+# Remove the five Fitzpatrick modifiers U+1F3FB..U+1F3FF
+# (F0 9F 8F BB..BF).
+function notone(s) {
+	gsub(/\360\237\217[\273-\277]/, "", s)
+	return s
+}
+# The tone of S: 0 none, 1..5 when every modifier is the same one,
+# 6 when it mixes tones (two people of different tones).
+function tone_of(s,    t, m, rest, b) {
+	t = 0
+	rest = s
+	while (match(rest, /\360\237\217[\273-\277]/)) {
+		b = ORD[substr(rest, RSTART + 3, 1)] - 186
+		if (t == 0)
+			t = b
+		else if (t != b)
+			return 6
+		rest = substr(rest, RSTART + RLENGTH)
+	}
+	return t
+}
+function unxml(s) {
+	gsub(/&lt;/, "<", s)
+	gsub(/&gt;/, ">", s)
+	gsub(/&quot;/, "\"", s)
+	gsub(/&apos;/, "\047", s)
+	gsub(/&amp;/, "\\&", s)
+	return s
+}
+BEGIN {
+	for (i = 0; i < 256; i++)
+		ORD[sprintf("%c", i)] = i
+	ngroup = 0
+	nsub = 0
+	n = 0
+}
+# --- CLDR annotations (first file) ---
+FNR == NR {
+	if ($0 !~ /<annotation cp="/ || $0 ~ /type="tts"/)
+		next
+	line = $0
+	sub(/^.*<annotation cp="/, "", line)
+	cp = line
+	sub(/".*$/, "", cp)
+	kw = line
+	sub(/^[^>]*>/, "", kw)
+	sub(/<\/annotation>.*$/, "", kw)
+	cp = unxml(cp)
+	kw = unxml(kw)
+	gsub(/ \| /, "|", kw)
+	KW[cp] = kw
+	next
+}
+# --- emoji-test.txt (second file) ---
+/^# Version:/ { uversion = $3; next }
+/^# group:/ {
+	g = $0
+	sub(/^# group: /, "", g)
+	GROUPS[ngroup++] = g
+	next
+}
+/^# subgroup:/ {
+	s = $0
+	sub(/^# subgroup: /, "", s)
+	SUBS[nsub] = s
+	SUBGROUP_OF[nsub] = ngroup - 1
+	nsub++
+	next
+}
+/; fully-qualified/ {
+	# 1F600 ; fully-qualified # 😀 E1.0 grinning face
+	rest = $0
+	sub(/^[^#]*# /, "", rest)
+	text = rest
+	sub(/ .*$/, "", text)
+	name = rest
+	sub(/^[^ ]* E[0-9.]+ /, "", name)
+	TEXT[n] = text
+	NAME[n] = name
+	G[n] = ngroup - 1
+	S[n] = nsub - 1
+	T[n] = tone_of(text)
+	if (T[n] == 0)
+		INDEX[nofe0f(text)] = n
+	n++
+}
+END {
+	print "/* Generated by tools/gowl-emoji-gen.sh from Unicode emoji-test.txt"
+	print " * and CLDR en annotations.  DO NOT EDIT: run `make emoji-data`."
+	print " * Data (c) Unicode, Inc., Unicode License v3 (data/emoji). */"
+	print ""
+	printf "#define GOWL_EMOJI_DATA_UNICODE_VERSION \"%s\"\n", uversion
+	printf "#define GOWL_EMOJI_DATA_N_ENTRIES (%d)\n", n
+	printf "#define GOWL_EMOJI_DATA_N_GROUPS (%d)\n", ngroup
+	printf "#define GOWL_EMOJI_DATA_N_SUBGROUPS (%d)\n", nsub
+	print ""
+	print "static const gchar *const gowl_emoji_data_groups[] = {"
+	for (i = 0; i < ngroup; i++)
+		printf "\t%s,\n", cstr(GROUPS[i])
+	print "\tNULL"
+	print "};"
+	print ""
+	print "static const gchar *const gowl_emoji_data_subgroups[] = {"
+	for (i = 0; i < nsub; i++)
+		printf "\t%s,\n", cstr(SUBS[i])
+	print "\tNULL"
+	print "};"
+	print ""
+	print "/* text, name, keywords (|-separated), group, subgroup, tone, base */"
+	print "static const GowlEmojiEntry gowl_emoji_data[] = {"
+	for (i = 0; i < n; i++) {
+		key = nofe0f(TEXT[i])
+		base = -1
+		kw = ""
+		if (T[i] == 0) {
+			kw = (key in KW) ? KW[key] : ""
+		} else {
+			bkey = notone(key)
+			if (bkey in INDEX)
+				base = INDEX[bkey]
+		}
+		printf "\t{ %s, %s, %s, %d, %d, %d, %d },\n", \
+			cstr(TEXT[i]), cstr(NAME[i]), cstr(kw), G[i], S[i], T[i], base
+	}
+	print "};"
+}
+' "${cldr_xml}" "${emoji_test}" > "${tmp}"
+
+if [[ "${check}" -eq 1 ]]
+then
+	if ! cmp -s "${tmp}" "${output}"
+	then
+		echo "gowl-emoji-gen: ${output} is stale; run \`make emoji-data'" >&2
+		exit 1
+	fi
+	exit 0
+fi
+
+mv -- "${tmp}" "${output}"
+trap - EXIT
+echo "gowl-emoji-gen: wrote ${output}"

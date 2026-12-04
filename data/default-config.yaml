@@ -969,6 +969,7 @@ modules:
     # icon-size: 0      # application icons, in pixels; 0 follows
     #                   # the theme's row height
     # sticker-size: 96  # sticker thumbnails when the card is a grid
+    # emoji-size: 56    # emoji glyphs when the card is a grid of them
   crt:
     enabled: false  # opt in here; CMacs loads this module by default
                     # needed for `crt: true' and for the tour's last
@@ -1216,6 +1217,30 @@ modules:
     # watch: true                # reload when a match file changes
     # clipboard-history: false   # keep paste expansions out of histories
     # pending-toast-ms: 1500     # "still waiting" toast; 0 for never
+  # Stickers (docs/stickers.org): Super+space, then `;' and a name,
+  # pastes a sticker from $XDG_DATA_HOME/gowl/stickers into the window
+  # you are in (or copies it, in a terminal).  Opt-in here; cmacs --gowl
+  # loads it by default.  Pastes go through gabbrev, so enable that too.
+  stickers:
+    enabled: false
+    # paste_mode: auto           # auto | allow | copy
+    # copy_only_apps_extra: [org.libreoffice.*]
+    # paste_apps: []             # the only apps that paste in `allow'
+    # paste_chord: ctrl+v
+    # restore_clipboard: true
+    # toast_on_copy: true
+  # Emoji (docs/emoji.org): Super+space, then `:' and a name (`:fire'),
+  # types the emoji into the window you are in -- terminals too.  Every
+  # Unicode emoji is built in; add kaomoji and keywords in
+  # ~/.config/gowl/emoji.yaml.  Opt-in here; cmacs --gowl loads it by
+  # default.  Inserts go through gabbrev, so enable that too.
+  emoji:
+    enabled: false
+    # skin_tone: none            # light | medium-light | medium | medium-dark | dark
+    # paste_mode: auto           # auto | copy
+    # copy_only_apps: []         # apps that only get the clipboard
+    # toast_on_copy: true
+    # custom_file: ~/.config/gowl/emoji.yaml
   # Screen recording through ffmpeg: `record-start', `record-stop'.
   recording:
     enabled: false

@@ -1,0 +1,308 @@
+#+title: Emoji
+#+description: Every Unicode emoji plus your own kaomoji and symbols, found from the Super+space menu with `:name' and typed into any window -- terminals included -- by the emoji module, the gowl-emoji command, or cmacs.
+#+authors: Zach Podbielniak
+#+categories: gowl modules
+#+created: 2026-12-04T09:30:00-05:00
+#+updated: 2026-12-04T09:30:00-05:00
+#+version: 1.0.0
+
+* Emoji
+:PROPERTIES:
+:CUSTOM_ID: emoji
+:END:
+** Overview
+:PROPERTIES:
+:CUSTOM_ID: emoji-overview
+:END:
+Press Super+space, type =:= and part of a name (=:fire=, =:thumbs up=, =:shrug=), press Return: the emoji is typed into the window you were in.  =:= on its own shows the ones you used last.  An emoji is text, so unlike a [[file:stickers.org][sticker]] it goes into terminals too.
+
+Every emoji Unicode defines (17.0: 1,914 of them, plus every skin-tone form) is compiled into libgowl with CLDR's English keywords, so =:lit=, =:+1= and =:yay= find what you would expect and nothing has to be installed or downloaded.  Your own entries -- kaomoji like =¯\_(ツ)_/¯=, symbols, anything that is one line of text -- and extra keywords for any emoji go in one YAML file.  How often you use each one is counted in a file the menu, the =gowl-emoji= command and cmacs all share, so what you used in one shows first in the others.
+
+| Piece | What it is | Where |
+|-------+------------+-------|
+| the index | the Unicode table, your entries, search, tones, use counts | libgowl, =src/emoji/= |
+| the =emoji= module | insert into the focused window (or copy), by rules | =modules/emoji/= |
+| the menu | Super+space → Emoji, and =:name= search, drawn as a grid of glyphs | =src/menu/=, =data/menu.yaml= |
+| =gowl-emoji= | search, list, favourites, insert, from a shell | =tools/gowl-emoji/= |
+
+Under cmacs there is also =M-x cmacs-emoji-insert= (a completing-read picker over the same index and recents) and Elisp control of every setting; see the cmacs manual's /Emoji/ chapter.
+
+** Enabling it
+:PROPERTIES:
+:CUSTOM_ID: emoji-enabling
+:END:
+| Session | The =emoji= module | Turn it on / off |
+|---------+--------------------+------------------|
+| =cmacs --gowl= | *loaded by default* | =(setopt cmacs-gowl-emoji-enabled nil)= switches it off |
+| standalone =gowl= | *opt-in*: off until your config says so | =modules.emoji.enabled: true= |
+
+Standalone, add this to =~/.config/gowl/gowl.yaml= (the shipped =data/default-config.yaml= has the block, commented, switched off).  The insert goes through [[file:gabbrev.org][gabbrev]], so enable that too:
+
+#+begin_src yaml
+modules:
+  emoji:
+    enabled: true
+    # skin_tone: medium
+  gabbrev:
+    enabled: true
+#+end_src
+
+Check it took:
+
+#+begin_src bash
+gowl-msg emoji-status        # OK {"unicode":"17.0","emoji":1914,...}
+#+end_src
+
+Without the module the index still works -- =gowl-emoji search= and =list= need no compositor at all -- but =:= in the menu shows one line, /Emoji are off/, naming the key to set, followed by the ordinary search results; and the Emoji entry is hidden.  Why opt-in: the module types into whatever window has focus, which a fresh standalone install should not do until you ask.
+
+** Using it
+:PROPERTIES:
+:CUSTOM_ID: emoji-using
+:END:
+- *Type =:= in the menu* :: the emoji search.  Every word must match the emoji's name, one of its keywords, or one of yours.  =:thumbs_up:= works too (the shortcode habit: the colons are dropped and =_= is a space), and so does pasting the emoji itself.  Under cmacs, Super+Ctrl+period opens the menu with the =:= already typed.
+- *=:= alone* :: the emoji you used last, in any program sharing the stats file; before you have used any, the smileys.
+- *Super+space → Emoji* :: /Recent/, /Favourites/, one entry per Unicode group (/Smileys & Emotion/, /People & Body/, /Animals & Nature/, /Food & Drink/, /Travel & Places/, /Activities/, /Objects/, /Symbols/, /Flags/), and /Your own/.
+- *An entry of its own* :: a =menu.yaml= entry with =provider: "emoji:GROUP"= (a group's name or short id: =emoji:food=, =emoji:kaomoji= for a group of your own), =emoji:recent=, =emoji:favorites=, or =emoji= for everything.
+
+#+begin_src yaml
+# ~/.config/gowl/menu.yaml
+menu:
+  - id: kaomoji
+    icon: "(ツ)"
+    label: Kaomoji
+    provider: "emoji:kaomoji"
+#+end_src
+
+*** How the search ranks
+:PROPERTIES:
+:CUSTOM_ID: emoji-ranking
+:END:
+Each word of the query scores against each emoji, and an emoji must match every word:
+
+| Match | Points |
+|-------+--------|
+| a whole word of the name (=fire= in /fire/) | 70 |
+| the start of a word of the name (=thumb= in /thumbs up/) | 50 |
+| a whole keyword (=lit= → 🔥) | 45 |
+| the start of a keyword | 30 |
+| inside the name, three letters or more | 15 |
+| inside a keyword, three letters or more | 8 |
+
+The whole query equal to the name adds 100; each use adds 3 (up to 50 uses), a favourite 15, and one of your own entries 5 (you wrote it down: on a tie, yours first).  Ties keep Unicode's order.  Case and accents do not matter (=pinata= finds /piñata/).  Skin-toned forms are never results of their own; the tone you set picks them (below).
+
+*** The grid
+:PROPERTIES:
+:CUSTOM_ID: emoji-grid
+:END:
+When every row on the card is an emoji, the card draws them as a grid of glyphs with the name under each -- the same grid stickers use, with the same keys (arrows and Ctrl+h/j/k/l in two dimensions, Return inserts, Alt+1..9 the Nth, typing narrows).  A grid of emoji uses smaller cells than stickers, =modules.menu.emoji-size= logical pixels (default =56=, 24--256), so more fit across.  A kaomoji too wide for its cell is drawn smaller, then cut short with an ellipsis.  A star marks a favourite.  =menu-state= reports =OK open grid COLS CURSOR TEXT=.
+
+The glyphs come from your fonts through fontconfig: the colour ones need a colour emoji font (Fedora: =google-noto-color-emoji-fonts=, installed by default on Workstation).
+
+*** What Return does
+:PROPERTIES:
+:CUSTOM_ID: emoji-return
+:END:
+- *insert* -- the text is typed through gabbrev (=gabbrev-insert TEXT=): a text-input-v3 commit where the window takes one, otherwise a paste with the right chord (Ctrl+Shift+V in a terminal) and the clipboard put back afterwards.  It waits for the menu to let go of the keyboard first, and never types into a window you switched to in the meantime -- it copies instead and says so.
+- *copy* -- the text on the clipboard, kept there, and a toast saying why: =paste_mode: copy=, an application in =copy_only_apps=, focus moved, or gabbrev refused (not loaded, or a password window on its deny list).
+- *Emacs* -- under cmacs, an Emacs frame gets the emoji inserted at point by cmacs itself.
+
+Every insert and copy counts a use.
+
+** Skin tone
+:PROPERTIES:
+:CUSTOM_ID: emoji-tone
+:END:
+=skin_tone= picks the form every toned emoji is shown and inserted in: =none= (the default yellow), =light=, =medium-light=, =medium=, =medium-dark= or =dark= (=0=--=5= work too, and =_= for =-=).  An emoji with no toned forms (🔥) is unaffected; an emoji whose toned forms mix two tones (two people holding hands) uses its untoned form.
+
+#+begin_src yaml
+modules:
+  emoji:
+    skin_tone: medium-dark
+#+end_src
+
+Use counts are kept under the untoned emoji, so changing your tone keeps your history.  =gowl-emoji --tone TONE= picks a tone for one command.
+
+** Your own entries
+:PROPERTIES:
+:CUSTOM_ID: emoji-custom
+:END:
+=$XDG_CONFIG_HOME/gowl/emoji.yaml= (=~/.config/gowl/emoji.yaml=; =custom_file= names another) holds two things, both optional:
+
+#+begin_src yaml
+# ~/.config/gowl/emoji.yaml
+entries:
+  # Single quotes: in YAML's double quotes a backslash is an escape,
+  # and "\_" is a no-break space -- the shrug would lose its arm.
+  - text: '¯\_(ツ)_/¯'
+    name: shrug
+    keywords: [kaomoji, whatever, dunno]
+    group: Kaomoji              # optional; "Custom" otherwise
+  - text: '(╯°□°)╯︵ ┻━┻'
+    name: table flip
+    keywords: [kaomoji, rage]
+    group: Kaomoji
+  - text: '→'
+    name: right arrow
+    keywords: [arrow]
+    group: Symbols of mine
+  - text: '— Zach'
+    name: signature dash
+
+# Extra keywords for any Unicode emoji, by the emoji itself.
+keywords:
+  "🔥": [blazing, zoomies]
+  "👍": [ack, lgtm]
+#+end_src
+
+- *An entry* is =text= (required, one line), =name= (defaults to the text), =keywords= (a list or one word), =group= (defaults to /Custom/).  Its group shows up in the menu's /Your own/ (=emoji:custom=) when it is /Custom/, or under its own name through =provider: "emoji:GROUP"=; =gowl-emoji list --groups= names them all.
+- *Extra keywords* attach to the emoji with or without its variation selector (U+FE0F), so ="❤"= and ="❤️"= are the same key.
+- *Reloading.*  Nothing watches the file; every reader looks at its modification time, at most once a second, and re-reads it when it moved.  =gowl-msg emoji-reload= re-reads it now and reports a problem as an error.
+- *A file that does not parse* leaves no entries (the Unicode table is unaffected) and says why: =gowl-emoji doctor=, =gowl-msg emoji-status= (the =problem= field).  An entry with no usable text is skipped and named there, and the rest load.
+- *Text is inserted as written*, through gabbrev's match renderer -- so a ={{word}}= in it would be read as a gabbrev variable; avoid double braces.
+
+** Shared recents and favourites
+:PROPERTIES:
+:CUSTOM_ID: emoji-stats
+:END:
+=$XDG_STATE_HOME/gowl/emoji-stats.tsv= (=~/.local/state/gowl/emoji-stats.tsv=) has one line per emoji you used or marked: =TEXT<tab>COUNT<tab>LAST-USED<tab>FAVOURITE=, the text untoned and without U+FE0F.  The emoji module, =gowl-emoji= and cmacs's =cmacs-emoji-*= functions all read and write it; each re-reads it when its modification time moves (and always just before writing, so no program's count is lost to another's), and writes atomically.  That is the whole mechanism behind /recent/ being the same everywhere.  Delete the file to forget.
+
+Mark a favourite with =gowl-emoji fav NAME on=, =gowl-msg emoji-favorite TEXT on=, or in cmacs.
+
+** Configuration
+:PROPERTIES:
+:CUSTOM_ID: emoji-config
+:END:
+=modules.emoji= in =gowl.yaml=.  Under cmacs every key is an Elisp variable instead (=cmacs-gowl-emoji-*=), pushed live when you change it.
+
+| Key | Default | Meaning |
+|-----+---------+---------|
+| =enabled= | =false= (standalone) | load the module; cmacs loads it by default |
+| =skin_tone= | =none= | =none=, =light=, =medium-light=, =medium=, =medium-dark=, =dark= |
+| =paste_mode= | =auto= | =auto=: insert through gabbrev; =copy=: only ever copy |
+| =copy_only_apps= | none | app_id globs that only get the clipboard |
+| =toast_on_copy= | =true= | say so when it copied instead of inserting |
+| =emacs_insert= | =true= | under cmacs, an Emacs frame gets the emoji from cmacs |
+| =custom_file= | =~/.config/gowl/emoji.yaml= | your entries |
+
+And in =modules.menu=: =emoji-size= (default =56=), the glyph cell of an all-emoji grid.
+
+#+begin_src yaml
+modules:
+  emoji:
+    enabled: true
+    skin_tone: medium
+    copy_only_apps: [org.libreoffice.*, "*.Signal"]
+    toast_on_copy: true
+  menu:
+    emoji-size: 64
+#+end_src
+
+*Matching.*  A =copy_only_apps= glob is matched case-insensitively against the window's app_id (an XWayland window's app_id is its X11 class); =*= matches any run, =?= one character.  Unlike stickers there is no default list: an emoji is text and goes into terminals as easily as anywhere else (gabbrev picks Ctrl+Shift+V there).  =gowl-msg emoji-rule-test APP_ID= says what would happen and why:
+
+#+begin_src bash
+gowl-msg emoji-rule-test org.libreoffice.writer
+# OK copy (`org.libreoffice.writer' matches copy_only_apps `org.libreoffice.*')
+gowl-msg emoji-rule-test kitty
+# OK insert through gabbrev (no rule makes `kitty' copy-only)
+#+end_src
+
+** gowl-emoji
+:PROPERTIES:
+:CUSTOM_ID: emoji-cli
+:END:
+Everything but =insert= and =copy= works on the index directly, so it needs no compositor.  Output is one emoji per line, =TEXT<tab>NAME<tab>GROUP<tab>KEYWORDS=, so =cut -f1= is the emoji; =--json= gives the same as JSON.
+
+| Command | What it does |
+|---------+--------------|
+| =search WORDS...= | best matches first, as the menu's =:= search |
+| =list [GROUP]= | everything, or one group (=smileys=, =food=, =custom=, a group of yours) |
+| =list --groups= | the groups: short id and name |
+| =recent [N]= | the last used (default 20) |
+| =favorites= | the favourites, most used first |
+| =info TEXT\vert{}NAME= | everything about one emoji |
+| =fav TEXT\vert{}NAME on\vert{}off= | mark or unmark a favourite |
+| =used TEXT\vert{}NAME= | count a use (a script that inserted one itself) |
+| =insert TEXT\vert{}NAME= | into the focused window (needs gowl; =$GOWL_SOCKET= or =$XDG_RUNTIME_DIR/gowl.sock=) |
+| =copy TEXT\vert{}NAME= | onto the clipboard (needs gowl) |
+| =doctor= | the version, counts, file paths, and what is wrong with =emoji.yaml= |
+
+Global options: =--json=, =--tone TONE=, =-h=/=--help=, =--license=.
+
+#+begin_src bash
+gowl-emoji search fire
+gowl-emoji --tone medium search thumbs up
+gowl-emoji list food | head
+gowl-emoji insert fire
+gowl-emoji insert "$(gowl-emoji list | fzf | cut -f1)"       # fzf picker
+gowl-emoji list | fuzzel --dmenu | cut -f1 | wl-copy         # fuzzel, to the clipboard
+gowl-emoji fav thumbs_up on
+#+end_src
+
+A name works anywhere TEXT does; text the index does not know (a newer emoji than the table, a symbol) is inserted as it is.
+
+** IPC and events
+:PROPERTIES:
+:CUSTOM_ID: emoji-ipc
+:END:
+The module answers text commands on gowl's socket (=gowl-msg=, an =ipc_command= keybind, cmacs's =gowl-run-command=).  TEXT|NAME is the emoji itself, your entry's text, or a name:
+
+| Command | Reply |
+|---------+-------|
+| =emoji-insert TEXT\vert{}NAME= | =OK insert TEXT=, =OK copy TEXT= or =OK emacs TEXT= (an insert finishes after the reply) |
+| =emoji-copy TEXT\vert{}NAME= | =OK copy TEXT= |
+| =emoji-search [QUERY]= | =OK [...]=, up to 200 matches as JSON; empty: the recent ones |
+| =emoji-recent [N]= | =OK [...]=, the last N used (default 40) |
+| =emoji-favorite TEXT\vert{}NAME on\vert{}off= | =OK on TEXT= |
+| =emoji-reload= | =OK N emoji, M of your own=, or =ERROR= with the problem |
+| =emoji-status= | =OK {...}=: Unicode version, counts, groups, problem, settings |
+| =emoji-config= | =OK {...}=: the settings in force, with the file paths |
+| =emoji-rule-test APP_ID= | =OK insert through gabbrev (...)= or =OK copy (REASON)= |
+
+Each JSON emoji: =text=, =base= (untoned), =name=, =group=, =group_slug=, =subgroup=, =custom=, =favorite=, =uses=, =keywords=.
+
+Events (=gowl-msg -s=), the text always last since it may hold spaces: =EVENT emoji inserted TEXT=, =copied TEXT=, =insert-emacs TEXT=, =failed TEXT=.
+
+The menu module's =menu-filter := opens the card at the emoji search; bind it for an emoji key of your own:
+
+#+begin_src yaml
+keybinds:
+  - key: Super+Ctrl+period
+    action: ipc_command
+    arg: "menu-filter :"
+#+end_src
+
+** The data
+:PROPERTIES:
+:CUSTOM_ID: emoji-data
+:END:
+The table is =src/emoji/gowl-emoji-data.inc=, generated by =tools/gowl-emoji-gen.sh= (bash and awk) from two Unicode files vendored under =data/emoji/=:
+
+- =emoji-test.txt= -- every RGI emoji in keyboard order with its group, subgroup and name (UTS #51, Unicode 17.0).  Only /fully-qualified/ sequences are kept.
+- =cldr-annotations-en.xml= -- CLDR's English keywords (CLDR 49).
+
+Both are © Unicode, Inc., under the Unicode License v3 (=data/emoji/LICENSE-Unicode.txt=), which permits redistribution with the notice.  The generated file is checked in, so a build needs neither; to move to a newer Unicode, replace the two files and run:
+
+#+begin_src bash
+make emoji-data           # = tools/gowl-emoji-gen.sh
+#+end_src
+
+=tests/test-emoji-data.sh= (run by =make test=) fails when the generated file no longer matches its inputs, or when the licence is missing.
+
+** Troubleshooting
+:PROPERTIES:
+:CUSTOM_ID: emoji-troubleshooting
+:END:
+- *=:= shows "Emoji are off"* :: standalone gowl has the module off until the config turns it on: [[#emoji-enabling][Enabling it]].
+- *Boxes (tofu) instead of emoji* :: no colour emoji font.  Fedora: =google-noto-color-emoji-fonts=; =fc-match emoji= should name it.
+- *Return does nothing in a window* :: is gabbrev loaded?  The toast says /could not insert/ and the emoji is on the clipboard.  A password window is on gabbrev's deny list on purpose.
+- *It copies instead of inserting* :: =gowl-msg emoji-rule-test APP_ID= names the rule.
+- *The wrong skin tone* :: =gowl-msg emoji-config= shows =skin_tone=; under cmacs, =cmacs-gowl-emoji-skin-tone= is the one that counts.
+- *My kaomoji lost a character* :: double quotes in YAML treat =\= as an escape; use single quotes.
+- *An entry is missing* :: =gowl-emoji doctor= reports what in =emoji.yaml= did not load.
+- *Recents differ between programs* :: they share one file only when they share =XDG_STATE_HOME=.
+
+** Building
+:PROPERTIES:
+:CUSTOM_ID: emoji-building
+:END:
+The index, the module, the menu and =gowl-emoji= need nothing gowl does not already need; =gowl-emoji= is always built and installed with the rest.  At run time a colour emoji font draws the glyphs (Fedora: =google-noto-color-emoji-fonts=).  Tests: =tests/test-emoji.c= (search ranking, tones, your entries, shared stats), =test-emoji-module.c= (rules, settings, IPC), =test-stickers-menu.c= (the =:= rows, the =emoji= provider, the /off/ hint), =test-emoji-data.sh= (the generated table), =test-optin-modules.sh= (opt-in standalone).

@@ -925,7 +925,7 @@ stk_handle_command(
 	verb = command + strlen(STICKERS_PREFIX);
 	a = args != NULL ? args : "";
 
-	if (self->store == NULL)
+	if (self->store == NULL || !self->active)
 		return g_strdup("ERROR the stickers module is not active");
 	if (g_strcmp0(verb, "search") == 0)
 		return cmd_search(self, a);

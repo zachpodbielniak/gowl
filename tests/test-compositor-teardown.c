@@ -87,6 +87,9 @@ static const gchar *const cmacs_modules[] = {
 	/* Stickers: an eventfd watched on the event loop for the PNG-twin
 	 * worker, grab-wait timers, and a weak compositor pointer. */
 	"stickers",
+	/* Emoji: grab-wait timers on the event loop and a weak compositor
+	 * pointer. */
+	"emoji",
 	/* AutoHotkey: opt-in under cmacs, but when it is on it holds an
 	 * eventfd and timers on the event loop, a weak compositor pointer
 	 * with a weak ref beside it, signal handlers, JSON-RPC methods and

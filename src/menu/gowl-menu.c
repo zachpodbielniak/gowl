@@ -60,6 +60,7 @@
 #include "core/gowl-seat.h"
 #include "stickers/gowl-sticker.h"
 #include "stickers/gowl-sticker-store.h"
+#include "emoji/gowl-emoji.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -199,6 +200,7 @@ gowl_menu_row_copy(const GowlMenuRow *self)
 	copy->disabled = self->disabled;
 	copy->children = self->children;
 	copy->sticker  = g_strdup(self->sticker);
+	copy->emoji    = g_strdup(self->emoji);
 	return copy;
 }
 
@@ -214,6 +216,7 @@ gowl_menu_row_free(GowlMenuRow *self)
 	g_free(self->detail);
 	g_free(self->value);
 	g_free(self->sticker);
+	g_free(self->emoji);
 	g_free(self);
 }
 
@@ -1732,6 +1735,78 @@ provider_stickers(GPtrArray *out, const gchar *filter)
 }
 
 /*
+ * emoji_route_id:
+ *
+ * A route-safe id for emoji text: its UTF-8 bytes in hex.  Stable, so
+ * re-running the provider to act on a row finds the same row.
+ */
+static gchar *
+emoji_route_id(const gchar *text)
+{
+	GString *out;
+	const gchar *p;
+
+	out = g_string_new("e-");
+	for (p = text; *p != '\0'; p++)
+		g_string_append_printf(out, "%02x", (guint)(guchar)*p);
+	return g_string_free(out, FALSE);
+}
+
+/* The detail line of an emoji row: its group, and that it is yours. */
+static gchar *
+emoji_detail(GowlEmoji *e)
+{
+	return g_strdup_printf("%s%s", gowl_emoji_get_group(e),
+	                       gowl_emoji_get_custom(e) ? " \xc2\xb7 yours" : "");
+}
+
+/*
+ * Every emoji (src/emoji), as rows.
+ *
+ * `emoji' lists them all in Unicode order, `emoji:recent' and
+ * `emoji:favorites' what their names say, and `emoji:GROUP' one group
+ * by name or slug (`emoji:smileys', `emoji:kaomoji' for your own
+ * group).  Each row's icon is the emoji itself, and choosing it runs
+ * `emoji-insert TEXT', which the emoji module types through gabbrev.
+ *
+ * Like the sticker library, the index is libgowl's, so the menu lists
+ * emoji even before the module is loaded.  The skin tone it shows is
+ * the module's (it sets the shared index's tone).
+ */
+static void
+provider_emoji(GPtrArray *out, const gchar *filter)
+{
+	GowlEmojiIndex *idx;
+	g_autoptr(GPtrArray) list = NULL;
+	guint i;
+
+	idx = gowl_emoji_index_get_default();
+	if (filter == NULL || *filter == '\0')
+		list = gowl_emoji_index_search(idx, NULL, 0);
+	else if (g_strcmp0(filter, "recent") == 0)
+		list = gowl_emoji_index_recent(idx, 40);
+	else if (g_strcmp0(filter, "favorites") == 0 ||
+	         g_strcmp0(filter, "favourites") == 0)
+		list = gowl_emoji_index_favorites(idx);
+	else
+		list = gowl_emoji_index_list_group(idx, filter);
+
+	for (i = 0; i < list->len; i++) {
+		GowlEmoji *e;
+		g_autofree gchar *id = NULL;
+		g_autofree gchar *detail = NULL;
+
+		e = g_ptr_array_index(list, i);
+		id = emoji_route_id(gowl_emoji_get_base_text(e));
+		detail = emoji_detail(e);
+		provider_add(out, id, gowl_emoji_get_text(e),
+		             gowl_emoji_get_name(e), detail, NULL,
+		             gowl_emoji_get_favorite(e), GOWL_ACTION_IPC_COMMAND,
+		             g_strdup_printf("emoji-insert %s", gowl_emoji_get_text(e)));
+	}
+}
+
+/*
  * The keybindings, read out of the running compositor.
  *
  * Nothing here is a list somebody wrote: every row comes from the live
@@ -2367,6 +2442,10 @@ provider_run(GowlMenu *self, const gchar *name, GowlCompositor *comp)
 		provider_stickers(out, NULL);
 	else if (g_str_has_prefix(name, "stickers:"))
 		provider_stickers(out, name + 9);
+	else if (g_strcmp0(name, "emoji") == 0)
+		provider_emoji(out, NULL);
+	else if (g_str_has_prefix(name, "emoji:"))
+		provider_emoji(out, name + 6);
 	else
 		g_warning("menu: unknown provider `%s'", name);
 
@@ -2476,6 +2555,11 @@ row_from_provider(GowlMenuEntry *parent, GowlMenuProviderRow *p)
 	    && g_str_has_prefix(p->arg, "sticker-paste ")
 	    && p->arg[14] != '\0')
 		row->sticker = g_strdup(p->arg + 14);
+	/* Likewise an emoji: the card draws those as a grid of glyphs. */
+	if (p->action == GOWL_ACTION_IPC_COMMAND && p->arg != NULL
+	    && g_str_has_prefix(p->arg, "emoji-insert ")
+	    && p->arg[13] != '\0')
+		row->emoji = g_strdup(p->arg + 13);
 	return row;
 }
 
@@ -3066,7 +3150,9 @@ gowl_menu_note_used(GowlMenu *self, const gchar *route)
 	if (route == NULL || *route == '\0'
 	    || g_str_has_prefix(route, "calc:")
 	    || g_str_has_prefix(route, "run:")
-	    || g_str_has_prefix(route, "open:"))
+	    || g_str_has_prefix(route, "open:")
+	    /* An emoji keeps its own, shared recents (`:' alone). */
+	    || g_str_has_prefix(route, "emoji:"))
 		return;
 
 	/* "Keeps nothing" means nothing in memory either: one process
@@ -3282,14 +3368,115 @@ special_row(const gchar *route, const gchar *icon, const gchar *label,
 	return row;
 }
 
+/*
+ * module_missing:
+ *
+ * TRUE when a compositor is there and module @name is not loaded and
+ * active in it.
+ * Without a compositor (a test, a front end listing the model) nobody
+ * can tell, so the prefix searches answer as if it were.
+ */
+static gboolean
+module_missing(GowlCompositor *comp, const gchar *name)
+{
+	GowlModuleManager *mgr;
+	GowlModule *mod;
+
+	if (comp == NULL)
+		return FALSE;
+	mgr = gowl_compositor_get_module_manager(comp);
+	if (mgr == NULL)
+		return FALSE;
+	mod = gowl_module_manager_find_module(mgr, name);
+	/* Loaded but switched off (cmacs's gowl-disable-module) is off. */
+	return mod == NULL || !gowl_module_get_is_active(mod);
+}
+
+/*
+ * module_off_row:
+ *
+ * The one row a prefix search shows when its module is not loaded --
+ * standalone gowl has emoji and stickers off until the config turns
+ * them on -- so the prefix is not a dead end.  The ordinary search
+ * results follow it.
+ */
+static GowlMenuRow *
+module_off_row(const gchar *route, const gchar *icon, const gchar *what,
+               const gchar *module)
+{
+	g_autofree gchar *label = g_strdup_printf("%s are off", what);
+	g_autofree gchar *detail = g_strdup_printf(
+		"add modules.%s.enabled: true to gowl.yaml (docs/%s.org)",
+		module, module);
+	GowlMenuRow *row = special_row(route, icon, label, detail);
+
+	row->disabled = TRUE;
+	return row;
+}
+
+/*
+ * emoji_rows:
+ *
+ * `:fire' -- the emoji index searched for what follows the colon; `:'
+ * alone, the ones you used last (or, before you have used any, the
+ * smileys).  Each row carries its text in @emoji, so the card draws
+ * them as a grid of glyphs.
+ */
 static void
-special_rows(GPtrArray *out, const gchar *text)
+emoji_rows(GPtrArray *out, const gchar *q)
+{
+	GowlEmojiIndex *idx;
+	g_autoptr(GPtrArray) hits = NULL;
+	guint i;
+
+	idx = gowl_emoji_index_get_default();
+	if (*q == '\0') {
+		hits = gowl_emoji_index_recent(idx, 40);
+		if (hits->len == 0) {
+			g_ptr_array_unref(hits);
+			hits = gowl_emoji_index_list_group(idx, "smileys");
+		}
+	} else {
+		hits = gowl_emoji_index_search(idx, q, 80);
+	}
+	for (i = 0; i < hits->len; i++) {
+		GowlEmoji *e = g_ptr_array_index(hits, i);
+		g_autofree gchar *route = NULL;
+		g_autofree gchar *detail = NULL;
+		GowlMenuRow *row;
+
+		route = g_strdup_printf("emoji:%s", gowl_emoji_get_text(e));
+		detail = emoji_detail(e);
+		row = special_row(route, gowl_emoji_get_text(e),
+		                  gowl_emoji_get_name(e), detail);
+		row->emoji = g_strdup(gowl_emoji_get_text(e));
+		row->checked = gowl_emoji_get_favorite(e);
+		g_ptr_array_add(out, row);
+	}
+	if (hits->len == 0) {
+		GowlMenuRow *row = special_row("emoji:", "\xf3\xb0\x9e\x85",
+			"No emoji matches", "names and keywords: `:fire', `:thumbs up'");
+
+		row->disabled = TRUE;
+		g_ptr_array_add(out, row);
+	}
+}
+
+/*
+ * special_rows:
+ *
+ * The rows the typed text itself means.  Returns TRUE when they are
+ * the whole answer (a `=' sum, a `!' command, a `:' emoji or `;'
+ * sticker search), FALSE when the ordinary search should follow.
+ */
+static gboolean
+special_rows(GPtrArray *out, GowlCompositor *comp, const gchar *text)
 {
 	g_autofree gchar *trimmed = g_strdup(text);
 
 	g_strstrip(trimmed);
 	if (*trimmed == '\0')
-		return;
+		return FALSE;
 
 	/* A sum, explicit with `=' or implied by its shape. */
 	if (trimmed[0] == '=' || looks_like_sum(trimmed)) {
@@ -3315,16 +3502,36 @@ special_rows(GPtrArray *out, const gchar *text)
 			g_ptr_array_add(out, row);
 		}
 		if (trimmed[0] == '=')
-			return;
+			return TRUE;
 	}
 
-	/* A sticker: `:objection' searches the sticker library. */
+	/* An emoji: `:fire' searches every emoji, and your own. */
 	if (trimmed[0] == ':') {
+		const gchar *q = trimmed + 1;
+
+		if (module_missing(comp, "emoji")) {
+			g_ptr_array_add(out, module_off_row("emoji:",
+				"\xf3\xb0\x9e\x85", "Emoji", "emoji"));
+			return FALSE;
+		}
+		while (*q == ' ')
+			q++;
+		emoji_rows(out, q);
+		return TRUE;
+	}
+
+	/* A sticker: `;objection' searches the sticker library. */
+	if (trimmed[0] == ';') {
 		GowlStickerStore *store;
 		g_autoptr(GPtrArray) hits = NULL;
 		const gchar *q = trimmed + 1;
 		guint i;
 
+		if (module_missing(comp, "stickers")) {
+			g_ptr_array_add(out, module_off_row("sticker:",
+				"\xf3\xb0\x8b\xa9", "Stickers", "stickers"));
+			return FALSE;
+		}
 		while (*q == ' ')
 			q++;
 		store = gowl_sticker_store_get_default();
@@ -3336,7 +3543,7 @@ special_rows(GPtrArray *out, const gchar *text)
 
 			row->disabled = TRUE;
 			g_ptr_array_add(out, row);
-			return;
+			return TRUE;
 		}
 		hits = gowl_sticker_store_search(store, q, 40);
 		for (i = 0; i < hits->len; i++) {
@@ -3364,7 +3571,7 @@ special_rows(GPtrArray *out, const gchar *text)
 			row->disabled = TRUE;
 			g_ptr_array_add(out, row);
 		}
-		return;
+		return TRUE;
 	}
 
 	/* A command to run. */
@@ -3386,7 +3593,7 @@ special_rows(GPtrArray *out, const gchar *text)
 			row->disabled = TRUE;
 			g_ptr_array_add(out, row);
 		}
-		return;
+		return TRUE;
 	}
 
 	/* Somewhere to open. */
@@ -3410,6 +3617,7 @@ special_rows(GPtrArray *out, const gchar *text)
 				path));
 		}
 	}
+	return FALSE;
 }
 
 /* Act on one of the rows above.  Returns FALSE when @route is not one. */
@@ -3460,6 +3668,20 @@ activate_special(GowlCompositor *comp, const gchar *route,
 		/* The stickers module decides paste or copy for the window
 		 * that had focus before the card opened. */
 		line = g_strdup_printf("sticker-paste %s", id);
+		if (run_entry_action(comp, GOWL_ACTION_IPC_COMMAND, line))
+			*result = GOWL_MENU_RESULT_RAN;
+		return TRUE;
+	}
+	if (g_str_has_prefix(route, "emoji:")) {
+		const gchar *text = route + 6;
+		g_autofree gchar *line = NULL;
+
+		*result = GOWL_MENU_RESULT_NONE;
+		if (*text == '\0')
+			return TRUE;
+		/* The emoji module types it into the window that had focus
+		 * before the card opened (or copies it, by its rules). */
+		line = g_strdup_printf("emoji-insert %s", text);
 		if (run_entry_action(comp, GOWL_ACTION_IPC_COMMAND, line))
 			*result = GOWL_MENU_RESULT_RAN;
 		return TRUE;
@@ -3691,8 +3913,9 @@ gowl_menu_search(GowlMenu *self, GowlCompositor *comp, const gchar *text)
 	/* What the text itself means comes first: a sum, a command or a
 	 * place to open answers before anything that merely contains the
 	 * letters. */
-	special_rows(out, text);
-	if (text[0] == '=' || text[0] == '!' || text[0] == '>' || text[0] == ':')
+	if (special_rows(out, comp, text))
+		return out;
+	if (text[0] == '=' || text[0] == '!' || text[0] == '>')
 		return out;
 
 	hits = g_array_new(FALSE, FALSE, sizeof(SearchHit));

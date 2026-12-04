@@ -218,6 +218,18 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   Ctrl+u/g), and the drawn card (sits above centre, never off the
   output, click mapping, no frames while still). Every test sets
   `GOWL_MENU_NO_HISTORY` so nothing lands in the developer's state dir
+- `test-emoji` / `test-emoji-module` -- the emoji index (`src/emoji`):
+  search ranking (`fire` -> 🔥, `:thumbs_up:`, accents and case), skin
+  tones, the user's `emoji.yaml` (entries, extra keywords, a broken file
+  reporting a problem and loading nothing), and use counts shared through
+  the stats file by two indexes; then the real `emoji.so`'s rules,
+  settings reaching the shared index, and IPC.  `test-emoji-data.sh`
+  fails when `src/emoji/gowl-emoji-data.inc` no longer matches the
+  vendored Unicode files (`make emoji-data` regenerates it), and
+  `test-optin-modules.sh` that stickers and emoji stay opt-in in
+  `data/default-config.yaml`.  `test-stickers-menu` covers the menu's
+  `:` (emoji) and `;` (stickers) searches and the hint row a missing
+  module gets
 - `test-bar-util` -- the pure helpers behind the shipped bar plugins,
   `modules/bar/bar-util.c`: which command lines need a shell (an argv
   parser hands `$(slurp)` and `&&` to the program as arguments); ANSI

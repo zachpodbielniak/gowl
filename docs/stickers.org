@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: gowl modules
 #+created: 2026-12-04T01:45:00-05:00
-#+updated: 2026-12-04T09:30:00-05:00
-#+version: 1.1.0
+#+updated: 2026-12-08T10:00:00-05:00
+#+version: 1.2.0
 
 * Stickers
 :PROPERTIES:
@@ -172,11 +172,27 @@ XDG_RUNTIME_DIR=$rd WAYLAND_DISPLAY=wayland-0 grim grid.png
 
 What Return does depends on the focused window and the rules below:
 
-- *paste* -- the sticker goes on the clipboard in three forms (its own bytes as its own type, e.g. =image/webp=; a PNG of it, for the many applications that take nothing else; and =text/uri-list= naming the file, which file managers and upload-capable chat clients prefer), the paste chord is pressed, and a moment later the old clipboard is put back.  The pasting is gabbrev's pipeline (=gabbrev-insert-image=), so it waits for the menu to let go of the keyboard, uses Ctrl+Shift+V in terminals, refuses password windows (gabbrev's deny filter), and never pastes into a window you switched to in the meantime -- it copies instead and says so.
+- *paste* -- the sticker goes on the clipboard in three forms (its own bytes as its own type, e.g. =image/webp=; a PNG of it, for the many applications that take nothing else; and the file itself, which file managers and upload-capable chat clients prefer -- see [[#stickers-file-form][The file form]]), the paste chord is pressed, and a moment later the old clipboard is put back.  The pasting is gabbrev's pipeline (=gabbrev-insert-image=), so it waits for the menu to let go of the keyboard, uses Ctrl+Shift+V in terminals, refuses password windows (gabbrev's deny filter), and never pastes into a window you switched to in the meantime -- it copies instead and says so.
 - *copy* -- the same three forms on the clipboard, kept there (not marked transient), and a toast saying why it only copied.
 - *Emacs* -- under cmacs, an Emacs frame gets the sticker inserted into its buffer.
 
 A GIF or WebP sticker's PNG twin is made once, by an image loader on a worker thread, never on the compositor's thread.
+
+*** The file form
+:PROPERTIES:
+:CUSTOM_ID: stickers-file-form
+:END:
+
+The file is offered through the document portal, not as a path.  A path (=text/uri-list=, =file:///home/.../sticker-14.webp=) is outside every Flatpak application's sandbox: the application sees the file's name, cannot read a byte of it, and attaches an empty =sticker-14.webp= -- which is what Element, Firefox and LibreWolf did.  So the same worker that makes the PNG twin registers the sticker with the portal's FileTransfer interface (=org.freedesktop.portal.Documents=, which every Flatpak setup runs) and the clipboard carries the transfer key under =application/vnd.portal.filetransfer= (and its older name =application/vnd.portal.files=), as GTK does for its own copies.  A reader trades the key for a path it can open: inside a sandbox a =/run/user/UID/doc/...= copy, outside it the sticker's own path.  GTK, Qt, Firefox and Chromium read it.
+
+| Clipboard type | What it holds |
+|----------------+---------------|
+| the sticker's own type (=image/webp=, =image/gif=, =image/png=, ...) | its bytes |
+| =image/png= | the PNG twin, when the sticker is not a still PNG |
+| =application/vnd.portal.filetransfer=, =application/vnd.portal.files= | the transfer key, NUL-terminated |
+| =text/uri-list= | the file URI -- only when there is no portal (no session bus, or no document portal) |
+
+Never both a key and a path: a sandboxed reader that prefers the path would attach nothing, while a reader that knows neither takes the image.  A transfer is read-only and survives the first paste (a clipboard is pasted more than once); the last eight stay live, the oldest is stopped when another starts, and all of them when the module shuts down.  The helper is libgowl's =gowl_file_transfer_start()= (=src/core/gowl-file-transfer.c=), which blocks on D-Bus and so is only called off the compositor's thread, on a private bus connection that never touches GLib's default main context.
 
 ** Paste configuration
 :PROPERTIES:
@@ -334,7 +350,7 @@ Events (=gowl-msg -s=): =EVENT stickers pasted ID=, =copied ID REASON=, =insert-
 
 The menu module also takes =menu-filter TEXT=: open the card with TEXT typed, as if it had been -- =menu-filter ;= is the sticker search (and =menu-filter := the emoji search), ready for a name; bind it to a key for a sticker key of your own.  =menu-state= says what the card shows: =OK open grid COLS CURSOR STICKER-ID= while it is a sticker grid (see [[#stickers-grid][the thumbnail grid]]).
 
-gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] PATH= (see [[file:gabbrev.org][gabbrev]]).
+gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] [--transfer KEY] PATH= (see [[file:gabbrev.org][gabbrev]]).
 
 ** Troubleshooting
 :PROPERTIES:
@@ -344,6 +360,7 @@ gabbrev gained the verb that pastes: =gabbrev-insert-image [--no-restore] [--cho
 - *=;= shows "Stickers are off"* :: the same: standalone gowl has the module off until the config turns it on.
 - *It copies instead of pasting* :: =gowl-msg sticker-rule-test APP_ID= names the rule.  The toast says why too.
 - *It pastes nothing into an application* :: some take only one image type: the PNG twin covers most; =wl-paste -l= right after a copy shows what was offered.
+- *A Flatpak application attaches an empty file* :: the clipboard offered =text/uri-list= instead of a portal key, so the document portal was not reachable when the sticker was copied.  =wl-paste -l= shows which; =systemctl --user status xdg-document-portal= and =findmnt /run/user/$UID/doc= show whether the portal is running AND mounted (a restarted portal can be running with nothing mounted -- =systemctl --user restart xdg-document-portal= fixes it, and Flatpak applications cannot even start until it does).
 - *A pack is missing* :: =gowl-sticker doctor= lists packs that did not load and why.
 - *An import was refused* :: the error names the file and the rule; nothing was written.
 - *Thumbnails of WebP or GIF are blank* :: image loading is gdk-pixbuf's (through glycin on current Fedora); install =webp-pixbuf-loader= where gdk-pixbuf has no WebP loader of its own.

@@ -153,6 +153,7 @@ LIB_SRCS := \
 	src/core/gowl-client.c \
 	src/core/gowl-seat.c \
 	src/core/gowl-app-class.c \
+	src/core/gowl-file-transfer.c \
 	src/core/gowl-keyboard-group.c \
 	src/core/gowl-cursor.c \
 	src/core/gowl-layer-surface.c \
@@ -285,6 +286,7 @@ LIB_HDRS := \
 	src/core/gowl-client.h \
 	src/core/gowl-seat.h \
 	src/core/gowl-app-class.h \
+	src/core/gowl-file-transfer.h \
 	src/core/gowl-keyboard-group.h \
 	src/core/gowl-cursor.h \
 	src/core/gowl-layer-surface.h \
@@ -614,6 +616,8 @@ $(OUTDIR)/test-animation-scene: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs pix
 # test-ipc speaks to the headless compositor's socket as a plain client.
 $(OUTDIR)/test-ipc: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs gio-unix-2.0 json-glib-1.0)
 $(OBJDIR)/tests/test-ipc.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0 json-glib-1.0)
+$(OBJDIR)/tests/test-file-transfer.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0)
+$(OUTDIR)/test-file-transfer: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs gio-unix-2.0)
 
 # test-protocols connects a real Wayland client to the headless
 # compositor to read its registry.

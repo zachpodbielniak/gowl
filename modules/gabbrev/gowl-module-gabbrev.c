@@ -66,7 +66,7 @@
  *   gabbrev-clear                  drop every runtime source
  *   gabbrev-expand TRIGGER|ID      type a match into the focused window
  *   gabbrev-insert TEXT            type TEXT (keys or paste, as configured)
- *   gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] PATH
+ *   gabbrev-insert-image [--no-restore] [--chord CHORD] [--png PNG] [--transfer KEY] PATH
  *                                  paste an image (its own type, PNG,
  *                                  and a file URI) into the focused window
  *   gabbrev-render [--id ID] [--custom FORM] TRIGGER|ID
@@ -123,6 +123,7 @@
 #include "util/gowl-filter.h"
 #include "stickers/gowl-sticker-image.h"
 #include "core/gowl-app-class.h"
+#include "core/gowl-file-transfer.h"
 #include "gabbrev/gowl-gabbrev.h"
 #include "gabbrev/gowl-gabbrev-private.h"
 #include "macro/gowl-macro.h"
@@ -2411,8 +2412,12 @@ add_offer(
  * may call a WebP `x.png'), then a PNG of it when the match names one
  * (match->image_png; many applications take nothing but PNG, and an
  * animated GIF or WebP pasted into one of those would otherwise paste
- * nothing), then the file as text/uri-list, which file managers and
- * chat clients that upload attachments prefer.
+ * nothing), then the file, which file managers and chat clients that
+ * upload attachments prefer: as the document-portal transfer key the
+ * caller registered (match->image_transfer), else as text/uri-list.
+ * Never both -- a sandboxed reader that takes the uri-list gets a path
+ * outside its sandbox and attaches an empty file; without one it falls
+ * back to the image.
  *
  * Nothing here decodes: converting a GIF or WebP would run an image
  * loader on the compositor thread.  The caller (the stickers module)
@@ -2451,6 +2456,17 @@ image_offers(
 			add_offer(set, "image/png", g_bytes_new_take(png, plen));
 	}
 
+	if (m->image_transfer != NULL) {
+		gsize klen;
+
+		/* The key with its NUL, as GTK writes it. */
+		klen = strlen(m->image_transfer) + 1;
+		add_offer(set, GOWL_FILE_TRANSFER_MIME,
+		          g_bytes_new(m->image_transfer, klen));
+		add_offer(set, GOWL_FILE_TRANSFER_MIME_LEGACY,
+		          g_bytes_new(m->image_transfer, klen));
+		return TRUE;
+	}
 	uri = g_filename_to_uri(m->image_path, NULL, NULL);
 	if (uri != NULL) {
 		gchar *line;
@@ -5333,11 +5349,12 @@ gab_handle_command(
 		g_autoptr(GabbrevMatch) m = NULL;
 		g_autofree gchar *chord = NULL;
 		g_autofree gchar *png = NULL;
+		g_autofree gchar *transfer = NULL;
 		gboolean no_restore = FALSE;
 		const gchar *rest = arg;
 
-		/* [--no-restore] [--chord CHORD] [--png PNG] PATH; PATH runs to the end, so
-		   it may hold spaces. */
+		/* [--no-restore] [--chord CHORD] [--png PNG] [--transfer KEY] PATH;
+		   PATH runs to the end, so it may hold spaces. */
 		for (;;) {
 			const gchar *v;
 			const gchar *sp;
@@ -5351,18 +5368,24 @@ gab_handle_command(
 				v = rest + 8;
 			else if (g_str_has_prefix(rest, "--png "))
 				v = rest + 6;
+			else if (g_str_has_prefix(rest, "--transfer "))
+				v = rest + 11;
 			else
 				break;
 			sp = strchr(v, ' ');
 			if (sp == NULL)
 				return g_strdup("ERROR usage: gabbrev-insert-image "
-				                "[--no-restore] [--chord CHORD] [--png PNG] PATH");
+				                "[--no-restore] [--chord CHORD] [--png PNG] "
+				                "[--transfer KEY] PATH");
 			if (rest[2] == 'c') {
 				g_free(chord);
 				chord = g_strndup(v, (gsize)(sp - v));
-			} else {
+			} else if (rest[2] == 'p') {
 				g_free(png);
 				png = g_strndup(v, (gsize)(sp - v));
+			} else {
+				g_free(transfer);
+				transfer = g_strndup(v, (gsize)(sp - v));
 			}
 			rest = sp + 1;
 		}
@@ -5373,6 +5396,7 @@ gab_handle_command(
 		g_clear_pointer(&m->replace, g_free);
 		m->image_path = g_strdup(rest);
 		m->image_png = g_steal_pointer(&png);
+		m->image_transfer = g_steal_pointer(&transfer);
 		m->paste_shortcut = g_steal_pointer(&chord);
 		m->no_restore = no_restore;
 		return expand_now(self, m, ORIGIN_EXPAND, NULL, NULL);

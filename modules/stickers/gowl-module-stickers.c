@@ -96,6 +96,7 @@
 #include "core/gowl-client.h"
 #include "core/gowl-seat.h"
 #include "core/gowl-app-class.h"
+#include "core/gowl-file-transfer.h"
 #include "stickers/gowl-sticker.h"
 #include "stickers/gowl-sticker-store.h"
 
@@ -134,6 +135,7 @@ typedef struct {
 	gchar       *sticker_id;
 	gchar       *path;
 	gchar       *png;          /* filled by the worker, may stay NULL */
+	gchar       *transfer;     /* the worker's document-portal key, may stay NULL */
 	gchar       *mime;
 	Action       action;
 	gboolean     explicit_copy;
@@ -193,6 +195,7 @@ request_free(Request *r)
 	g_free(r->sticker_id);
 	g_free(r->path);
 	g_free(r->png);
+	g_free(r->transfer);
 	g_free(r->mime);
 	g_free(r->reason);
 	g_free(r->chord);
@@ -240,8 +243,15 @@ typedef struct {
  * worker:
  *
  * Off the compositor's thread: make the PNG twin of a GIF or WebP (an
- * image loader may take a long time, or run a sandboxed helper), then
+ * image loader may take a long time, or run a sandboxed helper), and
+ * register the file with the document portal (a D-Bus round trip), then
  * hand the request back.  No GLib main context is touched.
+ *
+ * The portal key is what lets a Flatpak application have the FILE: the
+ * path itself, as text/uri-list, is outside its sandbox, and such an
+ * application attached an empty `sticker-14.webp'.  Without a portal
+ * (no session bus, a bare test compositor) the key stays NULL and the
+ * path is offered as before.
  */
 static gpointer
 worker(gpointer data)
@@ -256,6 +266,17 @@ worker(gpointer data)
 	if (w->request->png == NULL)
 		g_debug("stickers: no PNG twin of %s: %s", w->request->path,
 		        err ? err->message : "?");
+	{
+		const gchar *paths[2];
+		g_autoptr(GError) ft_err = NULL;
+
+		paths[0] = w->request->path;
+		paths[1] = NULL;
+		w->request->transfer = gowl_file_transfer_start(paths, &ft_err);
+		if (w->request->transfer == NULL)
+			g_debug("stickers: no portal transfer of %s: %s", w->request->path,
+			        ft_err ? ft_err->message : "?");
+	}
 	g_async_queue_push(w->shared->done, w->request);
 	one = 1;
 	if (w->shared->fd >= 0 && write(w->shared->fd, &one, sizeof(one)) < 0)
@@ -399,8 +420,13 @@ notify(
  * put_on_clipboard:
  *
  * The sticker on the clipboard in every form we have: its own bytes,
- * the PNG twin, and its file URI.  Not transient: the user asked for
- * it, so the history may keep it.
+ * the PNG twin, and the file -- as a document-portal transfer key when
+ * the worker got one, which sandboxed and unsandboxed readers both turn
+ * into a file they can open, else as its file URI.  Never both: a
+ * Flatpak reader that prefers text/uri-list gets a name it cannot open
+ * and attaches nothing, while one that finds no file at all takes the
+ * image.  Not transient: the user asked for it, so the history may
+ * keep it.
  */
 static gboolean
 put_on_clipboard(
@@ -429,7 +455,18 @@ put_on_clipboard(
 		g_ptr_array_add(mimes, g_strdup("image/png"));
 		g_ptr_array_add(datas, g_bytes_new_take(data, len));
 	}
-	uri = g_filename_to_uri(r->path, NULL, NULL);
+	if (r->transfer != NULL) {
+		gsize klen;
+
+		/* The key with its NUL, as GTK writes it. */
+		klen = strlen(r->transfer) + 1;
+		g_ptr_array_add(mimes, g_strdup(GOWL_FILE_TRANSFER_MIME));
+		g_ptr_array_add(datas, g_bytes_new(r->transfer, klen));
+		g_ptr_array_add(mimes, g_strdup(GOWL_FILE_TRANSFER_MIME_LEGACY));
+		g_ptr_array_add(datas, g_bytes_new(r->transfer, klen));
+	} else {
+		uri = g_filename_to_uri(r->path, NULL, NULL);
+	}
 	if (uri != NULL) {
 		gchar *line;
 
@@ -531,10 +568,11 @@ finish_request(
 		return;
 	}
 
-	/* gabbrev-insert-image [--no-restore] --chord C [--png P] PATH.  The
-	   chord and the twin's path hold no spaces (a chord is `ctrl+v'; the
-	   twin is named by its hash -- skipped if the cache folder itself
-	   has a space); the sticker's path goes last because it may. */
+	/* gabbrev-insert-image [--no-restore] --chord C [--png P]
+	   [--transfer KEY] PATH.  The chord, the twin's path and the portal
+	   key hold no spaces (a chord is `ctrl+v'; the twin is named by its
+	   hash -- skipped if the cache folder itself has a space; a key with
+	   one is skipped too); the sticker's path goes last because it may. */
 	{
 		GString *cmd;
 		gboolean twin;
@@ -547,6 +585,9 @@ finish_request(
 		g_string_append_printf(cmd, "--chord %s ", r->chord);
 		if (twin)
 			g_string_append_printf(cmd, "--png %s ", r->png);
+		if (r->transfer != NULL && *r->transfer != '\0' &&
+		    strpbrk(r->transfer, " \t\r\n") == NULL)
+			g_string_append_printf(cmd, "--transfer %s ", r->transfer);
 		g_string_append(cmd, r->path);
 		line = g_string_free(cmd, FALSE);
 	}
@@ -1170,6 +1211,8 @@ stk_on_shutdown(
 	self = GOWL_MODULE_STICKERS(handler);
 	stop_listening(self);
 	self->active = FALSE;
+	/* The files we handed out go with us. */
+	gowl_file_transfer_stop_all();
 }
 
 static void

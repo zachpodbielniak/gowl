@@ -111,6 +111,7 @@
 #include "core/gowl-client.h"
 #include "core/gowl-seat.h"
 #include "core/gowl-app-class.h"
+#include "core/gowl-file-transfer.h"
 #include "core/gowl-keyboard-group.h"
 #include "core/gowl-cursor.h"
 #include "core/gowl-layer-surface.h"

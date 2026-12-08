@@ -230,6 +230,14 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   `data/default-config.yaml`.  `test-stickers-menu` covers the menu's
   `:` (emoji) and `;` (stickers) searches and the hint row a missing
   module gets
+- `test-file-transfer` -- handing a file to the document portal
+  (`src/core/gowl-file-transfer.c`, what a sticker copy/paste offers
+  instead of a bare `text/uri-list`, which a Flatpak app cannot open and
+  attaches as an empty file): a fake FileTransfer portal on a GTestDBus
+  bus checks the transfer is read-only and NOT autostop (a clipboard is
+  pasted twice), that the portal receives the file's own descriptor, that
+  a missing file asks the portal nothing, the keep-8 ring and stop-all,
+  and that no session bus is an error and never an autolaunch
 - `test-bar-util` -- the pure helpers behind the shipped bar plugins,
   `modules/bar/bar-util.c`: which command lines need a shell (an argv
   parser hands `$(slurp)` and `&&` to the program as arguments); ANSI

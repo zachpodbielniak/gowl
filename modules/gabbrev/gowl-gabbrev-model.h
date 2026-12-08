@@ -156,6 +156,7 @@ typedef struct {
 	gchar            *replace;       /* NULL with image/html */
 	gchar            *image_path;
 	gchar            *image_png;     /* a PNG of image_path, also offered */
+	gchar            *image_transfer; /* a document-portal key for image_path */
 	gboolean          no_restore;    /* leave the pasted thing on the clipboard */
 	gchar            *html;
 	gboolean          markdown;      /* replace came from `markdown:' */

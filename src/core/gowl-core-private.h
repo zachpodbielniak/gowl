@@ -1364,6 +1364,15 @@ void gowl_compositor_warp_absolute_constrained  (GowlCompositor          *self,
                                                  gdouble                  nx,
                                                  gdouble                  ny);
 
+/* A pen tip or barrel button emulating a mouse button (gowl-tablet.c):
+ * the whole button decision a real pointer gets -- focus on click, the
+ * bar, modules, the end of a grab -- not just the seat.  A real device,
+ * so the recorder and the InputCapture diversion apply. */
+void gowl_compositor_handle_pointer_button      (GowlCompositor *self,
+                                                 guint32         button,
+                                                 guint32         state,
+                                                 guint32         time_msec);
+
 /* colour parsing: "#rrggbb" or "#rrggbbaa" -> float[4] */
 void gowl_color_parse_to_floats   (const gchar *hex, float out[4]);
 

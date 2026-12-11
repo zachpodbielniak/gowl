@@ -14723,6 +14723,21 @@ compositor_handle_button(
 			gowl_compositor_motionnotify(self, 0);
 	}
 }
+/* See gowl-core-private.h. */
+void
+gowl_compositor_handle_pointer_button(
+	GowlCompositor *self,
+	guint32         button,
+	guint32         state,
+	guint32         time_msec
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	if (self->wlr_seat == NULL)
+		return;
+	compositor_handle_button(self, button, state, time_msec, FALSE);
+}
+
 /**
  * on_cursor_button:
  *

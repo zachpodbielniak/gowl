@@ -23,7 +23,9 @@
  *   - a release a module takes still ends the press A was given;
  *   - while locked, nothing reaches A: not the pointer focus it had, a
  *     click, the wheel, nor a module's wheel hotkey; and a move running
- *     when the lock comes up ends there.
+ *     when the lock comes up ends there;
+ *   - a pen (a fake tablet; B binds tablet-v2, A does not) releases the
+ *     way it pressed, and a pen click on A is a click: it focuses A.
  *
  * Every case failed before the fix it is named for.
  */
@@ -39,10 +41,15 @@
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_seat.h>
 
+#include <wlr/interfaces/wlr_tablet_tool.h>
+#include <wlr/types/wlr_output_layout.h>
+
 #include "xdg-shell-client-protocol.h"
+#include "tablet-unstable-v2-client-protocol.h"
 
 #include "gowl.h"
 #include "core/gowl-core-private.h"
+#include "core/gowl-tablet.h"
 #include "interfaces/gowl-mouse-handler.h"
 #include "module/gowl-module-manager.h"
 
@@ -158,6 +165,9 @@ typedef struct {
 	struct wl_data_device *data_device;
 	struct wl_data_source *source;
 	struct xdg_wm_base   *wm_base;
+	struct zwp_tablet_manager_v2 *tablet_mgr;
+	struct zwp_tablet_seat_v2    *tablet_seat;
+	gboolean              speaks_tablet;   /* bind tablet-v2 */
 	struct wl_surface    *surface;
 	struct xdg_surface   *xdg_surface;
 	struct xdg_toplevel  *toplevel;
@@ -336,6 +346,11 @@ on_global(void *data, struct wl_registry *reg, uint32_t name,
 	else if (g_strcmp0(iface, xdg_wm_base_interface.name) == 0)
 		c->wm_base = wl_registry_bind(reg, name,
 		                              &xdg_wm_base_interface, 1);
+	else if (c->speaks_tablet
+	         && g_strcmp0(iface, zwp_tablet_manager_v2_interface.name) == 0)
+		c->tablet_mgr = wl_registry_bind(reg, name,
+		                                 &zwp_tablet_manager_v2_interface,
+		                                 1);
 }
 
 static void
@@ -393,6 +408,12 @@ client_thread(gpointer data)
 		wl_display_disconnect(c->display);
 		return NULL;
 	}
+	/* A tablet seat is what makes this client's surfaces accept
+	 * tablet-v2 (wlr_surface_accepts_tablet_v2()); nothing it is sent
+	 * there is read. */
+	if (c->tablet_mgr != NULL)
+		c->tablet_seat = zwp_tablet_manager_v2_get_tablet_seat(
+			c->tablet_mgr, c->seat);
 	c->pointer = wl_seat_get_pointer(c->seat);
 	wl_pointer_add_listener(c->pointer, &pointer_listener, c);
 	c->data_device = wl_data_device_manager_get_data_device(c->ddm,
@@ -516,6 +537,9 @@ rig_up(Rig *r, gboolean sloppy)
 	r->cb.socket = r->ca.socket;
 	r->ca.title = "win-a";
 	r->cb.title = "win-b";
+	/* B is the tablet-aware one: an inking canvas beside A's plain
+	 * widgets. */
+	r->cb.speaks_tablet = TRUE;
 	r->ta = g_thread_new("a", client_thread, &r->ca);
 	pump(r, 100);
 	r->tb = g_thread_new("b", client_thread, &r->cb);
@@ -946,6 +970,131 @@ test_lock_ends_a_move(void)
 	rig_down(&r);
 }
 
+/* ── A pen ───────────────────────────────────────────────────────── */
+
+/*
+ * A tablet device and a pen of our own, handed straight to
+ * gowl_tablet_new_device() the way the backend's new-input handler
+ * does, and driven by emitting the events libinput would.
+ */
+typedef struct {
+	struct wlr_tablet      tablet;
+	struct wlr_tablet_tool tool;
+} Pen;
+
+static const struct wlr_tablet_impl pen_impl = { .name = "test-pen" };
+
+static void
+pen_up(Rig *r, Pen *p)
+{
+	memset(p, 0, sizeof(*p));
+	wlr_tablet_init(&p->tablet, &pen_impl, "test-pen");
+	p->tool.type = WLR_TABLET_TOOL_TYPE_PEN;
+	wl_signal_init(&p->tool.events.destroy);
+	g_assert_true(gowl_tablet_new_device(r->compositor, &p->tablet.base));
+	pump(r, 50);   /* the clients hear about the tablet */
+}
+
+static void
+pen_down(Rig *r, Pen *p)
+{
+	(void)r;
+	wl_signal_emit_mutable(&p->tool.events.destroy, &p->tool);
+	wlr_tablet_finish(&p->tablet);
+}
+
+/* Moves the pen to layout position @x, @y. */
+static void
+pen_move(Rig *r, Pen *p, gdouble x, gdouble y)
+{
+	struct wlr_tablet_tool_axis_event ev;
+	struct wlr_box box;
+
+	wlr_output_layout_get_box(r->compositor->output_layout, NULL, &box);
+	memset(&ev, 0, sizeof ev);
+	ev.tablet = &p->tablet;
+	ev.tool = &p->tool;
+	ev.updated_axes = WLR_TABLET_TOOL_AXIS_X | WLR_TABLET_TOOL_AXIS_Y;
+	ev.x = (x - box.x) / (gdouble)box.width;
+	ev.y = (y - box.y) / (gdouble)box.height;
+	wl_signal_emit_mutable(&p->tablet.events.axis, &ev);
+	pump(r, 20);
+}
+
+static void
+pen_tip(Rig *r, Pen *p, gboolean down)
+{
+	struct wlr_tablet_tool_tip_event ev;
+
+	memset(&ev, 0, sizeof ev);
+	ev.tablet = &p->tablet;
+	ev.tool = &p->tool;
+	ev.state = down ? WLR_TABLET_TOOL_TIP_DOWN : WLR_TABLET_TOOL_TIP_UP;
+	wl_signal_emit_mutable(&p->tablet.events.tip, &ev);
+	pump(r, 30);
+}
+
+/*
+ * A stroke that begins on A (plain: the pen is a mouse there) and is
+ * lifted over B (tablet-aware).  The press went to the seat as
+ * BTN_LEFT, so the release must too; deciding it by what was under the
+ * pen at the time sent a tool up instead, and the seat held BTN_LEFT
+ * for good.  And the press is a click in every sense: it focuses A.
+ */
+static void
+test_pen_release_follows_its_press(void)
+{
+	Rig r;
+	Pen pen;
+
+	RIG_OR_SKIP(&r, FALSE);
+	pen_up(&r, &pen);
+
+	gowl_compositor_focus_client(r.compositor, r.b, TRUE);
+	pen_move(&r, &pen, 200, 200);
+	pen_tip(&r, &pen, TRUE);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 1);
+	/* Focus on click, which the seat-only path never did. */
+	g_assert_true(gowl_compositor_get_focused_client(r.compositor) == r.a);
+
+	pen_move(&r, &pen, 700, 200);
+	pen_tip(&r, &pen, FALSE);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 1);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+
+	pen_down(&r, &pen);
+	rig_down(&r);
+}
+
+/*
+ * A stroke that begins on B (ink) and is lifted over A ends as ink: no
+ * pointer button is left down, and A is not clicked.
+ */
+static void
+test_pen_ink_stays_ink(void)
+{
+	Rig r;
+	Pen pen;
+
+	RIG_OR_SKIP(&r, FALSE);
+	pen_up(&r, &pen);
+
+	pen_move(&r, &pen, 700, 200);
+	pen_tip(&r, &pen, TRUE);
+	g_assert_cmpint(client_count(&r.cb, &r.cb.presses), ==, 0);
+	pen_move(&r, &pen, 200, 200);
+	pen_tip(&r, &pen, FALSE);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 0);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 0);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+
+	pen_down(&r, &pen);
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -968,6 +1117,10 @@ main(int argc, char *argv[])
 	                test_locked_pointer_reaches_no_window);
 	g_test_add_func("/pointer-grab/lock-ends-a-move",
 	                test_lock_ends_a_move);
+	g_test_add_func("/pointer-grab/pen-release-follows-its-press",
+	                test_pen_release_follows_its_press);
+	g_test_add_func("/pointer-grab/pen-ink-stays-ink",
+	                test_pen_ink_stays_ink);
 
 	return g_test_run();
 }

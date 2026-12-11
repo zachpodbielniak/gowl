@@ -38,6 +38,18 @@
  * Which one a given event takes is decided per motion, by asking
  * whether the surface under the tool accepts tablet-v2.  A tool can
  * therefore cross from an inking buffer onto a menu and keep working.
+ *
+ * Except while it is pressed.  A press is routed once, and everything
+ * until its release follows it: a stroke begun as a mouse drag stays a
+ * mouse drag over an inking canvas, a stroke begun as ink stays ink
+ * over a plain widget, and the release goes the way the press went.
+ * Deciding the release by what was under the pen at the time is how a
+ * press sent as BTN_LEFT ended as a tool up, leaving the seat holding
+ * BTN_LEFT for good -- after which every click, from any device, was
+ * dropped as a repeat.  The emulated button goes through the
+ * compositor's whole button path (gowl_compositor_handle_pointer_button),
+ * not straight to the seat, so focus on click, the bar, modules and the
+ * end of a window drag work with a pen as they do with a mouse.
  */
 
 #include "gowl-tablet.h"
@@ -90,6 +102,49 @@ tablet_button_to_pointer(guint32 button)
 	}
 }
 
+/* The barrel buttons button_route is indexed by. */
+static const guint32 barrel_buttons[GOWL_TABLET_BARREL_BUTTONS] = {
+	BTN_STYLUS, BTN_STYLUS2, BTN_STYLUS3
+};
+
+/* The slot in button_route for a barrel button, or -1 for one gowl
+ * does not track (an unusual tool; its release is decided as before). */
+static gint
+tablet_button_slot(guint32 button)
+{
+	gint i;
+
+	for (i = 0; i < GOWL_TABLET_BARREL_BUTTONS; i++)
+		if (barrel_buttons[i] == button)
+			return i;
+	return -1;
+}
+
+/*
+ * Ends a stroke: the release for the tip, sent the way its press went.
+ * Called by the tip coming up and by the pen leaving proximity with the
+ * tip still down, which nothing else would ever end.
+ */
+static void
+tablet_tip_release(GowlTabletTool *tool, guint32 time_msec)
+{
+	switch (tool->tip_route) {
+	case GOWL_TABLET_ROUTE_TABLET:
+		wlr_tablet_v2_tablet_tool_notify_up(tool->tool_v2);
+		break;
+	case GOWL_TABLET_ROUTE_POINTER:
+		gowl_compositor_handle_pointer_button(
+			tool->compositor, BTN_LEFT,
+			WL_POINTER_BUTTON_STATE_RELEASED, time_msec);
+		break;
+	case GOWL_TABLET_ROUTE_NONE:
+	default:
+		break;
+	}
+	tool->tip_route = GOWL_TABLET_ROUTE_NONE;
+	tool->tip_down = FALSE;
+}
+
 static void on_tool_destroy (struct wl_listener *listener, void *data);
 
 /*
@@ -129,6 +184,38 @@ tablet_tool_get(GowlCompositor         *self,
 	return tool;
 }
 
+/*
+ * The release of barrel button @button, sent the way its press went;
+ * nothing for a button that is not down.
+ */
+static void
+tablet_button_release(GowlTabletTool *tool, guint32 button,
+                      guint32 time_msec)
+{
+	gint slot = tablet_button_slot(button);
+
+	if (slot < 0)
+		return;
+	switch (tool->button_route[slot]) {
+	case GOWL_TABLET_ROUTE_TABLET:
+		/* The tool notifier takes the PAD button-state enum --
+		 * that is wlroots' own signature, not a mistake here. */
+		wlr_tablet_v2_tablet_tool_notify_button(
+			tool->tool_v2, button,
+			ZWP_TABLET_PAD_V2_BUTTON_STATE_RELEASED);
+		break;
+	case GOWL_TABLET_ROUTE_POINTER:
+		gowl_compositor_handle_pointer_button(
+			tool->compositor, tablet_button_to_pointer(button),
+			WL_POINTER_BUTTON_STATE_RELEASED, time_msec);
+		break;
+	case GOWL_TABLET_ROUTE_NONE:
+	default:
+		break;
+	}
+	tool->button_route[slot] = GOWL_TABLET_ROUTE_NONE;
+}
+
 /* ── Event handlers ──────────────────────────────────────────────── */
 
 /*
@@ -162,10 +249,22 @@ on_tablet_axis(struct wl_listener *listener, void *data)
 
 	surface = tablet_surface_under(self, &sx, &sy);
 
-	if (surface != NULL
-	    && wlr_surface_accepts_tablet_v2(surface, tablet->tablet_v2)) {
-		wlr_tablet_v2_tablet_tool_notify_proximity_in(
-			tool->tool_v2, tablet->tablet_v2, surface);
+	/* A stroke keeps the route its press took (see the top of the
+	 * file): a mouse drag stays one over an inking canvas, and ink
+	 * stays ink, measured from where its surface was, past a plain
+	 * widget.  Only a pen that is not pressed is routed per motion. */
+	if (tool->tip_route == GOWL_TABLET_ROUTE_TABLET
+	    || (tool->tip_route != GOWL_TABLET_ROUTE_POINTER
+	        && surface != NULL
+	        && wlr_surface_accepts_tablet_v2(surface,
+	                                         tablet->tablet_v2))) {
+		if (tool->tip_route == GOWL_TABLET_ROUTE_TABLET) {
+			sx = self->wlr_cursor->x - tool->tip_origin_x;
+			sy = self->wlr_cursor->y - tool->tip_origin_y;
+		} else {
+			wlr_tablet_v2_tablet_tool_notify_proximity_in(
+				tool->tool_v2, tablet->tablet_v2, surface);
+		}
 		wlr_tablet_v2_tablet_tool_notify_motion(tool->tool_v2, sx, sy);
 
 		if (ev->updated_axes & WLR_TABLET_TOOL_AXIS_PRESSURE)
@@ -215,12 +314,16 @@ on_tablet_proximity(struct wl_listener *listener, void *data)
 		return;
 
 	if (ev->state == WLR_TABLET_TOOL_PROXIMITY_OUT) {
+		gint i;
+
 		/* A pen lifted mid-stroke must not leave the client believing
-		 * the tip is still down; nothing else will ever tell it. */
-		if (tool->tip_down) {
-			wlr_tablet_v2_tablet_tool_notify_up(tool->tool_v2);
-			tool->tip_down = FALSE;
-		}
+		 * the tip is still down; nothing else will ever tell it.
+		 * Nor a barrel button held as it left. */
+		if (tool->tip_route != GOWL_TABLET_ROUTE_NONE)
+			tablet_tip_release(tool, ev->time_msec);
+		for (i = 0; i < GOWL_TABLET_BARREL_BUTTONS; i++)
+			tablet_button_release(tool, barrel_buttons[i],
+			                      ev->time_msec);
 		wlr_tablet_v2_tablet_tool_notify_proximity_out(tool->tool_v2);
 		return;
 	}
@@ -249,26 +352,39 @@ on_tablet_tip(struct wl_listener *listener, void *data)
 	if (tool == NULL)
 		return;
 
+	/* Up: the way it went down, whatever is under the pen now. */
+	if (ev->state != WLR_TABLET_TOOL_TIP_DOWN) {
+		tablet_tip_release(tool, ev->time_msec);
+		return;
+	}
+	/* A second down without an up between (a device that lost one)
+	 * ends the first stroke before beginning the next. */
+	if (tool->tip_route != GOWL_TABLET_ROUTE_NONE)
+		tablet_tip_release(tool, ev->time_msec);
+
 	surface = tablet_surface_under(self, &sx, &sy);
+	tool->tip_down = TRUE;
 
 	if (surface != NULL
 	    && wlr_surface_accepts_tablet_v2(surface, tablet->tablet_v2)) {
-		if (ev->state == WLR_TABLET_TOOL_TIP_DOWN) {
-			wlr_tablet_v2_tablet_tool_notify_down(tool->tool_v2);
-			tool->tip_down = TRUE;
-		} else {
-			wlr_tablet_v2_tablet_tool_notify_up(tool->tool_v2);
-			tool->tip_down = FALSE;
-		}
+		/* Proximity in first: a tip can come down on a surface the
+		 * last motion did not reach (the pen moved onto it in the
+		 * same frame), and a down for no surface goes nowhere. */
+		wlr_tablet_v2_tablet_tool_notify_proximity_in(
+			tool->tool_v2, tablet->tablet_v2, surface);
+		wlr_tablet_v2_tablet_tool_notify_down(tool->tool_v2);
+		/* wlroots' implicit tool grab keeps the stroke on this
+		 * surface until the up, wherever the pen goes. */
+		wlr_tablet_tool_v2_start_implicit_grab(tool->tool_v2);
+		tool->tip_route = GOWL_TABLET_ROUTE_TABLET;
+		tool->tip_origin_x = self->wlr_cursor->x - sx;
+		tool->tip_origin_y = self->wlr_cursor->y - sy;
 		return;
 	}
 
-	wlr_seat_pointer_notify_button(
-		self->wlr_seat, ev->time_msec, BTN_LEFT,
-		ev->state == WLR_TABLET_TOOL_TIP_DOWN
-		? WL_POINTER_BUTTON_STATE_PRESSED
-		: WL_POINTER_BUTTON_STATE_RELEASED);
-	tool->tip_down = (ev->state == WLR_TABLET_TOOL_TIP_DOWN);
+	tool->tip_route = GOWL_TABLET_ROUTE_POINTER;
+	gowl_compositor_handle_pointer_button(self, BTN_LEFT,
+		WL_POINTER_BUTTON_STATE_PRESSED, ev->time_msec);
 }
 
 /* Barrel buttons, routed the same way as the tip. */
@@ -280,16 +396,39 @@ on_tablet_button(struct wl_listener *listener, void *data)
 	GowlCompositor *self = tablet->compositor;
 	GowlTabletTool *tool;
 	struct wlr_surface *surface;
+	GowlTabletRoute route;
 	gdouble sx = 0, sy = 0;
+	gint slot;
 
 	tool = tablet_tool_get(self, ev->tool);
 	if (tool == NULL)
 		return;
 
-	surface = tablet_surface_under(self, &sx, &sy);
+	slot = tablet_button_slot(ev->button);
 
-	if (surface != NULL
-	    && wlr_surface_accepts_tablet_v2(surface, tablet->tablet_v2)) {
+	/* A tracked button comes up the way it went down. */
+	if (ev->state != WLR_BUTTON_PRESSED && slot >= 0) {
+		tablet_button_release(tool, ev->button, ev->time_msec);
+		return;
+	}
+
+	/* A stroke in progress decides for the buttons pressed during
+	 * it; otherwise the surface under the pen does. */
+	if (tool->tip_route == GOWL_TABLET_ROUTE_TABLET)
+		route = GOWL_TABLET_ROUTE_TABLET;
+	else if (tool->tip_route == GOWL_TABLET_ROUTE_POINTER)
+		route = GOWL_TABLET_ROUTE_POINTER;
+	else {
+		surface = tablet_surface_under(self, &sx, &sy);
+		route = (surface != NULL
+		         && wlr_surface_accepts_tablet_v2(surface,
+		                                          tablet->tablet_v2))
+			? GOWL_TABLET_ROUTE_TABLET : GOWL_TABLET_ROUTE_POINTER;
+	}
+	if (slot >= 0)
+		tool->button_route[slot] = route;
+
+	if (route == GOWL_TABLET_ROUTE_TABLET) {
 		/* The tool notifier takes the PAD button-state enum -- that
 		 * is wlroots' own signature, not a mistake here. */
 		wlr_tablet_v2_tablet_tool_notify_button(
@@ -300,12 +439,12 @@ on_tablet_button(struct wl_listener *listener, void *data)
 		return;
 	}
 
-	wlr_seat_pointer_notify_button(
-		self->wlr_seat, ev->time_msec,
-		tablet_button_to_pointer(ev->button),
+	gowl_compositor_handle_pointer_button(
+		self, tablet_button_to_pointer(ev->button),
 		ev->state == WLR_BUTTON_PRESSED
 		? WL_POINTER_BUTTON_STATE_PRESSED
-		: WL_POINTER_BUTTON_STATE_RELEASED);
+		: WL_POINTER_BUTTON_STATE_RELEASED,
+		ev->time_msec);
 }
 
 /* ── Lifetime ────────────────────────────────────────────────────── */

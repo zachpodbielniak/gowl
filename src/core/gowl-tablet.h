@@ -60,6 +60,23 @@ typedef struct {
  * which is why tools are tracked separately from tablets rather than
  * as a field on one.
  */
+/*
+ * GowlTabletRoute:
+ * @GOWL_TABLET_ROUTE_NONE: not pressed
+ * @GOWL_TABLET_ROUTE_TABLET: pressed as a tablet-v2 tool event
+ * @GOWL_TABLET_ROUTE_POINTER: pressed as an emulated mouse button
+ *
+ * Which way a press went, so its release goes the same way.
+ */
+typedef enum {
+	GOWL_TABLET_ROUTE_NONE,
+	GOWL_TABLET_ROUTE_TABLET,
+	GOWL_TABLET_ROUTE_POINTER
+} GowlTabletRoute;
+
+/* BTN_STYLUS, BTN_STYLUS2, BTN_STYLUS3. */
+#define GOWL_TABLET_BARREL_BUTTONS (3)
+
 typedef struct {
 	GowlCompositor                   *compositor;
 	struct wlr_tablet_v2_tablet_tool *tool_v2;
@@ -69,6 +86,23 @@ typedef struct {
 	 * proximity mid-stroke can be released rather than leaving the
 	 * client believing the pen is still down. */
 	gboolean tip_down;
+
+	/*
+	 * Which way the tip, and each barrel button, went down.  The
+	 * route used to be chosen again for the release, by whatever
+	 * surface was under the pen then -- so a stroke that began on a
+	 * plain window (a mouse click) and ended on a tablet-aware one (a
+	 * tool up) left the seat holding BTN_LEFT for good, and every
+	 * click after it, from any device, was dropped as a repeat.  The
+	 * release follows the press.
+	 */
+	GowlTabletRoute tip_route;
+	GowlTabletRoute button_route[GOWL_TABLET_BARREL_BUTTONS];
+	/* Where the surface the tip went down on was, in layout
+	 * coordinates, for a TABLET stroke that leaves it: the stroke
+	 * stays that surface's (wlroots' implicit tool grab) and its
+	 * coordinates keep counting past the edge. */
+	gdouble tip_origin_x, tip_origin_y;
 
 	struct wl_listener destroy;
 	struct wl_list     link;    /* GowlCompositor.tablet_tools */

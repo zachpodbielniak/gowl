@@ -925,9 +925,19 @@ $(OUTDIR)/test-interactive-resize: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-pro
 $(OBJDIR)/tests/test-interactive-resize.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 # The pointer's grabs (implicit, move/resize, a window's own move
 # request, a drop) with real xdg clients that hold a wl_pointer.
-$(OUTDIR)/test-pointer-grab: $(OBJDIR)/tests/xdg-shell-protocol.o
-$(OBJDIR)/tests/test-pointer-grab.o: xdg-shell-client-protocol.h
-$(OUTDIR)/test-pointer-grab: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+# It drives a pen too, and one of its windows binds tablet-v2.
+$(OUTDIR)/test-pointer-grab: $(OBJDIR)/tests/xdg-shell-protocol.o $(OBJDIR)/tests/tablet-unstable-v2-protocol.o
+$(OBJDIR)/tests/test-pointer-grab.o: xdg-shell-client-protocol.h tablet-unstable-v2-client-protocol.h
+$(OUTDIR)/test-pointer-grab: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(OBJDIR)/tests/tablet-unstable-v2-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+tablet-unstable-v2-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/tablet/tablet-unstable-v2.xml $@
+tablet-unstable-v2-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/tablet/tablet-unstable-v2.xml $@
+$(OBJDIR)/tests/tablet-unstable-v2-protocol.o: tablet-unstable-v2-protocol.c tablet-unstable-v2-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 $(OBJDIR)/tests/test-pointer-grab.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 $(OUTDIR)/test-stage: $(OBJDIR)/tests/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h

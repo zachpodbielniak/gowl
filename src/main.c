@@ -229,10 +229,10 @@ static const GowlBuiltinModule builtin_modules[] = {
 	},
 	{
 		"pertag",
-		"Per-tag layout state (layout, mfact, nmaster)",
+		"Per-view mfact and nmaster, swapped on pre-arrange (the core keeps each view's layout)",
 		"  pertag:\n"
 		"    enabled: true\n",
-		" *   - pertag: per-tag layout state\n"
+		" *   - pertag: per-view mfact and nmaster\n"
 	},
 	{
 		"floatdesk",
@@ -254,14 +254,14 @@ static const GowlBuiltinModule builtin_modules[] = {
 	},
 	{
 		"swallow",
-		"Window swallowing for terminal-spawned applications",
+		"Window swallowing for terminal-spawned applications (inert: the core does not call it yet)",
 		"  swallow:\n"
 		"    enabled: true\n"
 		"    terminals:\n"
 		"      - \"st-256color\"\n"
 		"      - \"kitty\"\n"
 		"      - \"foot\"\n",
-		" *   - swallow: terminal window swallowing\n"
+		" *   - swallow: terminal window swallowing (inert, not wired)\n"
 	},
 	{
 		"vanitygaps",

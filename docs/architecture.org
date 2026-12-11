@@ -213,14 +213,16 @@ Gowl defines 18 GObject interfaces. A module implements one or more of these to 
 | =GowlStartupHandler=      | =on_startup(compositor)=                                                                            | All handlers called (broadcast).                      |
 | =GowlShutdownHandler=     | =on_shutdown(compositor)=                                                                           | All handlers called (broadcast).                      |
 | =GowlIpcHandler=          | =handle_command(command, args)=                                                                     | First handler returning a result claims the command.  |
-| =GowlTagManager=          | =view_tag(monitor, mask)=, =set_tag(client, mask)=                                                  | First manager returning TRUE claims the operation.    |
+| =GowlTagManager=          | =get_tag_name(index)=, =should_hide_vacant(index)=                                                  | Not dispatched: the core switches views itself (=gowl_compositor_view_tags()=) and nothing asks a manager for a name.  =pertag= implements it; nothing calls it. |
 | =GowlGapProvider=         | =get_gaps(monitor)=                                                                                 | First provider returning non-NULL gaps wins.          |
 | =GowlBarProvider=         | =render_bar(monitor, surface)=, =get_bar_height()=                                                  | First provider returning TRUE claims the bar.         |
 | =GowlScratchpadHandler=   | =is_scratchpad(client)=, =toggle_scratchpad(name)= (the name is ignored)                            | Implemented by the =scratchpad= module.               |
-| =GowlSwallowHandler=      | =should_swallow(parent, child)=, =swallow(parent, child)=, =unswallow(parent)=                      | First handler returning TRUE claims the swallow.      |
+| =GowlSwallowHandler=      | =should_swallow(parent, child)=, =swallow(parent, child)=, =unswallow(parent)=                      | Not dispatched: nothing in the core calls it yet, so the =swallow= module is inert (it says so once in the log). |
 | =GowlStickyHandler=       | =is_sticky(client)=, =set_sticky(client, sticky)=                                                   | First handler returning TRUE claims the operation.    |
 | =GowlCursorProvider=      | =get_cursor_image(mode)=, =set_cursor(image)=                                                       | First provider returning non-NULL claims the cursor.  |
 | =GowlInputRemapper=       | =claims_device(info)=, =map_event(info, event)=, =device_changed(info, claimed)=                    | First ACTIVE remapper only; none active = input path unchanged. See [[#input-remap-arch][Per-device input remapping]]. |
+
+Per-tag layout state is split between the core and a module.  The core remembers which layout each view (tag mask) of a monitor last had (=gowl_layout_get()='s view sync).  The =pertag= module keeps mfact and nmaster per view: it listens to the compositor's =pre-arrange= signal and, when a monitor's view differs from the one it last arranged, stores the old view's values and restores the new one's (the configured defaults for a view never shown).  It does this through the signal, not through =GowlTagManager=, which nothing dispatches.
 
 *** Dispatch Semantics
 :PROPERTIES:

@@ -335,7 +335,11 @@ typedef void (*GowlSeatClipboardReadCallback) (gchar    *text,
  * a signal handler on the dispatch thread: it registers an fd watch
  * on the pipe and returns immediately, so the dispatch loop can
  * flush events to the owning client before the read fires.  The
- * callback is invoked once EOF is reached on the pipe.
+ * callback is invoked once EOF is reached on the pipe -- or with %NULL
+ * once %GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS pass or the source offers
+ * more than %GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES.  It cannot be
+ * cancelled: a caller whose @user_data may go away first uses
+ * gowl_seat_read_clipboard_start().
  *
  * Returns: %TRUE if the async read was scheduled, %FALSE if there
  * is no current selection source or the pipe could not be created.
@@ -364,6 +368,95 @@ gboolean  gowl_seat_read_primary_selection_async (
 	struct wl_event_loop           *loop,
 	GowlSeatClipboardReadCallback   callback,
 	gpointer                        user_data);
+
+/**
+ * GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES:
+ *
+ * The most an asynchronous clipboard read takes in when the caller
+ * passes 0: 16 MiB.  A source that offers more fails the read (the
+ * callback gets %NULL) rather than growing a buffer without end on the
+ * compositor thread.
+ */
+#define GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES ((gsize)16 * 1024 * 1024)
+
+/**
+ * GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS:
+ *
+ * How long an asynchronous clipboard read waits for the source to
+ * finish writing when the caller passes 0: 5 seconds.  A source that
+ * never closes its end (a hung client) fails the read with %NULL
+ * instead of keeping the watch, the buffer and the caller waiting.
+ */
+#define GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS (5000)
+
+/**
+ * GowlSeatClipboardRead:
+ *
+ * An asynchronous clipboard or primary-selection read in flight, from
+ * gowl_seat_read_clipboard_start() or
+ * gowl_seat_read_primary_selection_start().  Opaque.  Valid until its
+ * callback has been called (it is freed right after) or until
+ * gowl_seat_clipboard_read_cancel(): a caller that keeps the handle
+ * clears it in the callback.
+ */
+typedef struct _GowlSeatClipboardRead GowlSeatClipboardRead;
+
+/**
+ * gowl_seat_read_clipboard_start:
+ * @self: a #GowlSeat
+ * @loop: the wl_event_loop to watch the pipe and the deadline on
+ * @max_bytes: the most to accept, 0 for
+ *   %GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES; more fails the read
+ * @timeout_ms: how long to wait for the source, 0 for
+ *   %GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS; longer fails the read
+ * @callback: called once with the text, or %NULL on failure, timeout
+ *   or an oversized source; never from inside this call
+ * @user_data: passed to @callback
+ *
+ * gowl_seat_read_clipboard_async() with limits and a handle to cancel
+ * it.  A caller whose @user_data can go away before the read finishes
+ * (a module being switched off) must cancel the read first.
+ *
+ * Returns: (transfer none) (nullable): the read, or %NULL when there is
+ *   nothing to read (and @callback is not called)
+ */
+GowlSeatClipboardRead *gowl_seat_read_clipboard_start (
+	GowlSeat                       *self,
+	struct wl_event_loop           *loop,
+	gsize                           max_bytes,
+	guint                           timeout_ms,
+	GowlSeatClipboardReadCallback   callback,
+	gpointer                        user_data);
+
+/**
+ * gowl_seat_read_primary_selection_start:
+ * @self: a #GowlSeat
+ * @loop: the wl_event_loop to watch the pipe and the deadline on
+ * @max_bytes: as for gowl_seat_read_clipboard_start()
+ * @timeout_ms: as for gowl_seat_read_clipboard_start()
+ * @callback: as for gowl_seat_read_clipboard_start()
+ * @user_data: passed to @callback
+ *
+ * The primary selection's gowl_seat_read_clipboard_start().
+ *
+ * Returns: (transfer none) (nullable): the read, or %NULL
+ */
+GowlSeatClipboardRead *gowl_seat_read_primary_selection_start (
+	GowlSeat                       *self,
+	struct wl_event_loop           *loop,
+	gsize                           max_bytes,
+	guint                           timeout_ms,
+	GowlSeatClipboardReadCallback   callback,
+	gpointer                        user_data);
+
+/**
+ * gowl_seat_clipboard_read_cancel:
+ * @read: (transfer full): a read whose callback has not run yet
+ *
+ * Stops @read: its pipe is closed, its watch and deadline removed, and
+ * its callback is never called.  Call it on the event loop's thread.
+ */
+void gowl_seat_clipboard_read_cancel (GowlSeatClipboardRead *read);
 
 /**
  * gowl_seat_push_focus_redirect:

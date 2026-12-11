@@ -339,6 +339,9 @@ struct _GowlModuleGabbrev {
 	gboolean            in_key;          /* inside the compositor's key
 	                                        handling: type a moment later */
 	struct wl_event_source *step_timer;
+	GPtrArray          *reads;           /* PendingRead*: clipboard reads
+	                                        in flight, cancelled with
+	                                        their job or the module */
 
 	/* posting from any thread */
 	GMutex              post_lock;
@@ -1841,10 +1844,120 @@ resume_steps(GowlModuleGabbrev *self)
 
 /* --- clipboard save and restore --- */
 
+/*
+ * Clipboard reads in flight.
+ *
+ * A read finishes later, on the event loop, and its callback reaches
+ * back into the module and into a job.  So every read is listed in
+ * self->reads and CANCELLED -- never left to land -- when its job fails
+ * (job_fail()) or the module stops (cancel_all(), from deactivate,
+ * shutdown, the display going and finalize).  Before, the callback was
+ * handed a raw pointer to the module and nothing cancelled it: a
+ * module switched off with a read pending was written to after it was
+ * freed, and a source that never answered kept the job waiting for
+ * good.  (The seat now gives up on such a source by itself, after
+ * GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS.)
+ *
+ * @done runs exactly once: with the text when the read finishes, or
+ * with %NULL and @cancelled when it is cancelled.  @resume says whether
+ * the player may be woken -- not when the whole module is stopping.
+ */
+typedef void (*ReadDone) (GowlModuleGabbrev *self,
+                          Job               *job,
+                          gchar             *text,
+                          gboolean           cancelled,
+                          gboolean           resume,
+                          gpointer           data);
+
 typedef struct {
-	GowlModuleGabbrev *self;
-	Job               *job;
-} SaveCtx;
+	GowlModuleGabbrev     *self;
+	GowlSeatClipboardRead *handle;
+	Job                   *job;      /* a reference, or NULL */
+	ReadDone               done;
+	gpointer               data;
+} PendingRead;
+
+static void
+on_pending_read(
+	gchar    *text,
+	gpointer  data
+){
+	PendingRead *pr = data;
+
+	g_ptr_array_remove(pr->self->reads, pr);
+	pr->done(pr->self, pr->job, text, FALSE, TRUE, pr->data);
+	job_unref(pr->job);
+	g_free(pr);
+}
+
+/*
+ * start_read:
+ * @primary: the primary selection rather than the clipboard
+ * @job: (nullable): the job the read belongs to, cancelled with it
+ *
+ * Returns: %FALSE when there is nothing to read; @done is then not
+ *   called and @data is still the caller's
+ */
+static gboolean
+start_read(
+	GowlModuleGabbrev *self,
+	GowlSeat          *seat,
+	gboolean           primary,
+	Job               *job,
+	ReadDone           done,
+	gpointer           data
+){
+	struct wl_event_loop *loop;
+	PendingRead *pr;
+
+	if (seat == NULL || self->compositor == NULL)
+		return FALSE;
+	loop = gowl_compositor_get_event_loop(self->compositor);
+	if (loop == NULL)
+		return FALSE;
+	pr = g_new0(PendingRead, 1);
+	pr->self = self;
+	pr->job = job != NULL ? job_ref(job) : NULL;
+	pr->done = done;
+	pr->data = data;
+	pr->handle = primary
+		? gowl_seat_read_primary_selection_start(seat, loop, 0, 0,
+		                                         on_pending_read, pr)
+		: gowl_seat_read_clipboard_start(seat, loop, 0, 0,
+		                                 on_pending_read, pr);
+	if (pr->handle == NULL) {
+		job_unref(pr->job);
+		g_free(pr);
+		return FALSE;
+	}
+	g_ptr_array_add(self->reads, pr);
+	return TRUE;
+}
+
+/* Cancels the reads of @job, or every read when @job is NULL. */
+static void
+cancel_reads(
+	GowlModuleGabbrev *self,
+	Job               *job,
+	gboolean           resume
+){
+	guint i = self->reads->len;
+
+	while (i-- > 0) {
+		PendingRead *pr;
+
+		if (i >= self->reads->len)
+			continue;
+		pr = g_ptr_array_index(self->reads, i);
+		if (job != NULL && pr->job != job)
+			continue;
+		g_ptr_array_remove_index(self->reads, i);
+		gowl_seat_clipboard_read_cancel(pr->handle);
+		pr->done(self, pr->job, NULL, TRUE, resume, pr->data);
+		job_unref(pr->job);
+		g_free(pr);
+	}
+}
 
 static void
 saved_on_loop(
@@ -1855,20 +1968,28 @@ saved_on_loop(
 	resume_steps(self);
 }
 
+/* The user's clipboard, kept to be put back after the paste.  A read
+   cancelled kept nothing, so nothing is put back. */
 static void
 on_clipboard_saved(
-	gchar    *text,
-	gpointer  data
+	GowlModuleGabbrev *self,
+	Job               *job,
+	gchar             *text,
+	gboolean           cancelled,
+	gboolean           resume,
+	gpointer           data
 ){
-	SaveCtx *c = data;
-
-	c->job->saved_clipboard = text;
-	c->job->have_saved = TRUE;
-	job_unref(c->job);
+	(void)data;
+	if (!cancelled) {
+		job->saved_clipboard = text;
+		job->have_saved = TRUE;
+	} else {
+		g_free(text);
+	}
 	/* Back on the loop through the post queue, never re-entering the
 	   player from inside a read callback */
-	post(c->self, saved_on_loop, NULL, NULL);
-	g_free(c);
+	if (resume)
+		post(self, saved_on_loop, NULL, NULL);
 }
 
 /* --- text-input-v3 commits --- */
@@ -2028,20 +2149,13 @@ play_one(
 	}
 	case STEP_SAVE_CLIPBOARD: {
 		GowlSeat *seat = seat_of(self);
-		SaveCtx *ctx;
 
 		if (job == NULL || job->have_saved || seat == NULL)
 			return TRUE;
-		ctx = g_new0(SaveCtx, 1);
-		ctx->self = self;
-		ctx->job = job_ref(job);
-		if (!gowl_seat_read_clipboard_async(seat,
-		        gowl_compositor_get_event_loop(self->compositor),
-		        on_clipboard_saved, ctx)) {
+		if (!start_read(self, seat, FALSE, job, on_clipboard_saved,
+		                NULL)) {
 			/* Nothing on the clipboard: nothing to put back */
 			job->have_saved = TRUE;
-			job_unref(ctx->job);
-			g_free(ctx);
 			return TRUE;
 		}
 		return FALSE;
@@ -2272,6 +2386,9 @@ job_fail(
 		gab_notify(self, "Expansion failed", self->last_error);
 	}
 	drop_steps(self, job);
+	/* A read of this job's still in flight would land in a job that is
+	   over; and the player it paused is woken, so what follows plays */
+	cancel_reads(self, job, TRUE);
 	if (job->render != NULL)
 		gabbrev_render_cancel(job->render);
 
@@ -3111,11 +3228,16 @@ resolve_script(
 
 static void
 on_read_for_request(
-	gchar    *text,
-	gpointer  data
+	GowlModuleGabbrev *self,
+	Job               *job,
+	gchar             *text,
+	gboolean           cancelled,
+	gboolean           resume,
+	gpointer           data
 ){
 	GowlGabbrevRequest *req = data;
 
+	(void)self; (void)job; (void)cancelled; (void)resume;
 	gowl_gabbrev_request_return(req, text != NULL ? text : "");
 	g_free(text);
 	gowl_gabbrev_request_unref(req);
@@ -3124,25 +3246,18 @@ on_read_for_request(
 static void
 resolve_clipboard(
 	GowlModuleGabbrev  *self,
+	Job                *job,
 	GowlGabbrevRequest *req,
 	gboolean            primary
 ){
 	GowlSeat *seat = seat_of(self);
-	gboolean ok;
 
 	if (seat == NULL) {
 		gowl_gabbrev_request_return(req, "");
 		return;
 	}
 	gowl_gabbrev_request_ref(req);
-	ok = primary
-		? gowl_seat_read_primary_selection_async(seat,
-		      gowl_compositor_get_event_loop(self->compositor),
-		      on_read_for_request, req)
-		: gowl_seat_read_clipboard_async(seat,
-		      gowl_compositor_get_event_loop(self->compositor),
-		      on_read_for_request, req);
-	if (!ok) {
+	if (!start_read(self, seat, primary, job, on_read_for_request, req)) {
 		gowl_gabbrev_request_return(req, "");
 		gowl_gabbrev_request_unref(req);
 	}
@@ -3162,11 +3277,6 @@ grab_ctx_free(gpointer p)
 	g_free(g);
 }
 
-typedef struct {
-	GowlModuleGabbrev *self;
-	GrabCtx           *grab;
-} GrabRead;
-
 static void
 grab_resume(
 	GowlModuleGabbrev *self,
@@ -3178,20 +3288,28 @@ grab_resume(
 
 static void
 on_grab_read(
-	gchar    *text,
-	gpointer  data
+	GowlModuleGabbrev *self,
+	Job               *job,
+	gchar             *text,
+	gboolean           cancelled,
+	gboolean           resume,
+	gpointer           data
 ){
-	GrabRead *r = data;
+	GrabCtx *g = data;
 
-	if ((text == NULL || *text == '\0') && !r->grab->allow_empty)
-		gowl_gabbrev_request_return_error(r->grab->req, "nothing to grab "
+	(void)job;
+	if (cancelled)
+		gowl_gabbrev_request_return_error(g->req, "the expansion was "
+		                                  "cancelled");
+	else if ((text == NULL || *text == '\0') && !g->allow_empty)
+		gowl_gabbrev_request_return_error(g->req, "nothing to grab "
 		                                  "(the selection was empty)");
 	else
-		gowl_gabbrev_request_return(r->grab->req, text != NULL ? text : "");
+		gowl_gabbrev_request_return(g->req, text != NULL ? text : "");
 	g_free(text);
-	post(r->self, grab_resume, NULL, NULL);
-	grab_ctx_free(r->grab);
-	g_free(r);
+	if (resume)
+		post(self, grab_resume, NULL, NULL);
+	grab_ctx_free(g);
 }
 
 /* After the copy chord: read what it put on the clipboard. */
@@ -3203,29 +3321,23 @@ step_grab_read(
 ){
 	GrabCtx *g = data;
 	GowlSeat *seat = seat_of(self);
-	GrabRead *r;
+	GrabCtx *mine;
 
-	(void)job;
 	if (seat == NULL) {
 		gowl_gabbrev_request_return_error(g->req, "no seat");
 		return TRUE;
 	}
-	r = g_new0(GrabRead, 1);
-	r->self = self;
-	r->grab = g_new0(GrabCtx, 1);
-	r->grab->req = gowl_gabbrev_request_ref(g->req);
-	r->grab->allow_empty = g->allow_empty;
-	if (!gowl_seat_read_clipboard_async(seat,
-	        gowl_compositor_get_event_loop(self->compositor),
-	        on_grab_read, r)) {
+	mine = g_new0(GrabCtx, 1);
+	mine->req = gowl_gabbrev_request_ref(g->req);
+	mine->allow_empty = g->allow_empty;
+	if (!start_read(self, seat, FALSE, job, on_grab_read, mine)) {
 		if (g->allow_empty)
 			gowl_gabbrev_request_return(g->req, "");
 		else
 			gowl_gabbrev_request_return_error(g->req, "nothing to grab "
 			                                  "(the copy put nothing on the "
 			                                  "clipboard)");
-		grab_ctx_free(r->grab);
-		g_free(r);
+		grab_ctx_free(mine);
 		return TRUE;
 	}
 	return FALSE;
@@ -3253,11 +3365,11 @@ resolve_selection(
 	if (scope == NULL)
 		scope = select != NULL ? "custom" : "primary";
 	if (g_strcmp0(scope, "primary") == 0) {
-		resolve_clipboard(self, req, TRUE);
+		resolve_clipboard(self, job, req, TRUE);
 		return;
 	}
 	if (g_strcmp0(scope, "clipboard") == 0) {
-		resolve_clipboard(self, req, FALSE);
+		resolve_clipboard(self, job, req, FALSE);
 		return;
 	}
 	if (select == NULL) {
@@ -4107,7 +4219,7 @@ host_resolve(
 	else if (g_strcmp0(var->type, "script") == 0)
 		resolve_script(self, req);
 	else if (g_strcmp0(var->type, "clipboard") == 0)
-		resolve_clipboard(self, req, FALSE);
+		resolve_clipboard(self, job, req, FALSE);
 	else if (g_strcmp0(var->type, "selection") == 0)
 		resolve_selection(self, job, req);
 	else if (g_strcmp0(var->type, "window") == 0)
@@ -4285,6 +4397,9 @@ cancel_all(GowlModuleGabbrev *self)
 		drop_steps(self, j);
 		job_retire(self, j);
 	}
+	/* After the jobs: their renders are cancelled, so answering a
+	   cancelled read's request goes nowhere */
+	cancel_reads(self, NULL, FALSE);
 	g_queue_clear_full(self->steps, (GDestroyNotify)step_free);
 	self->paused = FALSE;
 }
@@ -5778,6 +5893,7 @@ gowl_module_gabbrev_finalize(GObject *object)
 	gabbrev_engine_free(self->engine);
 	g_ptr_array_unref(self->runtime);
 	g_ptr_array_unref(self->jobs);
+	g_ptr_array_unref(self->reads);
 	g_hash_table_unref(self->swallowed);
 	g_hash_table_unref(self->cvar_funcs);
 	g_hash_table_unref(self->cvar_builds);
@@ -5822,6 +5938,7 @@ gowl_module_gabbrev_init(GowlModuleGabbrev *self)
 	self->runtime = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)runtime_source_free);
 	self->jobs = g_ptr_array_new_with_free_func((GDestroyNotify)job_unref);
+	self->reads = g_ptr_array_new();
 	self->steps = g_queue_new();
 	self->posted = g_queue_new();
 	g_mutex_init(&self->post_lock);

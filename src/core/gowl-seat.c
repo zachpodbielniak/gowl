@@ -1301,37 +1301,83 @@ gowl_seat_set_primary_selection(
  * drains the data.
  * ------------------------------------------------------------------ */
 
-typedef struct {
+struct _GowlSeatClipboardRead {
 	int                           read_fd;
 	GString                      *buf;
+	gsize                         max_bytes;
 	struct wl_event_source       *source;
+	struct wl_event_source       *deadline;
 	GowlSeatClipboardReadCallback callback;
 	gpointer                      user_data;
-} GowlSeatAsyncRead;
+};
 
-static void
-gowl_seat_async_read_finish(GowlSeatAsyncRead *ctx)
+/* Lets go of everything but the callback; returns the text read so
+ * far, or NULL. */
+static gchar *
+gowl_seat_async_read_release(GowlSeatClipboardRead *ctx, gboolean keep_text)
 {
 	gchar *text = NULL;
 
 	if (ctx->source != NULL)
 		wl_event_source_remove(ctx->source);
+	ctx->source = NULL;
+	if (ctx->deadline != NULL)
+		wl_event_source_remove(ctx->deadline);
+	ctx->deadline = NULL;
 	if (ctx->read_fd >= 0)
 		close(ctx->read_fd);
+	ctx->read_fd = -1;
 
-	if (ctx->buf != NULL && ctx->buf->len > 0)
+	if (ctx->buf != NULL && keep_text && ctx->buf->len > 0)
 		text = g_string_free(ctx->buf, FALSE);
 	else if (ctx->buf != NULL)
 		g_string_free(ctx->buf, TRUE);
+	ctx->buf = NULL;
+	return text;
+}
 
+/* Ends the read: the text (or NULL when @ok is FALSE) to the callback,
+ * then the record is freed. */
+static void
+gowl_seat_async_read_finish(GowlSeatClipboardRead *ctx, gboolean ok)
+{
+	gchar *text;
+
+	text = gowl_seat_async_read_release(ctx, ok);
 	ctx->callback(text, ctx->user_data);
 	g_free(ctx);
+}
+
+/* Appends @n bytes; FALSE when that would pass the read's limit. */
+static gboolean
+gowl_seat_async_read_take(GowlSeatClipboardRead *ctx, const gchar *data,
+                          gssize n)
+{
+	if ((gsize)n > ctx->max_bytes - ctx->buf->len) {
+		g_message("gowl-seat: clipboard source offered more than %"
+		          G_GSIZE_FORMAT " bytes; read abandoned", ctx->max_bytes);
+		return FALSE;
+	}
+	g_string_append_len(ctx->buf, data, n);
+	return TRUE;
+}
+
+/* The source never finished writing. */
+static int
+gowl_seat_async_read_timeout_cb(void *data)
+{
+	GowlSeatClipboardRead *ctx = (GowlSeatClipboardRead *)data;
+
+	g_message("gowl-seat: clipboard source did not finish writing in "
+	          "time; read abandoned");
+	gowl_seat_async_read_finish(ctx, FALSE);
+	return 0;
 }
 
 static int
 gowl_seat_async_read_fd_cb(int fd, uint32_t mask, void *data)
 {
-	GowlSeatAsyncRead *ctx = (GowlSeatAsyncRead *)data;
+	GowlSeatClipboardRead *ctx = (GowlSeatClipboardRead *)data;
 	gchar tmp[4096];
 	ssize_t n;
 
@@ -1339,9 +1385,13 @@ gowl_seat_async_read_fd_cb(int fd, uint32_t mask, void *data)
 
 	if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
 		/* Still drain whatever data is readable before closing. */
-		while ((n = read(ctx->read_fd, tmp, sizeof(tmp))) > 0)
-			g_string_append_len(ctx->buf, tmp, (gssize)n);
-		gowl_seat_async_read_finish(ctx);
+		while ((n = read(ctx->read_fd, tmp, sizeof(tmp))) > 0) {
+			if (!gowl_seat_async_read_take(ctx, tmp, n)) {
+				gowl_seat_async_read_finish(ctx, FALSE);
+				return 0;
+			}
+		}
+		gowl_seat_async_read_finish(ctx, TRUE);
 		return 0;
 	}
 
@@ -1349,12 +1399,15 @@ gowl_seat_async_read_fd_cb(int fd, uint32_t mask, void *data)
 		for (;;) {
 			n = read(ctx->read_fd, tmp, sizeof(tmp));
 			if (n > 0) {
-				g_string_append_len(ctx->buf, tmp, (gssize)n);
+				if (!gowl_seat_async_read_take(ctx, tmp, n)) {
+					gowl_seat_async_read_finish(ctx, FALSE);
+					return 0;
+				}
 				continue;
 			}
 			if (n == 0) {
 				/* EOF -- client finished writing. */
-				gowl_seat_async_read_finish(ctx);
+				gowl_seat_async_read_finish(ctx, TRUE);
 				return 0;
 			}
 			if (errno == EAGAIN || errno == EINTR) {
@@ -1362,12 +1415,21 @@ gowl_seat_async_read_fd_cb(int fd, uint32_t mask, void *data)
 				return 0;
 			}
 			/* Hard error */
-			gowl_seat_async_read_finish(ctx);
+			gowl_seat_async_read_finish(ctx, FALSE);
 			return 0;
 		}
 	}
 
 	return 0;
+}
+
+void
+gowl_seat_clipboard_read_cancel(GowlSeatClipboardRead *read)
+{
+	if (read == NULL)
+		return;
+	(void)gowl_seat_async_read_release(read, FALSE);
+	g_free(read);
 }
 
 /* Pick best MIME for plain-text from a wl_array of char* entries. */
@@ -1383,13 +1445,24 @@ pick_text_mime(const struct wl_array *mimes)
 	return NULL;
 }
 
-static gboolean
+/*
+ * gowl_seat_start_async_read:
+ *
+ * Watches @read_fd (taken) on @loop until end of file, an error, more
+ * than @max_bytes, or @timeout_ms.  Before the limits, a source that
+ * offered a gigabyte grew the buffer on the compositor thread until it
+ * was done, and one that never closed its end kept the watch, the
+ * buffer and the caller -- gabbrev's job, say -- waiting forever.
+ */
+static GowlSeatClipboardRead *
 gowl_seat_start_async_read(struct wl_event_loop          *loop,
                            int                            read_fd,
+                           gsize                          max_bytes,
+                           guint                          timeout_ms,
                            GowlSeatClipboardReadCallback  cb,
                            gpointer                       user_data)
 {
-	GowlSeatAsyncRead *ctx;
+	GowlSeatClipboardRead *ctx;
 
 	/* Make the read end non-blocking so our fd-watch callback can
 	   drain-in-a-loop without risk of stalling the dispatch thread. */
@@ -1400,23 +1473,111 @@ gowl_seat_start_async_read(struct wl_event_loop          *loop,
 		fcntl(read_fd, F_SETFD, FD_CLOEXEC);
 	}
 
-	ctx = g_new0(GowlSeatAsyncRead, 1);
+	ctx = g_new0(GowlSeatClipboardRead, 1);
 	ctx->read_fd   = read_fd;
 	ctx->buf       = g_string_new(NULL);
+	ctx->max_bytes = max_bytes > 0 ? max_bytes
+	                 : GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES;
 	ctx->callback  = cb;
 	ctx->user_data = user_data;
 
 	ctx->source = wl_event_loop_add_fd(loop, read_fd,
 	                                   WL_EVENT_READABLE,
 	                                   gowl_seat_async_read_fd_cb, ctx);
-	if (ctx->source == NULL) {
-		g_string_free(ctx->buf, TRUE);
-		close(read_fd);
-		g_free(ctx);
-		return FALSE;
+	ctx->deadline = wl_event_loop_add_timer(loop,
+	                                        gowl_seat_async_read_timeout_cb,
+	                                        ctx);
+	if (ctx->source == NULL || ctx->deadline == NULL) {
+		gowl_seat_clipboard_read_cancel(ctx);
+		return NULL;
 	}
+	wl_event_source_timer_update(ctx->deadline,
+		(int)(timeout_ms > 0 ? timeout_ms
+		      : GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS));
 
-	return TRUE;
+	return ctx;
+}
+
+GowlSeatClipboardRead *
+gowl_seat_read_clipboard_start(
+	GowlSeat                      *self,
+	struct wl_event_loop          *loop,
+	gsize                          max_bytes,
+	guint                          timeout_ms,
+	GowlSeatClipboardReadCallback  callback,
+	gpointer                       user_data)
+{
+	struct wlr_seat *seat;
+	struct wlr_data_source *source;
+	const char *mime;
+	int fds[2];
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), NULL);
+	g_return_val_if_fail(loop != NULL, NULL);
+	g_return_val_if_fail(callback != NULL, NULL);
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL)
+		return NULL;
+
+	source = seat->selection_source;
+	if (source == NULL)
+		return NULL;
+
+	mime = pick_text_mime(&source->mime_types);
+	if (mime == NULL)
+		return NULL;
+
+	if (pipe(fds) != 0)
+		return NULL;
+
+	/* wlr's client-source .send impl closes fds[1] after queuing the
+	   wl_data_source.send event; for compositor-owned sources the
+	   impl writes and closes synchronously.  Either way we never
+	   touch fds[1] again. */
+	wlr_data_source_send(source, mime, fds[1]);
+
+	return gowl_seat_start_async_read(loop, fds[0], max_bytes, timeout_ms,
+	                                  callback, user_data);
+}
+
+GowlSeatClipboardRead *
+gowl_seat_read_primary_selection_start(
+	GowlSeat                      *self,
+	struct wl_event_loop          *loop,
+	gsize                          max_bytes,
+	guint                          timeout_ms,
+	GowlSeatClipboardReadCallback  callback,
+	gpointer                       user_data)
+{
+	struct wlr_seat *seat;
+	struct wlr_primary_selection_source *source;
+	const char *mime;
+	int fds[2];
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), NULL);
+	g_return_val_if_fail(loop != NULL, NULL);
+	g_return_val_if_fail(callback != NULL, NULL);
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL)
+		return NULL;
+
+	source = seat->primary_selection_source;
+	if (source == NULL)
+		return NULL;
+
+	mime = pick_text_mime(&source->mime_types);
+	if (mime == NULL)
+		return NULL;
+
+	if (pipe(fds) != 0)
+		return NULL;
+
+	wlr_primary_selection_source_send(source, mime, fds[1]);
+
+	return gowl_seat_start_async_read(loop, fds[0], max_bytes, timeout_ms,
+	                                  callback, user_data);
 }
 
 gboolean
@@ -1426,42 +1587,8 @@ gowl_seat_read_clipboard_async(
 	GowlSeatClipboardReadCallback  callback,
 	gpointer                       user_data)
 {
-	struct wlr_seat *seat;
-	struct wlr_data_source *source;
-	const char *mime;
-	int fds[2];
-
-	g_return_val_if_fail(GOWL_IS_SEAT(self), FALSE);
-	g_return_val_if_fail(loop != NULL, FALSE);
-	g_return_val_if_fail(callback != NULL, FALSE);
-
-	seat = (struct wlr_seat *)self->wlr_seat;
-	if (seat == NULL)
-		return FALSE;
-
-	source = seat->selection_source;
-	if (source == NULL)
-		return FALSE;
-
-	mime = pick_text_mime(&source->mime_types);
-	if (mime == NULL)
-		return FALSE;
-
-	if (pipe(fds) != 0)
-		return FALSE;
-
-	/* wlr's client-source .send impl closes fds[1] after queuing the
-	   wl_data_source.send event; for compositor-owned sources the
-	   impl writes and closes synchronously.  Either way we never
-	   touch fds[1] again. */
-	wlr_data_source_send(source, mime, fds[1]);
-
-	if (!gowl_seat_start_async_read(loop, fds[0], callback, user_data)) {
-		/* start_async_read already closed fds[0] on failure. */
-		return FALSE;
-	}
-
-	return TRUE;
+	return gowl_seat_read_clipboard_start(self, loop, 0, 0, callback,
+	                                      user_data) != NULL;
 }
 
 gboolean
@@ -1471,36 +1598,9 @@ gowl_seat_read_primary_selection_async(
 	GowlSeatClipboardReadCallback  callback,
 	gpointer                       user_data)
 {
-	struct wlr_seat *seat;
-	struct wlr_primary_selection_source *source;
-	const char *mime;
-	int fds[2];
-
-	g_return_val_if_fail(GOWL_IS_SEAT(self), FALSE);
-	g_return_val_if_fail(loop != NULL, FALSE);
-	g_return_val_if_fail(callback != NULL, FALSE);
-
-	seat = (struct wlr_seat *)self->wlr_seat;
-	if (seat == NULL)
-		return FALSE;
-
-	source = seat->primary_selection_source;
-	if (source == NULL)
-		return FALSE;
-
-	mime = pick_text_mime(&source->mime_types);
-	if (mime == NULL)
-		return FALSE;
-
-	if (pipe(fds) != 0)
-		return FALSE;
-
-	wlr_primary_selection_source_send(source, mime, fds[1]);
-
-	if (!gowl_seat_start_async_read(loop, fds[0], callback, user_data))
-		return FALSE;
-
-	return TRUE;
+	return gowl_seat_read_primary_selection_start(self, loop, 0, 0,
+	                                              callback,
+	                                              user_data) != NULL;
 }
 
 void

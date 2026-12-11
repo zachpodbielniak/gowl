@@ -340,8 +340,31 @@ static const struct xdg_surface_listener xdg_surface_listener = {
 static void xdg_top_configure(void *d, struct xdg_toplevel *t, int32_t w,
                               int32_t h, struct wl_array *st)
 { (void)d; (void)t; (void)w; (void)h; (void)st; }
-static void xdg_top_close(void *d, struct xdg_toplevel *t)
-{ (void)d; (void)t; }
+/* Set before rig_up() for windows that go away when the compositor
+ * asks them to close, as an application's do. */
+G_GNUC_UNUSED static gint rig_destroy_on_close;
+
+static void
+xdg_top_close(void *d, struct xdg_toplevel *t)
+{
+	Client *c = d;
+	gint i;
+
+	if (!g_atomic_int_get(&rig_destroy_on_close))
+		return;
+	for (i = 0; i < c->n_windows; i++) {
+		Window *w = &c->windows[i];
+
+		if (w->toplevel != t)
+			continue;
+		xdg_toplevel_destroy(w->toplevel);
+		xdg_surface_destroy(w->xdg_surface);
+		wl_surface_destroy(w->surface);
+		w->toplevel = NULL;
+		w->xdg_surface = NULL;
+		w->surface = NULL;
+	}
+}
 
 static const struct xdg_toplevel_listener xdg_toplevel_listener = {
 	.configure = xdg_top_configure, .close = xdg_top_close,

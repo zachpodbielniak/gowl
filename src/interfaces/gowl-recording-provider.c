@@ -94,3 +94,17 @@ gowl_recording_provider_finalize(GowlRecordingProvider *self)
 	if (iface->finalize != NULL)
 		iface->finalize(self);
 }
+
+void
+gowl_recording_provider_finalize_later(GowlRecordingProvider *self)
+{
+	GowlRecordingProviderInterface *iface;
+
+	g_return_if_fail(GOWL_IS_RECORDING_PROVIDER(self));
+
+	iface = GOWL_RECORDING_PROVIDER_GET_IFACE(self);
+	if (iface->finalize_later != NULL)
+		iface->finalize_later(self);
+	else if (iface->finalize != NULL)
+		iface->finalize(self);
+}

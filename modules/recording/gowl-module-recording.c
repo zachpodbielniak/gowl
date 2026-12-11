@@ -1095,6 +1095,21 @@ recording_is_recording(GowlRecordingProvider *provider)
 	return GOWL_MODULE_RECORDING(provider)->recording;
 }
 
+/*
+ * recording_finalize_later:
+ *
+ * The finalize for a caller on the compositor thread, which must not
+ * wait for ffmpeg: the pid stop() handed over goes to the same
+ * event-loop reaper a recording that ended by itself uses.  The bar's
+ * recorder widget stopped recordings and never finalized them, which
+ * left every ffmpeg it stopped as a zombie until the compositor exited.
+ */
+static void
+recording_finalize_later(GowlRecordingProvider *provider)
+{
+	rec_reap_later(GOWL_MODULE_RECORDING(provider));
+}
+
 static void
 recording_finalize(GowlRecordingProvider *provider)
 {
@@ -1178,6 +1193,7 @@ recording_provider_init(GowlRecordingProviderInterface *iface)
 	iface->stop         = recording_stop;
 	iface->is_recording = recording_is_recording;
 	iface->finalize     = recording_finalize;
+	iface->finalize_later = recording_finalize_later;
 }
 
 /* ----------------------------------------------------------------

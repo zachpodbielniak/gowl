@@ -39,6 +39,10 @@ G_DECLARE_INTERFACE(GowlRecordingProvider, gowl_recording_provider,
  * @stop:  Stop a recording in progress.  Stores the output file path
  *         in @output_path (caller frees).  Returns %TRUE on success.
  * @is_recording: Returns %TRUE if a recording is currently active.
+ * @finalize: Waits for the subprocess stop() left to exit.
+ * @finalize_later: Hands that subprocess to the provider to reap on
+ *         the compositor's event loop, without waiting.  Optional: a
+ *         provider without one is finalized in place.
  *
  * Interface for modules that provide screen recording functionality.
  * Recording captures frames continuously and encodes them to a video
@@ -63,6 +67,7 @@ struct _GowlRecordingProviderInterface {
 	                          GError               **error);
 	gboolean (*is_recording) (GowlRecordingProvider *self);
 	void     (*finalize)     (GowlRecordingProvider *self);
+	void     (*finalize_later) (GowlRecordingProvider *self);
 };
 
 /**
@@ -127,6 +132,21 @@ gboolean gowl_recording_provider_is_recording (GowlRecordingProvider *self);
  * potentially slow finalization.
  */
 void     gowl_recording_provider_finalize     (GowlRecordingProvider *self);
+
+/**
+ * gowl_recording_provider_finalize_later:
+ * @self: a #GowlRecordingProvider
+ *
+ * The non-blocking finalize, for a caller on the compositor's own
+ * thread (a bar widget, a keybind): the subprocess stop() left behind
+ * is reaped on the event loop as it exits, and escalated to SIGTERM
+ * and SIGKILL if it does not, so the caller never waits and the
+ * process never stays a zombie.  The output file may still be being
+ * written when this returns.
+ *
+ * A provider that does not implement it is finalized in place.
+ */
+void     gowl_recording_provider_finalize_later (GowlRecordingProvider *self);
 
 G_END_DECLS
 

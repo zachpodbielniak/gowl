@@ -1568,8 +1568,17 @@ second, SIGKILL at one).  ffmpeg's stderr goes to
 =$XDG_STATE_HOME/gowl/recording.log= (else =$XDG_RUNTIME_DIR/gowl/=),
 opened =O_NOFOLLOW|O_CLOEXEC=; it used to be =/tmp/gowl-recording.log=,
 which a symlink in the shared =/tmp= could aim at any of your files.
-=tests/test-recording-module.c= holds the queue, the broken pipe and the
-log against a headless compositor and a stand-in ffmpeg.
+A caller on the compositor thread that stops a recording cannot wait
+for ffmpeg either: =gowl_recording_provider_finalize_later()= hands
+the process to the same reaper (=finalize()= is the blocking one, for a
+caller off the compositor's lock, as cmacs is).  The bar's recorder
+widget called =stop()= and nothing after it, so every recording it
+stopped left ffmpeg a zombie for the life of the compositor.
+=tests/test-recording-module.c= holds the queue, the broken pipe, the
+log and the non-blocking finalize against a headless compositor and a
+stand-in ffmpeg; =tests/test-recording-window.c= records a real
+client's window, closes it mid-recording, and checks the recording
+ends, frames go on rendering and ffmpeg is reaped.
 
 ** Seventeen effect modules, one interface
 

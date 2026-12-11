@@ -2969,6 +2969,12 @@ recorder_action(GowlBarPlugin *plugin, gpointer data, const gchar *item_id,
 				g_autofree gchar *path = NULL;
 
 				gowl_recording_provider_stop(prov, &path, NULL);
+				/* stop() leaves ffmpeg finishing the file; it
+				   has to be reaped by someone, and this runs on
+				   the compositor thread, which may not wait for
+				   it.  Without this every recording stopped
+				   here stayed a zombie. */
+				gowl_recording_provider_finalize_later(prov);
 				gowl_bar_plugin_notify(plugin,
 					GOWL_BAR_TOAST_LOW,
 					"Recording stopped", path);

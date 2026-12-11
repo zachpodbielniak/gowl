@@ -34,9 +34,11 @@
  *    without following a symlink planted at that name, never the old
  *    /tmp/gowl-recording.log.
  *
- * Not here: a WINDOW recording whose window closes.  That needs a real
- * client buffer to start from (gowl_compositor_screenshot_client), and
- * the Wayland client rig needs Makefile wiring this test does not have.
+ *  - the bar's way of stopping (stop, then the non-blocking
+ *    finalize_later on the compositor thread) leaves no zombie ffmpeg.
+ *
+ * Not here: a WINDOW recording whose window closes, which needs a real
+ * client -- tests/test-recording-window.c.
  */
 
 #include <gmodule.h>
@@ -44,6 +46,7 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 
@@ -278,6 +281,37 @@ test_ffmpeg_gone(void)
 	rig_down(&r);
 }
 
+/*
+ * Stopped the way the bar's recorder widget stops it: stop(), then the
+ * finalize that does not wait, since the widget runs on the compositor
+ * thread.  The widget used to call stop() alone, and every ffmpeg it
+ * stopped stayed a zombie for the life of the compositor; the module's
+ * reaper takes it now, on the event loop.
+ */
+static void
+test_finalize_later_reaps(void)
+{
+	g_autofree gchar *ffmpeg = stub("eater", "exec cat >/dev/null");
+	Rig r;
+	gint64 longest;
+	gint status;
+
+	if (!rig_up(&r, ffmpeg)) {
+		rig_down(&r);
+		return;
+	}
+	start_desktop(&r);
+	pump(&r, 200);
+	g_assert_true(gowl_recording_provider_stop(provider(&r), NULL, NULL));
+	gowl_recording_provider_finalize_later(provider(&r));
+	longest = pump(&r, 600);
+	/* Nothing waited on the compositor thread ... */
+	g_assert_cmpint(longest, <, 250 * 1000);
+	/* ... and nothing is left for anyone to reap. */
+	g_assert_cmpint(waitpid(-1, &status, WNOHANG), <=, 0);
+	rig_down(&r);
+}
+
 /* Waits for @path to hold @needle. */
 static gboolean
 file_says(const gchar *path, const gchar *needle, Rig *r)
@@ -376,6 +410,8 @@ main(int argc, char **argv)
 	g_test_add_func("/recording-module/never-blocks", test_never_blocks);
 	g_test_add_func("/recording-module/ffmpeg-gone", test_ffmpeg_gone);
 	g_test_add_func("/recording-module/log-location", test_log_location);
+	g_test_add_func("/recording-module/finalize-later-reaps",
+	                test_finalize_later_reaps);
 
 	status = g_test_run();
 

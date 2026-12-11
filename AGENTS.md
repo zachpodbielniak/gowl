@@ -176,6 +176,12 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   compositor does not start the lock program.  The use-after-frees were
   found under ASan; the cases assert the cleared pointer, and pass clean
   under valgrind
+- `test-recording-window` -- a WINDOW recording (real recording.so, the
+  macro rig's client, a stand-in ffmpeg) whose window closes: the
+  recording ends with `recording-error`, frames go on rendering with
+  nothing captured, ffmpeg is reaped, and a new recording works.
+  `test-recording-module` covers the rest, including the non-blocking
+  `gowl_recording_provider_finalize_later()` the bar's recorder uses
 - `test-x11-windows` also holds `/x11/a-menu-cannot-be-dragged`: an
   override-redirect window can start no move grab, by request or by
   `_NET_WM_MOVERESIZE`, and a managed window destroyed mid-move takes

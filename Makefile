@@ -957,6 +957,12 @@ security-context-v1-protocol.c:
 $(OBJDIR)/tests/security-context-v1-protocol.o: security-context-v1-protocol.c security-context-v1-client-protocol.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+# test-recording-window: a WINDOW recording whose window closes, with
+# the real recording.so and the macro rig's client.
+$(OUTDIR)/test-recording-window: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/recording.so
+$(OBJDIR)/tests/test-recording-window.o: xdg-shell-client-protocol.h tests/macro-test-client.h
+$(OUTDIR)/test-recording-window: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-recording-window.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client) -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 # test-lifecycle: windows, layer surfaces, outputs and the lock coming
 # and going, with a real client on the test's own thread (xdg-shell,
 # layer-shell, ext-session-lock) and the IPC called in process.

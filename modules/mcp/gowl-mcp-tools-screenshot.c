@@ -309,7 +309,7 @@ pixels_to_image_result(
 	McpToolResult *result;
 	guint8 *png_data;
 	gsize png_len;
-	g_autofree gchar *b64;
+	g_autofree gchar *b64 = NULL;
 
 	png_data = NULL;
 	png_len = 0;

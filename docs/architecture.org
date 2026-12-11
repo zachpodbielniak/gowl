@@ -1965,9 +1965,18 @@ screenshot commands captured what it hides, and =expo= or the switcher
 drew the desktop over it.  It is a list of what may run, not of what may
 not, so a command a module adds later is refused until someone decides
 it is harmless.  The check is at the socket (text commands and
-=gowl.command=), not in =gowl_compositor_run_command()=: a keybind marked
-=locked= is the person at the keyboard, and an embedder calling in
-process answers for itself.  =tests/test-ipc-rpc.c=
+=gowl.command=, through =gowl_compositor_ipc_command_external()=), not in
+=gowl_compositor_ipc_command()= or =gowl_compositor_run_command()=: a
+keybind marked =locked=, a hotkey's =ipc= action and the menu's rows are
+the person at the keyboard, and an embedder calling in process answers
+for itself (the first version of this check sat in
+=gowl_compositor_ipc_command()= and refused them too).  gowl's own MCP
+server is an outside caller and gets the same treatment by a different
+door: every tool is registered through =gowl_mcp_add_tool()=, which
+refuses a tool that does not declare itself read-only while the session
+is locked, and refuses its compositor dispatches on the compositor
+thread if the lock comes up in between (=tests/test-mcp-grab.c=,
+=refused-while-locked=; built with =MCP=1=).  =tests/test-ipc-rpc.c=
 (=/ipc-rpc/module-commands-while-locked=).
 
 Modules also see key RELEASES, not only presses. The interface always

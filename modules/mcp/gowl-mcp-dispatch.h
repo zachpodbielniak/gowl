@@ -74,9 +74,18 @@ struct _GowlMcpRequest {
 	JsonObject      *arguments;   /* borrowed, valid until done */
 	gpointer         user_data;
 
+	/* refuse on the compositor thread if the session is locked (the
+	 * calling tool is not read-only; see gowl_mcp_add_tool()) */
+	gboolean         refuse_locked;
+
 	/* output (set by compositor thread) */
 	McpToolResult   *result;
 };
+
+/* For the calling thread's tool call: whether its dispatches must be
+ * refused while the session is locked.  Set by gowl_mcp_add_tool()'s
+ * trampoline around the handler. */
+void gowl_mcp_dispatch_set_refuse_locked (gboolean refuse);
 
 /**
  * gowl_mcp_dispatch_init:

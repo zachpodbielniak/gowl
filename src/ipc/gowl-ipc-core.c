@@ -434,10 +434,46 @@ static const gchar *const help_text =
  * Returns: (transfer full) (nullable): the reply line, %NULL for an
  *   unknown command
  */
+static gchar *ipc_command_full(GowlCompositor *self, const gchar *line,
+                               gboolean external);
+
 gchar *
 gowl_compositor_ipc_command(
 	GowlCompositor *self,
 	const gchar    *line
+){
+	return ipc_command_full(self, line, FALSE);
+}
+
+/**
+ * gowl_compositor_ipc_command_external:
+ * @self: the compositor
+ * @line: the command line, without newline
+ *
+ * gowl_compositor_ipc_command() for a caller outside the compositor:
+ * the socket (text commands and the wire protocol's gowl.command).
+ * The one difference is the lock: while the session is locked, a module
+ * command that is not a query is refused (see
+ * module_queries_while_locked).  In-process callers -- a hotkey's ipc
+ * action, the menu's rows, an embedder -- act for the person at the
+ * keyboard, and the module refusal used to catch them too.
+ *
+ * Returns: (transfer full) (nullable): the reply line, %NULL for an
+ *   unknown command
+ */
+gchar *
+gowl_compositor_ipc_command_external(
+	GowlCompositor *self,
+	const gchar    *line
+){
+	return ipc_command_full(self, line, TRUE);
+}
+
+static gchar *
+ipc_command_full(
+	GowlCompositor *self,
+	const gchar    *line,
+	gboolean        external
 ){
 	g_autofree gchar *word = NULL;
 	const gchar *args = NULL;
@@ -1019,7 +1055,7 @@ gowl_compositor_ipc_command(
 
 	/* A module's command, or nothing -- and while locked, only one that
 	 * answers a question.  See module_command_allowed_while_locked(). */
-	if (!module_command_allowed_while_locked(word)) {
+	if (external && !module_command_allowed_while_locked(word)) {
 		g_autoptr(GError) error = NULL;
 
 		if (gowl_compositor_ipc_refuse_locked(self, &error))

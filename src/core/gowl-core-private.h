@@ -1433,6 +1433,8 @@ void gowl_compositor_activate_client (GowlCompositor *self, GowlClient *c);
 /* The socket's commands (gowl-ipc-core.c) and two entry points it
  * needs from gowl-compositor.c. */
 gchar   *gowl_compositor_ipc_command       (GowlCompositor *self, const gchar *line);
+gchar   *gowl_compositor_ipc_command_external(GowlCompositor *self,
+                                              const gchar    *line);
 /* The wire protocol's JSON-RPC methods (src/ipc/gowl-ipc-methods.c). */
 void     gowl_compositor_ipc_install_methods  (GowlCompositor *self, GowlIpc *ipc);
 void     gowl_compositor_ipc_uninstall_methods(GowlCompositor *self, GowlIpc *ipc);

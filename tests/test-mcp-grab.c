@@ -635,6 +635,40 @@ test_voice_tools(Rig *r, gconstpointer data)
 }
 
 /* The clipboard history over MCP, with what gowl set itself in it. */
+/*
+ * While the session is locked, a tool that acts is refused and a tool
+ * that only reads still answers.  The MCP server is an agent's door to
+ * the desktop -- macros, broadcast, keys, the clipboard -- and it was
+ * open behind the lock screen; the socket's module commands were
+ * already refused.
+ */
+static void
+test_refused_while_locked(Rig *r, gconstpointer data)
+{
+	g_autofree gchar *acted = NULL;
+	g_autofree gchar *read = NULL;
+	gboolean err;
+
+	(void)data;
+	RIG_UP(r);
+	gowl_seat_set_clipboard(gowl_compositor_get_seat(r->compositor),
+	                        "kept");
+	pump(r, 50);
+	gowl_compositor_set_locked(r->compositor, TRUE);
+
+	acted = call(r, "clear_clipboard", "{}", &err);
+	g_assert_true(err);
+	g_assert_nonnull(strstr(acted, "locked"));
+	read = call(r, "pick_color", "{\"x\":230,\"y\":170}", &err);
+	g_assert_false(err);
+	g_assert_null(strstr(read, "locked"));
+
+	gowl_compositor_set_locked(r->compositor, FALSE);
+	g_free(acted);
+	acted = call(r, "clear_clipboard", "{}", &err);
+	g_assert_null(strstr(acted, "locked"));
+}
+
 static void
 test_clipboard_tools(Rig *r, gconstpointer data)
 {
@@ -729,6 +763,7 @@ main(
 	ADD("macro-record-needs-consent", test_macro_record_needs_consent);
 	ADD("voice-tools", test_voice_tools);
 	ADD("clipboard-tools", test_clipboard_tools);
+	ADD("refused-while-locked", test_refused_while_locked);
 #undef ADD
 	rc = g_test_run();
 	rm_rf(home);

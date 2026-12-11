@@ -932,7 +932,7 @@ m_gowl_command(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		                    "gowl.command takes a text command, not JSON");
 		return NULL;
 	}
-	reply = gowl_compositor_ipc_command(self, line);
+	reply = gowl_compositor_ipc_command_external(self, line);
 	if (reply == NULL) {
 		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_METHOD_NOT_FOUND,
 		            "unknown command '%s'", line);

@@ -1054,6 +1054,15 @@ test_module_commands_while_locked(void)
 	g_assert_true(ok);
 	g_assert_null(strstr(reply, "locked"));
 	g_clear_pointer(&reply, g_free);
+
+	/* In process, the same command is the module's to answer: a
+	 * hotkey's ipc action and the menu's rows call this way, for the
+	 * person at the keyboard, and the refusal used to catch them. */
+	reply = gowl_compositor_ipc_command(f.rig.compositor,
+	                                    "macro-run no-such-macro");
+	g_assert_nonnull(reply);
+	g_assert_null(strstr(reply, "locked"));
+	g_clear_pointer(&reply, g_free);
 	gowl_compositor_set_locked(f.rig.compositor, FALSE);
 
 	fx_down(&f);

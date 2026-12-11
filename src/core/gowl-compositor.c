@@ -1659,7 +1659,8 @@ static gchar *
 ipc_command_handler(GowlIpc *ipc, const gchar *line, gpointer data)
 {
 	(void)ipc;
-	return gowl_compositor_ipc_command((GowlCompositor *)data, line);
+	return gowl_compositor_ipc_command_external((GowlCompositor *)data,
+	                                            line);
 }
 
 void

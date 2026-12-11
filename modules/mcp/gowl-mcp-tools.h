@@ -73,6 +73,19 @@ void gowl_mcp_register_macro_tools(McpServer *server, GowlModuleMcp *module);
  * modules/mcp/gowl-mcp-tools-grab.c. */
 void gowl_mcp_register_grab_tools(McpServer *server, GowlModuleMcp *module);
 
+/*
+ * Every tool goes in through gowl_mcp_add_tool(), which refuses a tool
+ * that is not read-only while the session is locked: an agent driving
+ * the desktop is exactly what a lock screen is locked against.  The
+ * macro keeps every registration site as it was.
+ */
+void gowl_mcp_add_tool(McpServer      *server,
+                       McpTool        *tool,
+                       McpToolHandler  handler,
+                       gpointer        user_data,
+                       GDestroyNotify  destroy);
+#define mcp_server_add_tool gowl_mcp_add_tool
+
 /* Resource registration */
 void gowl_mcp_register_resources     (McpServer *server, GowlModuleMcp *module);
 

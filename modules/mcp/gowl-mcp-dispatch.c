@@ -42,6 +42,16 @@
 #include <errno.h>
 #include <wayland-server-core.h>
 
+/* Per calling thread: whether the tool call in progress acts (see
+ * gowl_mcp_dispatch_set_refuse_locked()). */
+static GPrivate refuse_locked_key = G_PRIVATE_INIT(NULL);
+
+void
+gowl_mcp_dispatch_set_refuse_locked(gboolean refuse)
+{
+	g_private_set(&refuse_locked_key, GINT_TO_POINTER(refuse ? 1 : 0));
+}
+
 /**
  * dispatch_wake_handler:
  * @fd: the eventfd file descriptor
@@ -85,8 +95,19 @@ dispatch_wake_handler(
 
 		req = (GowlMcpRequest *)l->data;
 
-		/* execute the tool function with compositor access */
-		req->result = req->func(module, req->arguments, req->user_data);
+		/* execute the tool function with compositor access -- but
+		 * not one that acts, while the session is locked.  Decided
+		 * here, on the compositor thread, where the lock is not
+		 * moving under the decision. */
+		if (req->refuse_locked && module->compositor != NULL
+		    && gowl_compositor_is_locked(module->compositor)) {
+			req->result = mcp_tool_result_new(TRUE);
+			mcp_tool_result_add_text(req->result,
+			                         "the session is locked");
+		} else {
+			req->result = req->func(module, req->arguments,
+			                        req->user_data);
+		}
 
 		/* signal the waiting MCP thread */
 		g_mutex_lock(&req->mutex);
@@ -203,6 +224,7 @@ gowl_mcp_dispatch_call(
 	req.arguments = arguments;
 	req.user_data = user_data;
 	req.result    = NULL;
+	req.refuse_locked = GPOINTER_TO_INT(g_private_get(&refuse_locked_key));
 
 	/* enqueue and wake the compositor thread */
 	g_mutex_lock(&module->queue_mutex);

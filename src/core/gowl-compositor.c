@@ -10321,6 +10321,13 @@ gowl_compositor_apply_keymap(GowlCompositor *self)
 	keymap = build_keymap(self);
 	if (keymap == NULL)
 		return;
+	/* A repeat armed against the old keymap ends here.  It was armed
+	 * with keysyms read out of that keymap, and the press that armed
+	 * it may be the reload bind itself (Super+Shift+r held). */
+	self->keymap_serial++;
+	self->kb_nsyms = 0;
+	if (self->key_repeat_source != NULL)
+		wl_event_source_timer_update(self->key_repeat_source, 0);
 	wlr_keyboard_set_keymap(&self->wlr_kb_group->keyboard, keymap);
 	gowl_input_config_foreach_keyboard(self, apply_keymap_to, keymap);
 	xkb_keymap_unref(keymap);
@@ -12107,12 +12114,14 @@ compositor_handle_key(
 	gboolean        synthetic
 ){
 	struct wlr_keyboard *kb;
-	const xkb_keysym_t *syms;
+	const xkb_keysym_t *xkb_syms;
+	xkb_keysym_t syms[GOWL_KB_REPEAT_MAX_SYMS];
 	guint32 mods;
 	gint nsyms, i;
 	gboolean handled;
 	gboolean inhibited;
 	xkb_keycode_t keycode;
+	guint keymap_serial;
 
 	if (self->wlr_kb_group == NULL)
 		return;
@@ -12121,9 +12130,26 @@ compositor_handle_key(
 
 	/* Translate keycode to keysyms using XKB state
 	 * (includes Shift / layout transforms).
+	 *
+	 * Copied, not kept: xkb's array lives in the keymap, and a bind
+	 * that runs below may replace the keymap (reload_config does),
+	 * after which everything further down -- the module binds, the
+	 * observers, the repeat timer -- would be reading freed memory.
 	 */
-	nsyms = xkb_state_key_get_syms(kb->xkb_state, keycode, &syms);
+	nsyms = xkb_state_key_get_syms(kb->xkb_state, keycode, &xkb_syms);
+	if (nsyms > GOWL_KB_REPEAT_MAX_SYMS)
+		nsyms = GOWL_KB_REPEAT_MAX_SYMS;
+	for (i = 0; i < nsyms; i++)
+		syms[i] = xkb_syms[i];
 	mods = wlr_keyboard_get_modifiers(kb);
+	keymap_serial = self->keymap_serial;
+
+	/* Whether this key may repeat is decided by the bind THIS press
+	 * runs, if any (dispatch_key sets it).  Left over from the last
+	 * bind, it let a key taken by something else -- the InputCapture
+	 * diversion to another machine, a module, the embedder -- arm a
+	 * repeat that ran local binds for a key that was never one. */
+	self->kb_repeat_ok = FALSE;
 
 	/* Record before anything can consume the key.  A demonstration
 	 * includes the compositor keybinds the person used, and a tap
@@ -12487,11 +12513,16 @@ compositor_handle_key(
 	/* Set up key repeat state.  Not for injected keys: the sender is
 	 * already repeating, and adding ours on top double-fires the
 	 * keybind for as long as the remote holds the key down. */
+	/* Nor when the bind replaced the keymap: the held key may not even
+	 * be the same key any more, and apply_keymap has just cancelled
+	 * the repeat for that reason. */
 	if (!synthetic && !self->remap_feeding
 	    && state == WL_KEYBOARD_KEY_STATE_PRESSED && handled
-	    && self->kb_repeat_ok) {
+	    && self->kb_repeat_ok
+	    && keymap_serial == self->keymap_serial) {
 		self->kb_nsyms   = nsyms;
-		self->kb_keysyms = syms;
+		for (i = 0; i < nsyms; i++)
+			self->kb_keysyms[i] = syms[i];
 		self->kb_mods    = mods;
 		if (kb->repeat_info.rate > 0 && kb->repeat_info.delay > 0)
 			wl_event_source_timer_update(

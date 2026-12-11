@@ -1703,6 +1703,15 @@ module:
   destroyed with a listener still on it (=tests/test-hotkey-guard.sh=,
   rule 8).
 
+*** Key repeat repeats its own bind, from a copy
+
+A compositor bind repeats while its key is held: the press arms =key_repeat_source=, and =on_key_repeat()= runs the bind again with the keysyms and modifiers the press resolved to. Two rules keep that safe:
+
+- *The keysyms are copied.* xkb hands out a pointer into the keymap, and the repeat state used to keep it. A bind that replaces the keymap -- =reload_config=, Super+Shift+r -- freed it under the armed timer, and the first repeat read freed memory. =compositor_handle_key()= now works from a copy of at most =GOWL_KB_REPEAT_MAX_SYMS= keysyms (everything after the binds -- module binds, observers -- had the same dangling pointer), =kb_keysyms= is a fixed array, and =gowl_compositor_apply_keymap()= bumps =keymap_serial=, clears =kb_nsyms= and disarms the timer; a press whose bind changed the keymap does not arm a repeat afterwards.
+- *Only the bind this press ran may repeat.* =kb_repeat_ok= is reset at the top of every key event and set only by =dispatch_key()=. Left over from the previous bind, it let a key that something else took -- the InputCapture diversion to another machine, a module, the embedder's intercept -- arm a repeat that ran local binds for a key that was never one.
+
+=tests/test-key-repeat.c= drives the real keyboard group of a headless compositor: a held bind repeats (the control), a bind that rebuilds the keymap does not, and a key the intercept takes after a bind does not.
+
 *** A captured image that outlives the frame needs a buffer we own
 :PROPERTIES:
 :CUSTOM_ID: fx-buffer-ownership

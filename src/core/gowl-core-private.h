@@ -211,6 +211,11 @@ typedef struct _GowlDecor GowlDecor;
 #define GOWL_LOCK_RESPAWN_MAX       (5)
 #define GOWL_LOCK_RESPAWN_WINDOW_US (G_USEC_PER_SEC * 60)
 
+/* The most keysyms one key press is kept for: the copy the key-repeat
+ * timer reads (kb_keysyms), and the one compositor_handle_key() works
+ * from.  xkb returns more than one only for keys bound to a sequence. */
+#define GOWL_KB_REPEAT_MAX_SYMS     (8)
+
 /**
  * GowlLockSurface:
  * @compositor: the compositor that owns the scene tree
@@ -388,10 +393,17 @@ struct _GowlCompositor {
 	GowlGestureHandler           *gesture_claimant;
 	GowlGestureHandler           *pinch_claimant;
 
-	/* keybind state for key-repeat */
+	/* keybind state for key-repeat.  The keysyms are a COPY: xkb hands
+	 * out a pointer into the keymap, and a bind that replaces the
+	 * keymap (reload_config) freed it under the armed timer.  A press
+	 * with more keysyms than this is truncated, which no real keymap
+	 * comes near. */
 	gint                          kb_nsyms;
-	const xkb_keysym_t          *kb_keysyms;
+	xkb_keysym_t                  kb_keysyms[GOWL_KB_REPEAT_MAX_SYMS];
 	guint32                       kb_mods;
+	/* Bumped by every keymap change, so a press can tell that the
+	 * bind it ran replaced the keymap and must not arm a repeat. */
+	guint                         keymap_serial;
 	struct wl_event_source       *key_repeat_source;
 	/* Whether the bind that last matched may repeat while held
 	 * (GOWL_KEYBIND_FLAG_NO_REPEAT unset). */

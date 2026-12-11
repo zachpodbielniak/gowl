@@ -974,6 +974,18 @@ struct _GowlMonitor {
 	gboolean in_layout;
 
 	/*
+	 * A position asked for while the output is out of the layout
+	 * (switched off, or lid-closed): kept, and used when it joins the
+	 * layout again (monitor_join_layout()).  Adding it to the layout
+	 * there and then -- which gowl_monitor_set_position() used to do --
+	 * put a dark output back in the layout behind the compositor's
+	 * back, where the cursor and new windows could land on it.
+	 */
+	gboolean has_pending_pos;
+	gint     pending_x;
+	gint     pending_y;
+
+	/*
 	 * Bumped whenever what is BEHIND the windows on this output changes
 	 * in a way the scene cannot tell an effect about: a new wallpaper,
 	 * a fade between two finishing.  Every backdrop effect keeps one

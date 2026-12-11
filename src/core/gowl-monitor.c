@@ -727,6 +727,18 @@ gowl_monitor_set_position(
 	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
 	g_return_val_if_fail(self->compositor != NULL, FALSE);
 
+	/* Out of the layout (switched off, lid closed): remember it for
+	 * when the output comes back.  Adding it now would put a dark
+	 * output in the layout behind the compositor's back -- the
+	 * `monitors:' config re-applied with the lid shut did, and so did
+	 * `monitor.configure {enabled: false, x: ...}'. */
+	if (!self->in_layout) {
+		self->has_pending_pos = TRUE;
+		self->pending_x = x;
+		self->pending_y = y;
+		return TRUE;
+	}
+
 	wlr_output_layout_add(self->compositor->output_layout,
 	                       self->wlr_output, x, y);
 

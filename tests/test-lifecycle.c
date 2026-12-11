@@ -623,6 +623,100 @@ test_output_switched_off(void)
 	rig_down(&r);
 }
 
+/*
+ * The selected output unplugged while another output is switched off:
+ * the selection, and the windows, go to the output that is still lit.
+ * The first in the list was taken, which with a laptop docked is often
+ * the lid-closed panel, and every window of the unplugged screen went
+ * onto a dark output.
+ */
+static void
+test_unplug_skips_dark_output(void)
+{
+	Rig r;
+	GowlMonitor *dark, *sel, *lit;
+	GowlClient *win;
+
+	if (!rig_up(&r, "3")) {
+		rig_down(&r);
+		return;
+	}
+	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 3);
+	dark = g_list_nth_data(r.comp->monitors, 0);
+	sel = g_list_nth_data(r.comp->monitors, 1);
+	lit = g_list_nth_data(r.comp->monitors, 2);
+	g_assert_true(gowl_compositor_set_output_enabled(r.comp, dark, FALSE));
+	pump(&r, 30);
+	r.comp->selmon = sel;
+	xdg_map(&r, "evacuee");
+	win = client_titled(&r, "evacuee");
+	g_assert_nonnull(win);
+	g_assert_true(win->mon == sel);
+
+	wlr_output_destroy(sel->wlr_output);
+	pump(&r, 50);
+	g_assert_true(r.comp->selmon == lit);
+	g_assert_true(win->mon == lit);
+	rig_down(&r);
+}
+
+/*
+ * A position given to an output that is switched off (the `monitors:'
+ * config re-applied with the lid shut, monitor.configure {enabled:
+ * false, x: ...}) is kept for when it comes back.  It used to add the
+ * output to the layout there and then, behind the compositor's back:
+ * a dark output in the layout, its scene output linked to nothing, and
+ * the join later found it "already in" and did nothing.
+ */
+static void
+test_position_while_off(void)
+{
+	Rig r;
+	g_autofree gchar *sock = NULL;
+	g_autoptr(GowlIpc) ipc = NULL;
+	g_autoptr(JsonObject) params = NULL;
+	GError *error = NULL;
+	struct wlr_box box;
+	JsonNode *n;
+	GowlMonitor *m;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	sock = g_build_filename(r.runtime, "gowl.sock", NULL);
+	ipc = gowl_ipc_new(sock);
+	g_assert_true(gowl_ipc_start(ipc, r.comp->event_loop, &error));
+	gowl_compositor_set_ipc(r.comp, ipc);
+	m = g_list_nth_data(r.comp->monitors, 0);
+
+	params = json_object_new();
+	json_object_set_string_member(params, "monitor",
+	                              gowl_monitor_get_name(m));
+	json_object_set_boolean_member(params, "enabled", FALSE);
+	json_object_set_int_member(params, "x", 5000);
+	json_object_set_int_member(params, "y", 0);
+	n = gowl_ipc_call(ipc, "monitor.configure", params, &error);
+	g_assert_no_error(error);
+	json_node_unref(n);
+	pump(&r, 50);
+	g_assert_false(m->in_layout);
+	g_assert_null(wlr_output_layout_get(r.comp->output_layout,
+	                                    m->wlr_output));
+
+	/* Back on: where it was asked to be. */
+	g_assert_true(gowl_compositor_set_output_enabled(r.comp, m, TRUE));
+	pump(&r, 50);
+	g_assert_true(m->in_layout);
+	wlr_output_layout_get_box(r.comp->output_layout, m->wlr_output, &box);
+	g_assert_cmpint(box.x, ==, 5000);
+
+	gowl_compositor_set_ipc(r.comp, NULL);
+	gowl_ipc_stop(ipc);
+	g_unlink(sock);
+	rig_down(&r);
+}
+
 /* ── Windows ────────────────────────────────────────────────────── */
 
 static void on_popup_configure(void *d, struct xdg_popup *p, int32_t x,
@@ -903,6 +997,10 @@ main(int argc, char *argv[])
 	                test_window_mapped_without_output);
 	g_test_add_func("/lifecycle/output-switched-off",
 	                test_output_switched_off);
+	g_test_add_func("/lifecycle/unplug-skips-dark-output",
+	                test_unplug_skips_dark_output);
+	g_test_add_func("/lifecycle/position-while-off",
+	                test_position_while_off);
 	g_test_add_func("/lifecycle/popup-after-parent-unmap",
 	                test_popup_after_parent_unmap);
 	g_test_add_func("/lifecycle/minimized-on-unplug",

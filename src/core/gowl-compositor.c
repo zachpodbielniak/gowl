@@ -1497,12 +1497,16 @@ gowl_compositor_apply_monitor_configs(GowlCompositor *self)
 	 * belongs to the old config either way.  The name survives, so
 	 * the same profile re-read is not a change. */
 	self->active_profile = NULL;
-	if (gowl_compositor_select_output_profile(self))
-		return; /* applied to every monitor already */
-	for (ml = self->monitors; ml != NULL; ml = ml->next) {
-		GowlMonitor *m = (GowlMonitor *)ml->data;
-		apply_monitor_yaml_config(self, m);
+	if (!gowl_compositor_select_output_profile(self)) {
+		for (ml = self->monitors; ml != NULL; ml = ml->next) {
+			GowlMonitor *m = (GowlMonitor *)ml->data;
+			apply_monitor_yaml_config(self, m);
+		}
 	}
+	/* The config may have switched an output on or off: the lid's
+	 * rule (internal panel off while shut, with something else lit)
+	 * is decided again over the result. */
+	gowl_compositor_update_lid_outputs(self);
 }
 
 /**
@@ -8607,12 +8611,24 @@ monitor_join_layout(
 	GowlMonitor    *m
 ){
 	struct wlr_output_layout_output *lo;
+	gboolean relink = TRUE;
 
 	if (wlr_output_layout_get(self->output_layout, m->wlr_output) != NULL) {
-		m->in_layout = TRUE;
-		return;
+		/* Already in the layout.  If the compositor did not think
+		 * so, something put it there behind its back and its kept
+		 * scene output is linked to nothing: link it below.  Either
+		 * way the rest still has to happen -- windows with no
+		 * output, the arrange -- or an output that was in the
+		 * layout too early stays empty. */
+		relink = !m->in_layout;
+	} else if (m->has_pending_pos) {
+		/* Where it was asked to be while it was away. */
+		wlr_output_layout_add(self->output_layout, m->wlr_output,
+		                      m->pending_x, m->pending_y);
+	} else {
+		wlr_output_layout_add_auto(self->output_layout, m->wlr_output);
 	}
-	wlr_output_layout_add_auto(self->output_layout, m->wlr_output);
+	m->has_pending_pos = FALSE;
 	m->in_layout = TRUE;
 	/* wlr_output_layout_remove() freed the old layout output and
 	 * dropped the scene output's link to it.  add_auto made a fresh
@@ -8620,7 +8636,7 @@ monitor_join_layout(
 	 * (otherwise it would be stuck at its last position, or at (0,0)
 	 * if it never had one). */
 	lo = wlr_output_layout_get(self->output_layout, m->wlr_output);
-	if (lo != NULL && self->scene_output_layout != NULL
+	if (relink && lo != NULL && self->scene_output_layout != NULL
 	    && m->scene_output != NULL)
 		wlr_scene_output_layout_add_output(self->scene_output_layout,
 		                                   lo, m->scene_output);
@@ -9670,13 +9686,14 @@ on_monitor_destroy(struct wl_listener *listener, void *data)
 		m->scene_output = NULL;
 	}
 
-	/* Select a new monitor if this was the selected one */
-	if (m == self->selmon) {
-		if (self->monitors != NULL)
-			self->selmon = (GowlMonitor *)self->monitors->data;
-		else
-			self->selmon = NULL;
-	}
+	/* Select a new monitor if this was the selected one: one that is
+	 * on and in the layout.  The first in the list used to be taken,
+	 * which with a laptop docked is often the lid-closed panel -- dark,
+	 * out of the layout -- and every window of the unplugged screen
+	 * went onto it.  With none lit, none: the windows go on no output
+	 * and are re-homed when one comes (clients_rehome_orphans()). */
+	if (m == self->selmon)
+		self->selmon = monitor_pick_other(self, m);
 
 	/* Move clients from destroyed monitor to selmon */
 	{

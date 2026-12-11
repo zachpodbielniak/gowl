@@ -2987,7 +2987,21 @@ closes each:
   (=wlr-randr --off=, a display settings portal), the IPC's
   =monitor.configure= and the =monitors:= config all go through it.
   Only the lid used to, so any other way left the windows, the
-  selection and every new window on a dark screen.
+  selection and every new window on a dark screen.  A position given
+  to an output that is out of the layout (=gowl_monitor_set_position()=)
+  is kept (=has_pending_pos=) and used when it joins again; adding it
+  there and then put a dark output in the layout behind the
+  compositor's back (the =monitors:= config re-applied with the lid
+  shut did, and =monitor.configure {enabled: false, x: ...}=), after
+  which the join found it "already in" and did nothing.  The join now
+  re-homes and arranges even then, and re-links the scene output if
+  the output got into the layout without it.  Re-applying the
+  =monitors:= config runs the lid rule again afterwards.
+- *The selection when an output is unplugged.*  =on_monitor_destroy()=
+  picks the next selected output with =monitor_pick_other()= (on and in
+  the layout); it took the first in the list, which with a laptop
+  docked is often the lid-closed panel, so the unplugged screen's
+  windows went onto a dark output.
 - *The lock program, at the end.*  Finalize sets =lock_override= before
   =wl_display_destroy_clients()=: the lock client's ::destroy otherwise
   reads as "the lock program died" and starts it again into a session

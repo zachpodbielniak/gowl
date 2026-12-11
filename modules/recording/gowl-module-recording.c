@@ -41,6 +41,17 @@
  *       codec: libx264
  *       crf: 23
  *       container: mp4
+ *
+ * NOTHING HERE WAITS ON FFMPEG.  Frames are captured on the compositor
+ * thread (that is where the renderer is) and handed to a writer thread
+ * through a small bounded queue; when ffmpeg falls behind -- a 4K
+ * stream, a full disk, a stopped process -- the queue fills and frames
+ * are DROPPED (counted, and reported when the recording stops) rather
+ * than the desktop freezing in write().  See RecWriter.
+ *
+ * ffmpeg's stderr goes to $XDG_STATE_HOME/gowl/recording.log (or
+ * $XDG_RUNTIME_DIR/gowl/recording.log), opened O_NOFOLLOW: never a
+ * fixed name in the shared /tmp, where anyone could plant a symlink.
  */
 
 #ifndef _GNU_SOURCE
@@ -59,6 +70,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <wordexp.h>
 
@@ -95,15 +108,17 @@ struct _GowlModuleRecording {
 	gboolean    recording;
 	GPid        ffmpeg_pid;
 	GPid        ffmpeg_pid_to_reap;   /* pid handed off to finalize */
-	gint        ffmpeg_stdin_fd;
+	struct _RecWriter *writer;     /* owns ffmpeg's stdin; see RecWriter */
+	guint64     frames_dropped;    /* this recording's, for the stop line */
 	gulong      frame_rendered_id; /* signal handler id */
+	gulong      client_removed_id; /* window mode: the window going away */
 	gint64      last_frame_us;     /* for FPS throttling */
 	gint64      frame_interval_us;
 
 	/* Capture parameters (fixed for duration of recording) */
 	GowlCaptureMode mode;
 	gchar      *output_name;     /* for desktop mode */
-	GowlClient *target_client;   /* for window mode (borrowed) */
+	GowlClient *target_client;   /* window mode: a WEAK pointer */
 	gint        region_x;        /* for area mode */
 	gint        region_y;
 	gint        region_w;
@@ -186,8 +201,375 @@ generate_filename(GowlModuleRecording *self)
 }
 
 /* ----------------------------------------------------------------
+ * The writer: ffmpeg's stdin, off the compositor thread
+ * ---------------------------------------------------------------- */
+
+/**
+ * GOWL_RECORDING_QUEUE_MAX_BYTES:
+ *
+ * How much captured video may wait for ffmpeg.  A frame that would take
+ * the queue past this is dropped -- except into an empty queue, so a
+ * frame bigger than the whole budget (several 4K outputs stitched) is
+ * still written, one at a time.
+ */
+#define GOWL_RECORDING_QUEUE_MAX_BYTES ((gsize)96 * 1024 * 1024)
+
+/**
+ * GOWL_RECORDING_QUEUE_MAX_FRAMES:
+ *
+ * And at most this many frames, whatever their size: latency, not just
+ * memory.
+ */
+#define GOWL_RECORDING_QUEUE_MAX_FRAMES (8)
+
+/*
+ * RecWriter:
+ *
+ * The one thing that writes to ffmpeg.  The compositor thread captures
+ * a frame and calls rec_writer_push(), which never blocks: the frame is
+ * queued, or -- the queue being full because ffmpeg is not keeping up
+ * -- dropped and counted.  The writer thread pops frames and writes
+ * them with ordinary blocking writes, which is where a slow ffmpeg is
+ * now allowed to make something wait.
+ *
+ * This replaced a blocking write() loop on the compositor thread, under
+ * cmacs's gowl lock: a stalled ffmpeg (a 4K stream at 30 fps, a full
+ * disk, a SIGSTOP) froze the whole desktop until it caught up, or for
+ * good.
+ *
+ * Reference counted, because each side lets go on its own schedule:
+ * the module drops its reference when the recording stops, without
+ * waiting for the thread (which may be inside a write() that only
+ * ffmpeg's exit will end); the thread drops its own when it has written
+ * what was queued, closed the pipe -- that close is ffmpeg's end of
+ * input -- and finished.
+ */
+typedef struct _RecWriter {
+	gint      ref_count;     /* atomic */
+	GMutex    lock;
+	GCond     cond;
+	GQueue    frames;        /* GBytes*, under lock */
+	gsize     queued_bytes;  /* under lock */
+	gboolean  closing;       /* under lock: no more frames are coming */
+	gboolean  dead;          /* under lock: a write failed, refuse frames */
+	gint      fd;            /* the writer thread's alone once started */
+	gint      error;         /* errno of the failed write, 0; atomic */
+} RecWriter;
+
+typedef enum {
+	REC_PUSH_QUEUED,
+	REC_PUSH_DROPPED,
+	REC_PUSH_FAILED
+} RecPushResult;
+
+static RecWriter *
+rec_writer_ref(RecWriter *w)
+{
+	g_atomic_int_inc(&w->ref_count);
+	return w;
+}
+
+static void
+rec_writer_unref(RecWriter *w)
+{
+	if (w == NULL || !g_atomic_int_dec_and_test(&w->ref_count))
+		return;
+	g_queue_clear_full(&w->frames, (GDestroyNotify)g_bytes_unref);
+	g_mutex_clear(&w->lock);
+	g_cond_clear(&w->cond);
+	if (w->fd >= 0)
+		close(w->fd);
+	g_free(w);
+}
+
+/* Writes all of @len bytes, retrying on EINTR.  Returns 0 or an errno. */
+static gint
+rec_write_all(gint fd, const guint8 *data, gsize len)
+{
+	gsize off = 0;
+	ssize_t n;
+
+	while (off < len) {
+		n = write(fd, data + off, len - off);
+		if (n > 0) {
+			off += (gsize)n;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		return n < 0 ? errno : EIO;
+	}
+	return 0;
+}
+
+static gpointer
+rec_writer_thread(gpointer data)
+{
+	RecWriter *w = (RecWriter *)data;
+	sigset_t pipe_set;
+	GBytes *frame;
+	gint err;
+
+	/* A write to an ffmpeg that has exited raises SIGPIPE, directed at
+	 * this thread.  Blocked here, the write fails with EPIPE instead of
+	 * the signal killing a standalone gowl (which does not ignore it, as
+	 * Emacs does). */
+	sigemptyset(&pipe_set);
+	sigaddset(&pipe_set, SIGPIPE);
+	pthread_sigmask(SIG_BLOCK, &pipe_set, NULL);
+
+	for (;;) {
+		g_mutex_lock(&w->lock);
+		while (g_queue_is_empty(&w->frames) && !w->closing)
+			g_cond_wait(&w->cond, &w->lock);
+		frame = g_queue_pop_head(&w->frames);
+		if (frame != NULL)
+			w->queued_bytes -= g_bytes_get_size(frame);
+		g_mutex_unlock(&w->lock);
+		if (frame == NULL)
+			break;          /* closing, and everything written */
+
+		{
+			gsize size;
+			const guint8 *pixels = g_bytes_get_data(frame, &size);
+
+			err = rec_write_all(w->fd, pixels, size);
+		}
+		g_bytes_unref(frame);
+		if (err != 0) {
+			/* Told to the compositor thread through the atomic, on
+			 * its next frame: it is the one that may stop a
+			 * recording and emit signals. */
+			g_mutex_lock(&w->lock);
+			w->dead = TRUE;
+			g_queue_clear_full(&w->frames,
+			                   (GDestroyNotify)g_bytes_unref);
+			w->queued_bytes = 0;
+			g_mutex_unlock(&w->lock);
+			g_atomic_int_set(&w->error, err);
+			break;
+		}
+	}
+
+	/* ffmpeg's end of input. */
+	close(w->fd);
+	w->fd = -1;
+	rec_writer_unref(w);
+	return NULL;
+}
+
+/*
+ * rec_writer_new:
+ * @fd: (transfer full): ffmpeg's stdin
+ *
+ * Starts the writer thread.  On failure @fd is closed.
+ *
+ * Returns: (transfer full) (nullable): the writer
+ */
+static RecWriter *
+rec_writer_new(gint fd, GError **error)
+{
+	RecWriter *w;
+	GThread *thread;
+
+	w = g_new0(RecWriter, 1);
+	w->ref_count = 1;
+	g_mutex_init(&w->lock);
+	g_cond_init(&w->cond);
+	g_queue_init(&w->frames);
+	w->fd = fd;
+
+	thread = g_thread_try_new("gowl-recording", rec_writer_thread,
+	                          rec_writer_ref(w), error);
+	if (thread == NULL) {
+		g_atomic_int_dec_and_test(&w->ref_count);  /* the thread's */
+		rec_writer_unref(w);                       /* closes @fd */
+		return NULL;
+	}
+	g_thread_unref(thread);  /* detached: it lets go of @w itself */
+	return w;
+}
+
+/* Queues @frame (taking it) unless that would overfill the queue.
+ * Never blocks: this runs on the compositor thread. */
+static RecPushResult
+rec_writer_push(RecWriter *w, GBytes *frame)
+{
+	gsize size = g_bytes_get_size(frame);
+	RecPushResult result;
+
+	g_mutex_lock(&w->lock);
+	if (w->dead || w->closing) {
+		result = REC_PUSH_FAILED;
+	} else if (w->frames.length > 0
+	           && (w->frames.length >= GOWL_RECORDING_QUEUE_MAX_FRAMES
+	               || w->queued_bytes + size
+	                  > GOWL_RECORDING_QUEUE_MAX_BYTES)) {
+		result = REC_PUSH_DROPPED;
+	} else {
+		g_queue_push_tail(&w->frames, frame);
+		w->queued_bytes += size;
+		frame = NULL;
+		g_cond_signal(&w->cond);
+		result = REC_PUSH_QUEUED;
+	}
+	g_mutex_unlock(&w->lock);
+	if (frame != NULL)
+		g_bytes_unref(frame);
+	return result;
+}
+
+/* No more frames: the thread writes what is queued, closes the pipe and
+ * exits on its own.  Drops the caller's reference; never waits. */
+static void
+rec_writer_close(RecWriter *w)
+{
+	g_mutex_lock(&w->lock);
+	w->closing = TRUE;
+	g_cond_signal(&w->cond);
+	g_mutex_unlock(&w->lock);
+	rec_writer_unref(w);
+}
+
+/* ----------------------------------------------------------------
+ * Reaping without the caller: an ffmpeg that stopped by itself
+ * ---------------------------------------------------------------- */
+
+/*
+ * RecReaper:
+ *
+ * Normally the caller that stops a recording also calls the provider's
+ * finalize, off the compositor's lock, which waits for ffmpeg (cmacs
+ * does).  A recording that ends by itself -- the recorded window
+ * closed, ffmpeg's pipe broke -- has no such caller, so its ffmpeg is
+ * reaped here instead, on the compositor's event loop and without ever
+ * waiting: poll every 50 ms, SIGTERM at half a second, SIGKILL at one.
+ * The pid is handed over whole (ffmpeg_pid_to_reap is cleared), so a
+ * later finalize cannot wait on it twice.
+ */
+typedef struct {
+	GPid                    pid;
+	gint64                  started_us;
+	guint                   stage;    /* 0 SIGINT sent, 1 TERM, 2 KILL */
+	struct wl_event_source *timer;
+} RecReaper;
+
+static int
+rec_reaper_tick(void *data)
+{
+	RecReaper *r = (RecReaper *)data;
+	gint64 waited_us;
+	gint status;
+	pid_t got;
+
+	got = waitpid(r->pid, &status, WNOHANG);
+	if (got == r->pid || (got < 0 && errno != EINTR)) {
+		/* Reaped -- or not ours to reap (ECHILD: an embedder's SIGCHLD
+		 * handler took it). */
+		wl_event_source_remove(r->timer);
+		g_spawn_close_pid(r->pid);
+		g_free(r);
+		return 0;
+	}
+	waited_us = g_get_monotonic_time() - r->started_us;
+	if (r->stage == 0 && waited_us > 500 * 1000) {
+		kill(r->pid, SIGTERM);
+		r->stage = 1;
+	} else if (r->stage == 1 && waited_us > 1000 * 1000) {
+		kill(r->pid, SIGKILL);
+		r->stage = 2;
+	}
+	wl_event_source_timer_update(r->timer, 50);
+	return 0;
+}
+
+static void
+rec_reap_later(GowlModuleRecording *self)
+{
+	struct wl_event_loop *loop;
+	RecReaper *r;
+
+	if (self->ffmpeg_pid_to_reap <= 0 || self->compositor == NULL)
+		return;
+	loop = gowl_compositor_get_event_loop(self->compositor);
+	if (loop == NULL)
+		return;
+	r = g_new0(RecReaper, 1);
+	r->pid = self->ffmpeg_pid_to_reap;
+	r->started_us = g_get_monotonic_time();
+	r->timer = wl_event_loop_add_timer(loop, rec_reaper_tick, r);
+	if (r->timer == NULL) {
+		g_free(r);
+		return;
+	}
+	self->ffmpeg_pid_to_reap = 0;
+	wl_event_source_timer_update(r->timer, 50);
+}
+
+/* ----------------------------------------------------------------
  * Frame capture: signal handler (runs on compositor dispatch thread)
  * ---------------------------------------------------------------- */
+
+static gboolean do_stop(GowlModuleRecording *self, gchar **out_path,
+                        GError **error);
+
+/*
+ * recording_end_early:
+ * @self: the module
+ * @why: what happened, for the log, the toast and #recording-error
+ *
+ * Stops a recording nobody asked to stop, and says so: in the log, as
+ * a toast, and as #GowlModuleRecording::recording-error after the usual
+ * #recording-stopped.  Its ffmpeg is reaped on the event loop, since no
+ * caller will finalize it.
+ */
+static void
+recording_end_early(GowlModuleRecording *self, const gchar *why)
+{
+	g_autofree gchar *toast = NULL;
+
+	if (!self->recording)
+		return;
+	g_message("recording: %s; stopping the recording", why);
+	do_stop(self, NULL, NULL);
+	rec_reap_later(self);
+	if (self->compositor != NULL) {
+		toast = g_strdup_printf("Recording stopped: %s", why);
+		g_signal_emit_by_name(self->compositor, "toast-requested",
+		    gowl_compositor_get_selected_monitor(self->compositor),
+		    toast);
+	}
+	g_signal_emit(self, recording_signals[SIGNAL_RECORDING_ERROR], 0, why);
+}
+
+/* Window mode: the recorded window is going away.  The pointer to it is
+ * weak, so this only has to stop the recording -- which it must, or the
+ * next frame would capture a window that is no longer there. */
+static void
+on_client_removed(GowlCompositor *compositor, GObject *client,
+                  gpointer user_data)
+{
+	GowlModuleRecording *self = GOWL_MODULE_RECORDING(user_data);
+
+	(void)compositor;
+	if (self->mode == GOWL_CAPTURE_MODE_WINDOW
+	    && client != NULL && client == (GObject *)self->target_client)
+		recording_end_early(self, "the recorded window closed");
+}
+
+/* Lets go of the recorded window: its weak pointer and the handler. */
+static void
+recording_forget_target(GowlModuleRecording *self)
+{
+	if (self->client_removed_id != 0 && self->compositor != NULL)
+		g_signal_handler_disconnect(self->compositor,
+		                            self->client_removed_id);
+	self->client_removed_id = 0;
+	if (self->target_client != NULL)
+		g_object_remove_weak_pointer(G_OBJECT(self->target_client),
+		                             (gpointer *)&self->target_client);
+	self->target_client = NULL;
+}
 
 static void
 on_frame_rendered(GowlCompositor *compositor, GObject *monitor,
@@ -195,17 +577,25 @@ on_frame_rendered(GowlCompositor *compositor, GObject *monitor,
 {
 	GowlModuleRecording *self = GOWL_MODULE_RECORDING(user_data);
 	GBytes *frame = NULL;
-	const guint8 *pixels;
-	gsize size;
-	ssize_t written;
 	gint w, h;
+	gint err;
 	gint64 now_us;
 	struct wlr_output *output;
 
 	(void)compositor;
 
-	if (!self->recording || self->ffmpeg_stdin_fd < 0)
+	if (!self->recording || self->writer == NULL)
 		return;
+
+	/* The writer could not write: ffmpeg exited or its pipe broke. */
+	err = g_atomic_int_get(&self->writer->error);
+	if (err != 0) {
+		g_autofree gchar *why = g_strdup_printf("writing to ffmpeg "
+			"failed: %s", g_strerror(err));
+
+		recording_end_early(self, why);
+		return;
+	}
 
 	/* The compositor draws an output only when something on it changed,
 	 * so an unchanging screen sends no frames -- and ffmpeg reads a
@@ -231,10 +621,14 @@ on_frame_rendered(GowlCompositor *compositor, GObject *monitor,
 		            self->output_name, &w, &h, NULL);
 		break;
 	case GOWL_CAPTURE_MODE_WINDOW:
-		if (self->target_client != NULL)
-			frame = gowl_compositor_screenshot_client(
-			            self->compositor,
-			            self->target_client, &w, &h, NULL);
+		/* Gone without an unmap we heard of: the weak pointer is all
+		 * that is left to say so. */
+		if (self->target_client == NULL) {
+			recording_end_early(self, "the recorded window is gone");
+			return;
+		}
+		frame = gowl_compositor_screenshot_client(self->compositor,
+		            self->target_client, &w, &h, NULL);
 		break;
 	case GOWL_CAPTURE_MODE_AREA:
 		frame = gowl_compositor_screenshot_region(self->compositor,
@@ -252,52 +646,64 @@ on_frame_rendered(GowlCompositor *compositor, GObject *monitor,
 	if (frame == NULL)
 		return;
 
-	pixels = g_bytes_get_data(frame, &size);
-
-	/* Blocking write — loop on EINTR only.  In blocking mode,
-	 * write() either writes all bytes or fails. Short writes only
-	 * happen on interrupt (EINTR) before any bytes are written,
-	 * or when writing more than PIPE_BUF in some edge cases. */
-	{
-		gsize offset = 0;
-
-		while (offset < size) {
-			written = write(self->ffmpeg_stdin_fd,
-			                pixels + offset, size - offset);
-			if (written > 0) {
-				offset += (gsize)written;
-				continue;
-			}
-			if (written < 0 && errno == EINTR)
-				continue;
-			/* Fatal: EPIPE, ECONNRESET, etc. */
-			g_warning("recording: write error: %s — stopping",
-			          g_strerror(errno));
-			self->recording = FALSE;
-			if (self->ffmpeg_stdin_fd >= 0) {
-				close(self->ffmpeg_stdin_fd);
-				self->ffmpeg_stdin_fd = -1;
-			}
-			g_signal_emit(self,
-			              recording_signals[SIGNAL_RECORDING_ERROR],
-			              0, g_strerror(errno));
-			break;
-		}
+	/* Into the writer's queue, never a write() here. */
+	if (rec_writer_push(self->writer, frame) == REC_PUSH_DROPPED) {
+		self->frames_dropped++;
+		g_signal_emit(self, recording_signals[SIGNAL_FRAME_DROPPED], 0);
 	}
-
-	g_bytes_unref(frame);
 }
 
 /* ----------------------------------------------------------------
- * Child setup: redirect stderr to log, restore signal dispositions
+ * ffmpeg's log, and the child setup
  * ---------------------------------------------------------------- */
+
+/*
+ * recording_open_log:
+ *
+ * Opens (truncating) recording.log in $XDG_STATE_HOME/gowl, else in
+ * $XDG_RUNTIME_DIR/gowl.  It used to be /tmp/gowl-recording.log, opened
+ * with O_CREAT|O_TRUNC and following symlinks: in a shared /tmp anyone
+ * could point that name at a file of yours and have each recording
+ * truncate it (CWE-59).  The directories are the user's own (0700),
+ * and O_NOFOLLOW refuses a symlink planted at the name anyway.  Opened
+ * here, in the parent, O_CLOEXEC; the child only dup2()s it, which is
+ * all a fork child may safely do before exec.
+ *
+ * Returns: the fd, or -1 (ffmpeg's stderr then goes where gowl's does)
+ */
+static gint
+recording_open_log(void)
+{
+	const gchar *bases[2];
+	guint i;
+
+	bases[0] = g_get_user_state_dir();
+	bases[1] = g_get_user_runtime_dir();
+	for (i = 0; i < G_N_ELEMENTS(bases); i++) {
+		g_autofree gchar *dir = NULL;
+		g_autofree gchar *path = NULL;
+		gint fd;
+
+		if (bases[i] == NULL || bases[i][0] == '\0')
+			continue;
+		dir = g_build_filename(bases[i], "gowl", NULL);
+		if (g_mkdir_with_parents(dir, 0700) != 0)
+			continue;
+		path = g_build_filename(dir, "recording.log", NULL);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW
+		          | O_CLOEXEC, 0600);
+		if (fd >= 0)
+			return fd;
+		g_debug("recording: cannot open %s: %s", path,
+		        g_strerror(errno));
+	}
+	return -1;
+}
 
 static void
 recording_child_setup(gpointer user_data)
 {
-	gint log_fd;
-
-	(void)user_data;
+	gint log_fd = GPOINTER_TO_INT(user_data);
 
 	/* Restore default signal dispositions so ffmpeg behaves normally.
 	 * Emacs sets SIGPIPE to SIG_IGN and SIGCHLD to a handler; children
@@ -308,14 +714,10 @@ recording_child_setup(gpointer user_data)
 	signal(SIGQUIT, SIG_DFL);
 	signal(SIGTERM, SIG_DFL);
 
-	/* Redirect stderr to log file for diagnostics */
-	log_fd = open("/tmp/gowl-recording.log",
-	              O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (log_fd >= 0) {
+	/* stderr into the log the parent opened (dup2 clears CLOEXEC on
+	 * the copy, so ffmpeg keeps it across exec). */
+	if (log_fd >= 0)
 		dup2(log_fd, STDERR_FILENO);
-		if (log_fd != STDERR_FILENO)
-			close(log_fd);
-	}
 }
 
 /* ----------------------------------------------------------------
@@ -340,6 +742,7 @@ do_start(GowlModuleRecording *self,
 	gchar fps_str[16];
 	gchar crf_str[16];
 	gint stdin_fd;
+	gint log_fd;
 	gchar *argv[32];
 	gint argc;
 	gboolean ok;
@@ -360,7 +763,13 @@ do_start(GowlModuleRecording *self,
 	self->mode = mode;
 	g_free(self->output_name);
 	self->output_name = g_strdup(output_name);
+	/* Weak: a window closing mid-recording clears it rather than
+	 * leaving the next frame to capture freed memory. */
+	recording_forget_target(self);
 	self->target_client = client ? GOWL_CLIENT(client) : NULL;
+	if (self->target_client != NULL)
+		g_object_add_weak_pointer(G_OBJECT(self->target_client),
+		                          (gpointer *)&self->target_client);
 	self->region_x = region_x;
 	self->region_y = region_y;
 	self->region_w = region_w;
@@ -398,6 +807,7 @@ do_start(GowlModuleRecording *self,
 			g_set_error_literal(error, G_IO_ERROR,
 			    G_IO_ERROR_INVALID_ARGUMENT,
 			    "Invalid region dimensions");
+			recording_forget_target(self);
 			return FALSE;
 		}
 		probe = gowl_compositor_screenshot_region(self->compositor,
@@ -411,11 +821,14 @@ do_start(GowlModuleRecording *self,
 	default:
 		g_set_error_literal(error, G_IO_ERROR,
 		    G_IO_ERROR_INVALID_ARGUMENT, "Unknown capture mode");
+		recording_forget_target(self);
 		return FALSE;
 	}
 
-	if (probe == NULL)
+	if (probe == NULL) {
+		recording_forget_target(self);
 		return FALSE;
+	}
 	g_bytes_unref(probe);
 
 	/* Generate output path */
@@ -476,38 +889,34 @@ do_start(GowlModuleRecording *self,
 	argv[argc++] = self->output_path;
 	argv[argc] = NULL;
 
-	/* Spawn ffmpeg with stderr redirected to /tmp/gowl-recording.log
-	 * via a child setup callback. */
+	/* Spawn ffmpeg, its stderr into recording.log (recording_open_log). */
 	{
 		g_autofree gchar *dup_argv_str = g_strjoinv(" ", argv);
 		g_message("recording: spawn cmd: %s", dup_argv_str);
 	}
+	log_fd = recording_open_log();
 	ok = g_spawn_async_with_pipes(
 	         NULL, argv, NULL,
 	         G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD
 	             | G_SPAWN_STDOUT_TO_DEV_NULL,
-	         recording_child_setup, NULL,
+	         recording_child_setup, GINT_TO_POINTER(log_fd),
 	         &self->ffmpeg_pid,
 	         &stdin_fd,
 	         NULL, NULL,
 	         error);
+	if (log_fd >= 0)
+		close(log_fd);
 
-	if (!ok)
+	if (!ok) {
+		recording_forget_target(self);
 		return FALSE;
+	}
 
-	/* Use BLOCKING writes on the ffmpeg pipe. Non-blocking writes
-	 * combined with 3-30+ MB frames would require us to either loop
-	 * on EAGAIN (stalling anyway) or drop partial writes (corrupting
-	 * the stream). Blocking writes handle any frame size correctly:
-	 * the compositor thread briefly stalls when ffmpeg can't keep up,
-	 * but libx264 at 30fps on modern hardware drains frames faster
-	 * than they arrive, so stalls are typically sub-millisecond.
-	 *
-	 * As an optimization, grow the pipe buffer to the kernel's max
-	 * (often 1MB on default systems, up to 16MB with permissions).
-	 * A larger buffer reduces blocking frequency. F_SETPIPE_SZ is
-	 * Linux-only; FreeBSD pipes grow on demand (kern.ipc.maxpipekva),
-	 * so there is nothing to ask for there. */
+	/* The pipe stays blocking: only the writer thread writes to it, and
+	 * that thread is allowed to wait.  A bigger pipe buffer still helps
+	 * it ride out ffmpeg's hiccups without the queue filling.
+	 * F_SETPIPE_SZ is Linux-only; FreeBSD pipes grow on demand
+	 * (kern.ipc.maxpipekva), so there is nothing to ask for there. */
 #ifdef F_SETPIPE_SZ
 	{
 		gint desired_sizes[] = {
@@ -527,7 +936,18 @@ do_start(GowlModuleRecording *self,
 	}
 #endif
 
-	self->ffmpeg_stdin_fd = stdin_fd;
+	self->writer = rec_writer_new(stdin_fd, error);
+	if (self->writer == NULL) {
+		/* No thread, no recording: ffmpeg gets EOF and is told to go. */
+		kill(self->ffmpeg_pid, SIGINT);
+		self->ffmpeg_pid_to_reap = self->ffmpeg_pid;
+		self->ffmpeg_pid = 0;
+		rec_reap_later(self);
+		recording_forget_target(self);
+		return FALSE;
+	}
+
+	self->frames_dropped = 0;
 	self->recording = TRUE;
 	self->start_time_us = g_get_real_time();
 	self->last_frame_us = 0;
@@ -539,6 +959,10 @@ do_start(GowlModuleRecording *self,
 	self->frame_rendered_id = g_signal_connect(
 	    self->compositor, "frame-rendered",
 	    G_CALLBACK(on_frame_rendered), self);
+	if (self->target_client != NULL)
+		self->client_removed_id = g_signal_connect(
+		    self->compositor, "client-removed",
+		    G_CALLBACK(on_client_removed), self);
 
 	/* And start the stream: an unchanging screen sends no frames until
 	 * something asks for one, and on_frame_rendered() only asks once it
@@ -573,7 +997,7 @@ do_stop(GowlModuleRecording  *self,
         GError              **error)
 {
 	if (!self->recording && self->frame_rendered_id == 0 &&
-	    self->ffmpeg_stdin_fd < 0 && self->ffmpeg_pid <= 0) {
+	    self->writer == NULL && self->ffmpeg_pid <= 0) {
 		/* Already fully stopped and cleaned up */
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED,
 		                    "No recording in progress");
@@ -592,16 +1016,15 @@ do_stop(GowlModuleRecording  *self,
 		self->frame_rendered_id = 0;
 	}
 
-	/* Close our copy of stdin — ideally this would cause ffmpeg to
-	 * see EOF and finalize cleanly.  However, in an Emacs process
-	 * that spawns other subprocesses (vterm, shell-mode, etc.),
-	 * the pipe's write end can be inherited by those subprocesses
-	 * via fork() before CLOEXEC fires, keeping the pipe alive from
-	 * ffmpeg's POV even after our close().  Closing our copy is
-	 * still correct housekeeping but not sufficient for termination. */
-	if (self->ffmpeg_stdin_fd >= 0) {
-		close(self->ffmpeg_stdin_fd);
-		self->ffmpeg_stdin_fd = -1;
+	recording_forget_target(self);
+
+	/* No more frames.  The writer thread writes what is queued, then
+	 * closes ffmpeg's stdin -- its end of input -- and exits; nothing
+	 * here waits for it.  (The pipe's write end is CLOEXEC, so no other
+	 * child of ours holds it open past that close.) */
+	if (self->writer != NULL) {
+		rec_writer_close(self->writer);
+		self->writer = NULL;
 	}
 
 	/* Send SIGINT first for a chance at graceful shutdown.  If
@@ -623,7 +1046,12 @@ do_stop(GowlModuleRecording  *self,
 	g_signal_emit(self, recording_signals[SIGNAL_RECORDING_STOPPED],
 	              0, self->output_path);
 
-	g_message("recording: stopped → %s", self->output_path);
+	if (self->frames_dropped > 0)
+		g_message("recording: stopped → %s (%" G_GUINT64_FORMAT
+		          " frames dropped: ffmpeg did not keep up)",
+		          self->output_path, self->frames_dropped);
+	else
+		g_message("recording: stopped → %s", self->output_path);
 
 	if (out_path != NULL)
 		*out_path = g_strdup(self->output_path);
@@ -731,6 +1159,9 @@ reaped:
 			if (ec != 0)
 				g_warning("recording: ffmpeg exited with %d",
 				          ec);
+		} else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) {
+			/* The SIGINT do_stop sent: the ordinary way it ends. */
+			g_debug("recording: ffmpeg stopped by SIGINT");
 		} else if (WIFSIGNALED(status)) {
 			g_warning("recording: ffmpeg killed by signal %d",
 			          WTERMSIG(status));
@@ -979,7 +1410,9 @@ gowl_module_recording_class_init(GowlModuleRecordingClass *klass)
 	 * GowlModuleRecording::frame-dropped:
 	 * @self: the recording module
 	 *
-	 * Emitted when a frame is dropped due to pipe back-pressure.
+	 * Emitted, on the compositor thread, when a captured frame is
+	 * dropped because ffmpeg is not keeping up (the writer's queue is
+	 * full).  The count is reported when the recording stops.
 	 */
 	recording_signals[SIGNAL_FRAME_DROPPED] =
 		g_signal_new("frame-dropped",
@@ -996,7 +1429,9 @@ gowl_module_recording_init(GowlModuleRecording *self)
 	self->recording        = FALSE;
 	self->ffmpeg_pid       = 0;
 	self->ffmpeg_pid_to_reap = 0;
-	self->ffmpeg_stdin_fd  = -1;
+	self->writer           = NULL;
+	self->frames_dropped   = 0;
+	self->client_removed_id = 0;
 	self->frame_rendered_id = 0;
 	self->last_frame_us    = 0;
 	self->frame_interval_us = 0;

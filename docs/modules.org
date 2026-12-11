@@ -1552,6 +1552,25 @@ first frame on every output when it starts: ffmpeg reads a fixed frame
 rate, so without it a stretch of screen standing still would drop out of
 the video's timeline. =tests/test-idle-output.c= checks the contract.
 
+*It never writes on the compositor thread.* Frames are captured there
+(that is where the renderer is) and queued to a writer thread, which
+owns ffmpeg's stdin; the queue holds at most 8 frames and 96 MiB, and a
+frame that does not fit is dropped, counted (=frame-dropped=), and the
+total logged when the recording stops.  The module used to =write()=
+each frame on the compositor thread under cmacs's lock, so an ffmpeg
+that fell behind --- a 4K stream, a full disk --- froze the desktop.  A
+failed write (ffmpeg exited) ends the recording on the next frame, with
+=recording-error=, a toast and a log line; so does the recorded window
+closing in window mode (the window is held through a weak pointer and
+=client-removed=).  A recording that ends by itself has no caller to
+wait for ffmpeg, so it is reaped on the event loop (SIGTERM at half a
+second, SIGKILL at one).  ffmpeg's stderr goes to
+=$XDG_STATE_HOME/gowl/recording.log= (else =$XDG_RUNTIME_DIR/gowl/=),
+opened =O_NOFOLLOW|O_CLOEXEC=; it used to be =/tmp/gowl-recording.log=,
+which a symlink in the shared =/tmp= could aim at any of your files.
+=tests/test-recording-module.c= holds the queue, the broken pipe and the
+log against a headless compositor and a stand-in ffmpeg.
+
 ** Seventeen effect modules, one interface
 
 =animation=, =cube=, =expo=, =switcher=, =magnifier=, =blur=,

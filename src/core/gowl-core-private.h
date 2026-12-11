@@ -640,9 +640,9 @@ struct _GowlCompositor {
 	struct wlr_box grab_geobox;
 	guint32   resize_edges;
 	/*
-	 * Buttons held down, as the compositor saw them (after the
+	 * Buttons held down, as the compositor saw them (pressed after the
 	 * InputCapture diversion, which sends a click to another machine
-	 * and never here).  Not the seat's count: the seat only counts the
+	 * and never here; released before it, wherever the release goes).  Not the seat's count: the seat only counts the
 	 * presses a client was given, and a Super+drag or a click on the
 	 * bar never reaches one.  A grab -- implicit (PRESSED) or a move or
 	 * resize -- ends when the LAST of these comes up, so a second

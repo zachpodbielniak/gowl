@@ -14573,6 +14573,14 @@ compositor_handle_button(
 		recording_note(self, &rec);
 	}
 
+	/* A button that comes up is not down any more, wherever the
+	 * release goes.  Ahead of the diversion below: a press made here
+	 * whose release went to the other machine would otherwise stay on
+	 * the list for good, and the next move or resize -- which ends
+	 * only when the list is empty -- would never end. */
+	if (state == WL_POINTER_BUTTON_STATE_RELEASED)
+		held_button_remove(self, button);
+
 	/* InputCapture: while active, divert the button to the sink and do
 	 * not forward it to any client (and skip the focus/grab logic).
 	 * Never for an injected click: that would hand a click we were just
@@ -14592,11 +14600,11 @@ compositor_handle_button(
 	}
 
 	/* Which buttons are down, for the grabs below: they end with the
-	 * last one, not with whichever comes up first. */
+	 * last one, not with whichever comes up first.  (A release was
+	 * already taken off the list above, before the InputCapture
+	 * diversion.) */
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED)
 		held_button_add(self, button);
-	else
-		held_button_remove(self, button);
 
 	/*
 	 * A move or resize owns the pointer until every button is up.  A

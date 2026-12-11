@@ -1148,6 +1148,19 @@ activate request on a minimized window go through these;
 =gowl_compositor_show_client()= on a minimized window restores it to the
 tags it came from.
 
+A minimized window stays minimized when it changes output: =setmon()=
+keeps its tags at 0, as it does for a hidden overlay or a staged
+window, and tags asked for explicitly become the ones it restores to.
+Every caller passes a minimized window's tags, which are 0, and 0 means
+"what the new output views", so unplugging the output a window was
+minimized on brought it back visible and focused, still flagged
+minimized.  Minimized is also a state of a MAPPED window: the unmap
+clears it, so a window that maps again is an ordinary one (it used to
+come back visible but flagged, and minimize then refused it).  The
+foreign-toplevel handle goes with the unmap and the map makes a fresh,
+unminimized one, so a taskbar agrees.  =tests/test-lifecycle.c=
+(=minimized-on-unplug=, =minimized-remap=).
+
 *** Host close protection
 
 =gowl_client_close()= emits the compositor's =client-close-request=
@@ -2891,6 +2904,77 @@ which surface pointer the client actually carries.  An X11 client's
 =emacs --gowl= the compositor *is* the session, so every application
 in it dies too.  =tests/test-close-guard.sh= fails the build if a
 second call site appears.
+
+*** What a window, an output or the lock leaves behind when it goes
+
+Most of the compositor's pointers to a window, a layer surface or a
+monitor are unowned, so each has to be cleared on the path that frees
+what it points at.  The holes found by the lifecycle review, and what
+closes each:
+
+- *A window's grab, keyboard hold and confinement.*  =client_forget()=
+  clears =grabbed_client= (abandoning the move/resize: mode back to
+  =NORMAL=, default cursor -- not =end_interactive()=, which would place
+  the leaving window on a monitor), =exclusive_focus= and
+  =confine_client=.  Both unmap branches call it, managed and X11
+  override-redirect, and =on_client_destroy()= calls it again for a
+  destroy with no unmap, also clearing the =GowlSeat='s focused client.
+  The override-redirect branch never cleared =grabbed_client=, and
+  =_NET_WM_MOVERESIZE= from a menu started a grab: the next motion
+  moved freed memory.  =begin_interactive()= and
+  =client_may_start_grab()= now refuse an unmanaged window outright (and
+  =begin_interactive()= a staged, minimized or unmapped one).
+  =tests/test-x11-windows.c= (=/x11/a-menu-cannot-be-dragged=).
+- *A window's scene tree.*  =on_client_map()= stores it in the surface's
+  =data=, because =on_popup_commit()= builds a popup into its parent
+  surface's =data=.  The unmap destroyed the tree and left the pointer,
+  so a popup a client made on its unmapped toplevel was built into
+  freed memory inside wlroots.  =client_drop_scene()= clears both
+  together; a popup on an unmapped window takes =on_popup_commit()='s
+  "no parent tree" exit.
+- *A window's wlroots objects.*  The =GowlClient= outlives the toplevel
+  whenever someone else holds a reference (a module, the effect layer,
+  an embedder's wrapper).  =on_client_destroy()= detaches every mirror
+  (=gowl_client_detach_mirrors()=; dispose used to be the only place,
+  and with a reference held elsewhere the surface went first with the
+  mirror's commit listener still on it -- wlroots aborts on that) and
+  sets =xdg_toplevel= and =xwayland_surface= to =NULL=, which every
+  getter and =gowl_client_close()= already answer as "not mapped".
+- *A layer surface's monitor.*  wlroots does not destroy layer surfaces
+  when their output goes, and =ls->mon= pointed at the freed monitor:
+  the client's next commit arranged it.  =on_monitor_destroy()= now does
+  what dwl's =cleanupmon()= does -- sets each one's =mon= to =NULL= and
+  closes it with =wlr_layer_surface_v1_destroy()= -- and every layer
+  handler takes a =NULL= monitor as "on no output".  The client is told
+  =closed= and makes a new surface on an output that exists.
+- *Windows with no output.*  The last output going leaves every window
+  on none (=mon == NULL=), and a window that maps with no output starts
+  that way.  =clients_rehome_orphans()= puts them on the selected output
+  when one appears (=on_new_output()=) or comes back
+  (=monitor_join_layout()=), as dwl's =updatemons()= does; before, a
+  single monitor power-cycled lost every window for good.
+- *An output switched off.*  =gowl_compositor_set_output_enabled()= is
+  the one way to switch an output on or off and keep the layout right:
+  off, =monitor_leave_layout()= takes it out of the layout and hands its
+  windows and the selection to an output still lit; on,
+  =monitor_join_layout()= puts it back.  The lid, output management
+  (=wlr-randr --off=, a display settings portal), the IPC's
+  =monitor.configure= and the =monitors:= config all go through it.
+  Only the lid used to, so any other way left the windows, the
+  selection and every new window on a dark screen.
+- *The lock program, at the end.*  Finalize sets =lock_override= before
+  =wl_display_destroy_clients()=: the lock client's ::destroy otherwise
+  reads as "the lock program died" and starts it again into a session
+  that is ending.
+- *Geometry.*  =applybounds()= was dwl's int arithmetic on position plus
+  size; a width near =G_MAXINT= wrapped and the renderer aborted on the
+  rectangle.  It now works in 64 bits and clamps sizes and positions to
+  =GOWL_GEOM_MAX_EXTENT= (2^20) for every caller, not only the IPC.
+
+=tests/test-lifecycle.c= holds each of these with a real client on the
+test's own thread; the use-after-frees were found under ASan, which the
+suite does not build with, so the cases assert the cleared pointer or
+the closed object, and pass clean under valgrind.
 
 ** XWayland Override-Redirect (Unmanaged) Surfaces
 :PROPERTIES:

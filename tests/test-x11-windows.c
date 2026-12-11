@@ -374,6 +374,95 @@ a_window_that_moved_itself_takes_clicks_where_it_went(void)
 	x11_rig_down(&r);
 }
 
+/*
+ * A menu cannot be dragged, and no window's grab outlives it.
+ *
+ * An override-redirect window (a menu, a tooltip, a drag image) is not
+ * managed: nothing places it and its unmap takes a path of its own.
+ * _NET_WM_MOVERESIZE from one started a move grab all the same, and
+ * that unmap never cleared grabbed_client -- the next pointer motion
+ * moved freed memory (found under ASan with a real Xwayland).  Now the
+ * grab is refused, whether the window asks or the compositor is asked,
+ * and a managed window's grab is dropped with the window.
+ */
+static void
+a_menu_cannot_be_dragged(void)
+{
+	X11Rig r;
+	xcb_window_t menu_win, win;
+	GowlClient *menu, *c;
+	xcb_client_message_event_t ev;
+	xcb_atom_t moveresize;
+
+	if (!x11_rig_up(&r, "x11-menu-drag"))
+		return;
+	moveresize = x11_rig_intern(r.conn, "_NET_WM_MOVERESIZE");
+	menu_win = x11_rig_create_override_redirect(&r, FALSE, XCB_WINDOW_NONE,
+	                                            100, 100, 200, 150);
+	menu = x11_rig_map_unmanaged(&r, menu_win, 150, 150);
+	g_assert_nonnull(menu);
+
+	/* Asked directly. */
+	g_assert_false(gowl_compositor_begin_move(r.compositor, menu));
+	g_assert_null(r.compositor->grabbed_client);
+
+	/* Asked by the window, with a button down on it as a real drag
+	 * has. */
+	gowl_compositor_inject_pointer_warp(r.compositor, 150, 150);
+	x11_rig_pump(&r, 20);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	x11_rig_pump(&r, 30);
+	memset(&ev, 0, sizeof ev);
+	ev.response_type = XCB_CLIENT_MESSAGE;
+	ev.format = 32;
+	ev.window = menu_win;
+	ev.type = moveresize;
+	ev.data.data32[0] = 150;
+	ev.data.data32[1] = 150;
+	ev.data.data32[2] = 8;   /* _NET_WM_MOVERESIZE_MOVE */
+	ev.data.data32[3] = 1;
+	ev.data.data32[4] = 1;
+	xcb_send_event(r.conn, 0, r.screen->root,
+	               XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT
+	               | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+	               (const char *)&ev);
+	xcb_flush(r.conn);
+	x11_rig_pump(&r, 200);
+	g_assert_null(r.compositor->grabbed_client);
+	g_assert_cmpint(r.compositor->cursor_mode, !=, GOWL_CURSOR_MODE_MOVE);
+
+	xcb_destroy_window(r.conn, menu_win);
+	xcb_flush(r.conn);
+	x11_rig_pump(&r, 100);
+	gowl_compositor_inject_pointer_warp(r.compositor, 300, 300);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	x11_rig_pump(&r, 30);
+
+	/* A managed window destroyed in the middle of its own move takes
+	 * the grab with it. */
+	win = x11_rig_create_toplevel(&r, "dragged", 0, 0, 300, 200);
+	c = x11_rig_map_managed(&r, win);
+	g_assert_nonnull(c);
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 150);
+	x11_rig_pump(&r, 20);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	x11_rig_pump(&r, 30);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, c));
+	g_assert_true(r.compositor->grabbed_client == c);
+	xcb_destroy_window(r.conn, win);
+	xcb_flush(r.conn);
+	X11_RIG_AWAIT(&r, r.compositor->grabbed_client == NULL, 3);
+	g_assert_null(r.compositor->grabbed_client);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+	gowl_compositor_inject_pointer_warp(r.compositor, 400, 300);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	x11_rig_pump(&r, 30);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+
+	x11_rig_down(&r);
+}
+
 #else /* !GOWL_HAVE_XWAYLAND */
 
 static void skip(void) { g_test_skip("built without Xwayland"); }
@@ -383,6 +472,7 @@ static void a_menu_that_moves_is_drawn_where_it_went(void) { skip(); }
 static void an_urgent_hint_marks_the_window(void) { skip(); }
 static void a_menu_over_a_fullscreen_window_is_seen(void) { skip(); }
 static void a_window_that_moved_itself_takes_clicks_where_it_went(void) { skip(); }
+static void a_menu_cannot_be_dragged(void) { skip(); }
 
 #endif
 
@@ -403,6 +493,8 @@ main(int argc, char **argv)
 	                a_menu_over_a_fullscreen_window_is_seen);
 	g_test_add_func("/x11/a-window-that-moved-itself-takes-clicks-where-it-went",
 	                a_window_that_moved_itself_takes_clicks_where_it_went);
+	g_test_add_func("/x11/a-menu-cannot-be-dragged",
+	                a_menu_cannot_be_dragged);
 
 	return g_test_run();
 }

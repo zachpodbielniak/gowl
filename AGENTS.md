@@ -160,6 +160,24 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   landing where it says, `layout.apply` all-or-nothing, embedded windows
   refused, `tags.changed`/`window.changed`/text-derived events arriving,
   and a stalled reader dropped instead of stalling the compositor
+- `test-lifecycle` -- windows, layer surfaces, outputs and the lock going
+  under each other, with a real client on the test's own thread: a layer
+  surface on an unplugged output is closed (it arranged the freed
+  monitor), windows on no output are re-homed when an output comes
+  (single-monitor replug, a window mapped with no output), an output
+  switched off over the IPC hands on its windows and the selection, an
+  unmapped toplevel's surface no longer points at its freed scene tree
+  (a popup was built into it), a minimized window stays minimized across
+  an unplug and is ordinary after a remap, a destroyed window with a
+  reference held elsewhere loses its mirrors and wlroots pointers, a
+  geometry near G_MAXINT cannot overflow, and stopping a locked
+  compositor does not start the lock program.  The use-after-frees were
+  found under ASan; the cases assert the cleared pointer, and pass clean
+  under valgrind
+- `test-x11-windows` also holds `/x11/a-menu-cannot-be-dragged`: an
+  override-redirect window can start no move grab, by request or by
+  `_NET_WM_MOVERESIZE`, and a managed window destroyed mid-move takes
+  the grab with it
 - `test-config-keys.sh` -- every top-level key the YAML parser reads is
   in the validator's known-key list, or a valid config would warn about
   its own keys and `gowl --check-config` would fail on it

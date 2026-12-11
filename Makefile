@@ -955,6 +955,21 @@ security-context-v1-protocol.c:
 $(OBJDIR)/tests/security-context-v1-protocol.o: security-context-v1-protocol.c security-context-v1-client-protocol.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+# test-lifecycle: windows, layer surfaces, outputs and the lock coming
+# and going, with a real client on the test's own thread (xdg-shell,
+# layer-shell, ext-session-lock) and the IPC called in process.
+LIFECYCLE_PROTO := $(OBJDIR)/tests/xdg-shell-protocol.o \
+                   $(OBJDIR)/tests/wlr-layer-shell-unstable-v1-protocol.o \
+                   $(OBJDIR)/tests/ext-session-lock-v1-protocol.o
+$(OUTDIR)/test-lifecycle: $(LIFECYCLE_PROTO)
+$(OBJDIR)/tests/test-lifecycle.o: xdg-shell-client-protocol.h \
+                                  wlr-layer-shell-unstable-v1-client-protocol.h \
+                                  ext-session-lock-v1-client-protocol.h
+$(OUTDIR)/test-lifecycle: TEST_LDFLAGS += $(LIFECYCLE_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client json-glib-1.0)
+$(OBJDIR)/tests/test-lifecycle.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client json-glib-1.0)
+$(OBJDIR)/tests/wlr-layer-shell-unstable-v1-protocol.o: wlr-layer-shell-unstable-v1-protocol.c wlr-layer-shell-unstable-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 $(OUTDIR)/test-stage: $(OBJDIR)/tests/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h
 $(OUTDIR)/test-stage: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)

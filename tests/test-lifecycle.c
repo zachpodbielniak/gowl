@@ -1,0 +1,919 @@
+/*
+ * gowl - GObject Wayland Compositor
+ * Copyright (C) 2026  Zach Podbielniak
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*
+ * Lifecycle: windows, layer surfaces, outputs and the lock coming and
+ * going under each other, against a real headless compositor and a
+ * real Wayland client.
+ *
+ * The client runs on the test's own thread, pumped in step with the
+ * compositor (pump()), so every case reads the compositor's state at a
+ * point where nothing is in flight.
+ *
+ * Several of the bugs these cases hold were use-after-frees, found
+ * under AddressSanitizer.  The suite does not build with ASan, so each
+ * case asserts the thing that made the memory error impossible -- the
+ * pointer that dangled is cleared, the object that outlived its owner
+ * is gone -- rather than waiting for a crash that an ordinary build may
+ * not have.
+ *
+ *  - a layer surface on an output that is unplugged is closed (it kept
+ *    a pointer to the freed monitor and arranged it on its next commit);
+ *  - the only output going and another coming gives the windows back
+ *    (they stayed on no output for good), and so does a window that
+ *    mapped while there was no output at all;
+ *  - an output switched off over the IPC (as wlr-randr --off does over
+ *    output management) hands its windows and the selection on, and
+ *    takes new windows no more;
+ *  - an unmapped toplevel's surface no longer points at its freed
+ *    scene tree, where a popup made on it was built;
+ *  - a minimized window stays minimized when its output goes, and a
+ *    minimized window that unmaps maps again as an ordinary one;
+ *  - a mirrored window destroyed while someone holds a reference loses
+ *    its mirrors and its wlroots pointers at once (wlroots aborted on
+ *    the mirror's listener left on the freed surface);
+ *  - a geometry past any output cannot overflow the core's arithmetic;
+ *  - stopping a locked compositor does not start the lock program.
+ */
+
+#define _GNU_SOURCE
+#include <glib.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wayland-client-core.h>
+#include <wayland-client-protocol.h>
+#include <wayland-server-core.h>
+#include <wlr/backend.h>
+#include <wlr/backend/headless.h>
+#include <wlr/backend/multi.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_seat.h>
+#include <json-glib/json-glib.h>
+
+#include "xdg-shell-client-protocol.h"
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "ext-session-lock-v1-client-protocol.h"
+
+#include "gowl.h"
+#include "core/gowl-core-private.h"
+#include "ipc/gowl-ipc.h"
+
+/* ── The client ─────────────────────────────────────────────────── */
+
+typedef struct {
+	struct wl_display    *display;
+	struct wl_compositor *compositor;
+	struct wl_shm        *shm;
+	struct xdg_wm_base   *wm_base;
+	struct zwlr_layer_shell_v1 *layer_shell;
+	struct ext_session_lock_manager_v1 *lock_mgr;
+
+	/* the current toplevel */
+	struct wl_surface   *surface;
+	struct xdg_surface  *xdg_surface;
+	struct xdg_toplevel *toplevel;
+
+	guint32  serial;
+	gint     cw;
+	gint     ch;
+	gboolean configured;
+	gboolean layer_closed;
+} Cl;
+
+typedef struct {
+	gchar             *runtime;
+	GowlConfig        *config;
+	GowlModuleManager *modules;
+	GowlCompositor    *comp;
+	Cl                 c;
+} Rig;
+
+static struct wl_buffer *
+make_buffer(
+	Cl   *c,
+	gint  w,
+	gint  h
+){
+	struct wl_shm_pool *pool;
+	struct wl_buffer *buf;
+	gint fd, stride, size;
+
+	stride = w * 4;
+	size = stride * h;
+	fd = memfd_create("gowl-lifecycle", MFD_CLOEXEC);
+	g_assert_cmpint(fd, >=, 0);
+	g_assert_cmpint(ftruncate(fd, size), ==, 0);
+	pool = wl_shm_create_pool(c->shm, fd, size);
+	buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride,
+	                                WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	return buf;
+}
+
+static void
+on_ping(void *d, struct xdg_wm_base *b, uint32_t s)
+{
+	(void)d;
+	xdg_wm_base_pong(b, s);
+}
+static const struct xdg_wm_base_listener wm_base_listener = { on_ping };
+
+static void
+on_xdg_configure(void *d, struct xdg_surface *s, uint32_t serial)
+{
+	Cl *c = d;
+
+	(void)s;
+	c->serial = serial;
+	c->configured = TRUE;
+}
+static const struct xdg_surface_listener xdg_surface_listener = {
+	on_xdg_configure
+};
+
+static void
+on_top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
+                 struct wl_array *st)
+{
+	Cl *c = d;
+
+	(void)t; (void)st;
+	c->cw = w;
+	c->ch = h;
+}
+static void on_top_close(void *d, struct xdg_toplevel *t)
+{ (void)d; (void)t; }
+static void on_top_bounds(void *d, struct xdg_toplevel *t, int32_t w,
+                          int32_t h)
+{ (void)d; (void)t; (void)w; (void)h; }
+static void on_top_caps(void *d, struct xdg_toplevel *t, struct wl_array *a)
+{ (void)d; (void)t; (void)a; }
+static const struct xdg_toplevel_listener toplevel_listener = {
+	on_top_configure, on_top_close, on_top_bounds, on_top_caps
+};
+
+static void
+on_layer_configure(void *d, struct zwlr_layer_surface_v1 *l, uint32_t serial,
+                   uint32_t w, uint32_t h)
+{
+	Cl *c = d;
+
+	(void)l;
+	c->serial = serial;
+	c->cw = (gint)w;
+	c->ch = (gint)h;
+	c->configured = TRUE;
+}
+static void
+on_layer_closed(void *d, struct zwlr_layer_surface_v1 *l)
+{
+	(void)l;
+	((Cl *)d)->layer_closed = TRUE;
+}
+static const struct zwlr_layer_surface_v1_listener layer_listener = {
+	on_layer_configure, on_layer_closed
+};
+
+static void
+on_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface,
+          uint32_t v)
+{
+	Cl *c = d;
+
+	(void)v;
+	if (g_strcmp0(iface, wl_compositor_interface.name) == 0)
+		c->compositor = wl_registry_bind(reg, name,
+			&wl_compositor_interface, 4);
+	else if (g_strcmp0(iface, wl_shm_interface.name) == 0)
+		c->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+	else if (g_strcmp0(iface, xdg_wm_base_interface.name) == 0) {
+		c->wm_base = wl_registry_bind(reg, name,
+			&xdg_wm_base_interface, 1);
+		xdg_wm_base_add_listener(c->wm_base, &wm_base_listener, c);
+	} else if (g_strcmp0(iface,
+	                     ext_session_lock_manager_v1_interface.name) == 0)
+		c->lock_mgr = wl_registry_bind(reg, name,
+			&ext_session_lock_manager_v1_interface, 1);
+	else if (g_strcmp0(iface, zwlr_layer_shell_v1_interface.name) == 0)
+		c->layer_shell = wl_registry_bind(reg, name,
+			&zwlr_layer_shell_v1_interface, 1);
+}
+static void on_global_remove(void *d, struct wl_registry *r, uint32_t n)
+{ (void)d; (void)r; (void)n; }
+static const struct wl_registry_listener registry_listener = {
+	on_global, on_global_remove
+};
+
+/* ── The rig ────────────────────────────────────────────────────── */
+
+/* Runs both ends for @ms. */
+static void
+pump(
+	Rig  *r,
+	gint  ms
+){
+	gint64 deadline = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	do {
+		if (r->c.display != NULL)
+			wl_display_flush(r->c.display);
+		if (r->comp != NULL) {
+			wl_event_loop_dispatch(
+				wl_display_get_event_loop(r->comp->wl_display), 0);
+			wl_display_flush_clients(r->comp->wl_display);
+		}
+		if (r->c.display != NULL) {
+			if (wl_display_prepare_read(r->c.display) == 0)
+				wl_display_read_events(r->c.display);
+			wl_display_dispatch_pending(r->c.display);
+		}
+		g_usleep(500);
+	} while (g_get_monotonic_time() < deadline);
+}
+
+/* A compositor with @outputs headless outputs and a client bound to it.
+ * FALSE (the case skipped) when there is no headless compositor here. */
+static gboolean
+rig_up(
+	Rig         *r,
+	const gchar *outputs
+){
+	GError *error = NULL;
+	struct wl_registry *reg;
+
+	memset(r, 0, sizeof *r);
+	r->runtime = g_build_filename(g_get_tmp_dir(), "gowl-lifecycle-XXXXXX",
+	                              NULL);
+	g_assert_nonnull(g_mkdtemp_full(r->runtime, 0700));
+	g_setenv("GOWL_DISABLE_SYSTEMD", "1", TRUE);
+	g_setenv("XDG_RUNTIME_DIR", r->runtime, TRUE);
+	g_setenv("WLR_BACKENDS", "headless", TRUE);
+	g_setenv("WLR_HEADLESS_OUTPUTS", outputs, TRUE);
+	g_setenv("WLR_RENDERER", "pixman", TRUE);
+	g_unsetenv("WAYLAND_DISPLAY");
+	g_unsetenv("DISPLAY");
+
+	r->config = gowl_config_new();
+	gowl_config_set_lock_command(r->config, "");
+	r->modules = gowl_module_manager_new();
+	r->comp = gowl_compositor_new();
+	gowl_compositor_set_config(r->comp, r->config);
+	gowl_compositor_set_module_manager(r->comp, r->modules);
+	if (!gowl_compositor_start(r->comp, &error)) {
+		g_test_skip("no headless compositor here");
+		g_clear_error(&error);
+		return FALSE;
+	}
+	pump(r, 20);
+	r->c.display = wl_display_connect(
+		gowl_compositor_get_socket_name(r->comp));
+	g_assert_nonnull(r->c.display);
+	reg = wl_display_get_registry(r->c.display);
+	wl_registry_add_listener(reg, &registry_listener, &r->c);
+	pump(r, 50);
+	g_assert_nonnull(r->c.compositor);
+	g_assert_nonnull(r->c.wm_base);
+	return TRUE;
+}
+
+static void
+rig_down(Rig *r)
+{
+	if (r->c.display != NULL)
+		wl_display_disconnect(r->c.display);
+	r->c.display = NULL;
+	if (r->comp != NULL)
+		pump(r, 20);
+	g_clear_object(&r->comp);
+	g_clear_object(&r->modules);
+	g_clear_object(&r->config);
+	if (r->runtime != NULL)
+		g_rmdir(r->runtime);
+	g_clear_pointer(&r->runtime, g_free);
+}
+
+/* Maps a new toplevel; it becomes the client's current one. */
+static void
+xdg_map(
+	Rig         *r,
+	const gchar *title
+){
+	Cl *c = &r->c;
+
+	c->surface = wl_compositor_create_surface(c->compositor);
+	c->xdg_surface = xdg_wm_base_get_xdg_surface(c->wm_base, c->surface);
+	xdg_surface_add_listener(c->xdg_surface, &xdg_surface_listener, c);
+	c->toplevel = xdg_surface_get_toplevel(c->xdg_surface);
+	xdg_toplevel_add_listener(c->toplevel, &toplevel_listener, c);
+	xdg_toplevel_set_title(c->toplevel, title);
+	c->configured = FALSE;
+	wl_surface_commit(c->surface);
+	pump(r, 50);
+	g_assert_true(c->configured);
+	xdg_surface_ack_configure(c->xdg_surface, c->serial);
+	wl_surface_attach(c->surface,
+		make_buffer(c, c->cw > 0 ? c->cw : 200, c->ch > 0 ? c->ch : 200),
+		0, 0);
+	wl_surface_commit(c->surface);
+	pump(r, 50);
+}
+
+/* The current toplevel unmaps (a NULL buffer) ... */
+static void
+xdg_unmap(Rig *r)
+{
+	wl_surface_attach(r->c.surface, NULL, 0, 0);
+	wl_surface_commit(r->c.surface);
+	pump(r, 50);
+}
+
+/* ... and maps again. */
+static void
+xdg_remap(Rig *r)
+{
+	Cl *c = &r->c;
+
+	c->configured = FALSE;
+	wl_surface_commit(c->surface);
+	pump(r, 50);
+	g_assert_true(c->configured);
+	xdg_surface_ack_configure(c->xdg_surface, c->serial);
+	wl_surface_attach(c->surface, make_buffer(c, 300, 300), 0, 0);
+	wl_surface_commit(c->surface);
+	pump(r, 50);
+}
+
+static GowlClient *
+client_titled(
+	Rig         *r,
+	const gchar *title
+){
+	GList *l;
+
+	for (l = r->comp->clients; l != NULL; l = l->next)
+		if (g_strcmp0(gowl_client_get_title(l->data), title) == 0)
+			return l->data;
+	return NULL;
+}
+
+static struct wlr_backend *found_headless;
+
+static void
+find_headless(
+	struct wlr_backend *b,
+	void               *d
+){
+	Rig *r = d;
+
+	if (wlr_backend_is_headless(b) && b != r->comp->stage_backend
+	    && found_headless == NULL)
+		found_headless = b;
+}
+
+/* Plugs a new headless output in. */
+static void
+plug_output(Rig *r)
+{
+	found_headless = NULL;
+	wlr_multi_for_each_backend(r->comp->backend, find_headless, r);
+	g_assert_nonnull(found_headless);
+	g_assert_nonnull(wlr_headless_add_output(found_headless, 1280, 720));
+	pump(r, 100);
+}
+
+static GowlMonitor *
+other_monitor(
+	Rig         *r,
+	GowlMonitor *m
+){
+	GList *l;
+
+	for (l = r->comp->monitors; l != NULL; l = l->next)
+		if (l->data != m)
+			return l->data;
+	return NULL;
+}
+
+/* ── Layer surfaces and outputs ─────────────────────────────────── */
+
+/*
+ * A layer surface on an output that is unplugged.  wlroots does not
+ * destroy it with the output, and it kept ls->mon pointing at the freed
+ * monitor: the client's next commit arranged freed memory.  Now it is
+ * closed, as dwl's cleanupmon() closes it, and the client is told.
+ */
+static void
+test_layer_on_removed_output(void)
+{
+	Rig r;
+	Cl *c;
+	struct zwlr_layer_surface_v1 *layer;
+	GowlMonitor *m = NULL;
+	GowlMonitor *other;
+	GList *l;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	g_assert_nonnull(c->layer_shell);
+	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 2);
+
+	c->surface = wl_compositor_create_surface(c->compositor);
+	layer = zwlr_layer_shell_v1_get_layer_surface(c->layer_shell,
+		c->surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "bar");
+	zwlr_layer_surface_v1_add_listener(layer, &layer_listener, c);
+	zwlr_layer_surface_v1_set_size(layer, 0, 30);
+	zwlr_layer_surface_v1_set_anchor(layer,
+		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+		| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+		| ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+	zwlr_layer_surface_v1_set_exclusive_zone(layer, 30);
+	c->configured = FALSE;
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	g_assert_true(c->configured);
+	zwlr_layer_surface_v1_ack_configure(layer, c->serial);
+	wl_surface_attach(c->surface, make_buffer(c, c->cw, 30), 0, 0);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+
+	for (l = r.comp->monitors; l != NULL; l = l->next)
+		if (((GowlMonitor *)l->data)->layer_surfaces != NULL)
+			m = l->data;
+	g_assert_nonnull(m);
+	other = other_monitor(&r, m);
+
+	wlr_output_destroy(m->wlr_output);
+	pump(&r, 50);
+
+	/* Closed, and on no list the compositor walks. */
+	g_assert_true(c->layer_closed);
+	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 1);
+	g_assert_null(other->layer_surfaces);
+	g_assert_null(r.comp->exclusive_layer);
+
+	/* The client goes on using the surface it had: inert now. */
+	zwlr_layer_surface_v1_set_size(layer, 0, 40);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	zwlr_layer_surface_v1_destroy(layer);
+	wl_surface_destroy(c->surface);
+	pump(&r, 50);
+	g_assert_cmpint(wl_display_get_error(c->display), ==, 0);
+	rig_down(&r);
+}
+
+/*
+ * The only output goes and another comes -- a single monitor switched
+ * off at the wall, a dock unplugged and plugged back.  The windows went
+ * onto no output with the first and nothing gave them the second, so
+ * they were gone from the screen for good.  dwl re-homes them in
+ * updatemons(); so does this now.
+ */
+static void
+test_single_output_replug(void)
+{
+	Rig r;
+	GowlClient *win;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	xdg_map(&r, "replug");
+	win = client_titled(&r, "replug");
+	g_assert_nonnull(win);
+	g_assert_nonnull(win->mon);
+
+	wlr_output_destroy(r.comp->selmon->wlr_output);
+	pump(&r, 50);
+	g_assert_null(r.comp->selmon);
+	g_assert_null(win->mon);
+
+	plug_output(&r);
+	g_assert_nonnull(r.comp->selmon);
+	g_assert_true(win->mon == r.comp->selmon);
+	g_assert_cmpuint(win->tags, !=, 0);
+	g_assert_true(win->scene->node.enabled);
+	g_assert_true(gowl_compositor_get_focused_client(r.comp) == win);
+	rig_down(&r);
+}
+
+/* A window that maps while there is no output at all gets the first
+ * one that comes. */
+static void
+test_window_mapped_without_output(void)
+{
+	Rig r;
+	GowlClient *win;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	wlr_output_destroy(r.comp->selmon->wlr_output);
+	pump(&r, 50);
+	g_assert_null(r.comp->selmon);
+
+	xdg_map(&r, "homeless");
+	win = client_titled(&r, "homeless");
+	g_assert_nonnull(win);
+	g_assert_null(win->mon);
+
+	plug_output(&r);
+	g_assert_true(win->mon == r.comp->selmon);
+	g_assert_true(win->scene->node.enabled);
+	rig_down(&r);
+}
+
+/*
+ * An output switched off over the IPC -- the same as wlr-randr --off
+ * over output management, which goes through the same function --
+ * leaves the layout, and its windows, the selection and every window
+ * mapped after go to the output still lit.  Only the lid used to do
+ * this; any other way left everything on a dark screen.  Switched back
+ * on, it is in the layout again.
+ */
+static void
+test_output_switched_off(void)
+{
+	Rig r;
+	g_autofree gchar *sock = NULL;
+	g_autoptr(GowlIpc) ipc = NULL;
+	g_autoptr(JsonObject) params = NULL;
+	GError *error = NULL;
+	JsonNode *n;
+	GowlClient *win, *second;
+	GowlMonitor *m, *other;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	sock = g_build_filename(r.runtime, "gowl.sock", NULL);
+	ipc = gowl_ipc_new(sock);
+	g_assert_true(gowl_ipc_start(ipc, r.comp->event_loop, &error));
+	g_assert_no_error(error);
+	gowl_compositor_set_ipc(r.comp, ipc);
+
+	xdg_map(&r, "offscreen");
+	win = client_titled(&r, "offscreen");
+	g_assert_nonnull(win);
+	m = win->mon;
+	g_assert_true(m == r.comp->selmon);
+	other = other_monitor(&r, m);
+
+	params = json_object_new();
+	json_object_set_string_member(params, "monitor",
+	                              gowl_monitor_get_name(m));
+	json_object_set_boolean_member(params, "enabled", FALSE);
+	n = gowl_ipc_call(ipc, "monitor.configure", params, &error);
+	g_assert_no_error(error);
+	json_node_unref(n);
+	pump(&r, 50);
+
+	g_assert_false(m->wlr_output->enabled);
+	g_assert_false(m->in_layout);
+	g_assert_null(wlr_output_layout_get(r.comp->output_layout,
+	                                    m->wlr_output));
+	g_assert_true(r.comp->selmon == other);
+	g_assert_true(win->mon == other);
+
+	r.c.surface = NULL;
+	xdg_map(&r, "second");
+	second = client_titled(&r, "second");
+	g_assert_nonnull(second);
+	g_assert_true(second->mon == other);
+
+	json_object_set_boolean_member(params, "enabled", TRUE);
+	n = gowl_ipc_call(ipc, "monitor.configure", params, &error);
+	g_assert_no_error(error);
+	json_node_unref(n);
+	pump(&r, 50);
+	g_assert_true(m->wlr_output->enabled);
+	g_assert_true(m->in_layout);
+	g_assert_nonnull(wlr_output_layout_get(r.comp->output_layout,
+	                                       m->wlr_output));
+
+	gowl_compositor_set_ipc(r.comp, NULL);
+	gowl_ipc_stop(ipc);
+	g_unlink(sock);
+	rig_down(&r);
+}
+
+/* ── Windows ────────────────────────────────────────────────────── */
+
+static void on_popup_configure(void *d, struct xdg_popup *p, int32_t x,
+                               int32_t y, int32_t w, int32_t h)
+{ (void)d; (void)p; (void)x; (void)y; (void)w; (void)h; }
+static void on_popup_done(void *d, struct xdg_popup *p)
+{ (void)d; (void)p; }
+static void on_popup_repositioned(void *d, struct xdg_popup *p, uint32_t t)
+{ (void)d; (void)p; (void)t; }
+static const struct xdg_popup_listener popup_listener = {
+	on_popup_configure, on_popup_done, on_popup_repositioned
+};
+
+/*
+ * A popup made on a toplevel that has unmapped.  The unmap destroyed
+ * the window's scene tree and left the surface's data pointing at it,
+ * and on_popup_commit() builds a popup into its parent surface's data:
+ * into freed memory, inside wlroots.  The pointer is cleared with the
+ * tree now, and the popup is simply not shown.
+ */
+static void
+test_popup_after_parent_unmap(void)
+{
+	Rig r;
+	Cl *c;
+	GowlClient *w;
+	struct wlr_surface *surface;
+	struct wl_surface *ps;
+	struct xdg_surface *pxs;
+	struct xdg_positioner *pos;
+	struct xdg_popup *popup;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	xdg_map(&r, "popparent");
+	w = client_titled(&r, "popparent");
+	g_assert_nonnull(w);
+	surface = gowl_client_get_wlr_surface(w);
+	g_assert_nonnull(surface);
+	g_assert_true(surface->data == (void *)w->scene);
+
+	xdg_unmap(&r);
+	g_assert_null(w->scene);
+	g_assert_null(surface->data);
+
+	ps = wl_compositor_create_surface(c->compositor);
+	pxs = xdg_wm_base_get_xdg_surface(c->wm_base, ps);
+	pos = xdg_wm_base_create_positioner(c->wm_base);
+	xdg_positioner_set_size(pos, 50, 50);
+	xdg_positioner_set_anchor_rect(pos, 0, 0, 10, 10);
+	popup = xdg_surface_get_popup(pxs, c->xdg_surface, pos);
+	xdg_popup_add_listener(popup, &popup_listener, c);
+	wl_surface_commit(ps);
+	pump(&r, 50);
+	g_assert_null(surface->data);
+
+	/* And the window maps again with a tree of its own. */
+	xdg_remap(&r);
+	g_assert_nonnull(w->scene);
+	g_assert_true(surface->data == (void *)w->scene);
+	rig_down(&r);
+}
+
+/*
+ * A minimized window whose output is unplugged stays minimized.  It is
+ * on no tag, so the move passed setmon() tags of 0, which meant "what
+ * the new output views": it came back visible and focused, still
+ * flagged minimized.
+ */
+static void
+test_minimized_on_unplug(void)
+{
+	Rig r;
+	GowlClient *w;
+	GowlMonitor *m;
+	guint32 was;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	xdg_map(&r, "mini");
+	w = client_titled(&r, "mini");
+	g_assert_nonnull(w);
+	m = w->mon;
+	was = w->tags;
+	g_assert_true(gowl_compositor_minimize_client(r.comp, w));
+	pump(&r, 30);
+
+	wlr_output_destroy(m->wlr_output);
+	pump(&r, 50);
+	g_assert_nonnull(w->mon);
+	g_assert_true(w->isminimized);
+	g_assert_cmpuint(w->tags, ==, 0);
+	g_assert_cmpuint(w->minimized_tags, ==, was);
+	g_assert_false(w->scene->node.enabled);
+	g_assert_true(r.comp->wlr_seat->keyboard_state.focused_surface
+	              != gowl_client_get_wlr_surface(w));
+
+	/* And it still restores. */
+	g_assert_true(gowl_compositor_unminimize_client(r.comp, w, NULL, 0));
+	pump(&r, 30);
+	g_assert_false(w->isminimized);
+	g_assert_cmpuint(w->tags, !=, 0);
+	g_assert_true(w->scene->node.enabled);
+	rig_down(&r);
+}
+
+/*
+ * A minimized window that unmaps and maps again is an ordinary window.
+ * The flag survived the unmap: the window came back visible but
+ * "minimized", and minimize then refused it.
+ */
+static void
+test_minimized_remap(void)
+{
+	Rig r;
+	GowlClient *w;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	xdg_map(&r, "mini2");
+	w = client_titled(&r, "mini2");
+	g_assert_nonnull(w);
+	g_assert_true(gowl_compositor_minimize_client(r.comp, w));
+	pump(&r, 30);
+
+	xdg_unmap(&r);
+	g_assert_false(w->isminimized);
+	g_assert_cmpuint(w->minimized_tags, ==, 0);
+
+	xdg_remap(&r);
+	g_assert_nonnull(g_list_find(r.comp->clients, w));
+	g_assert_false(w->isminimized);
+	g_assert_cmpuint(w->tags, !=, 0);
+	g_assert_true(w->scene->node.enabled);
+	g_assert_true(gowl_compositor_minimize_client(r.comp, w));
+	rig_down(&r);
+}
+
+/*
+ * A mirrored window destroyed while something else holds a reference
+ * to it (a module, an embedder's wrapper).  Mirrors came off only in
+ * dispose, at the last unref: the surface went first with the mirror's
+ * listener still on its commit signal, and wlroots aborts on that.  Now
+ * the destroy takes the mirrors and the wlroots pointers with it, and
+ * the object that outlives it answers "not mapped".
+ */
+static void
+test_mirror_outlives_surface(void)
+{
+	Rig r;
+	Cl *c;
+	GowlClient *w;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	xdg_map(&r, "mirrored");
+	w = client_titled(&r, "mirrored");
+	g_assert_nonnull(w);
+	g_assert_nonnull(gowl_client_add_mirror(w, 0, 0, 100, 100));
+	g_object_ref(w);
+
+	xdg_toplevel_destroy(c->toplevel);
+	xdg_surface_destroy(c->xdg_surface);
+	wl_surface_destroy(c->surface);
+	pump(&r, 50);
+
+	g_assert_null(w->mirrors);
+	g_assert_null(w->xdg_toplevel);
+	g_assert_null(gowl_client_get_wlr_surface(w));
+	g_assert_cmpint(gowl_client_get_pid(w), ==, -1);
+	g_assert_null(gowl_client_add_mirror(w, 0, 0, 10, 10));
+	gowl_client_close(w);   /* nothing left to close: a no-op */
+	g_object_unref(w);
+	rig_down(&r);
+}
+
+/*
+ * A geometry no output comes near.  The core's bounds were int
+ * arithmetic on position plus size, so 2^31 - 1 wrapped and the
+ * renderer aborted on the rectangle; the IPC clamps what it is sent,
+ * but the public resize does not go through it.
+ */
+static void
+test_geometry_cannot_overflow(void)
+{
+	Rig r;
+	GowlClient *w;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	xdg_map(&r, "huge");
+	w = client_titled(&r, "huge");
+	g_assert_nonnull(w);
+	gowl_compositor_set_client_floating(r.comp, w, TRUE);
+
+	gowl_compositor_resize_client(r.comp, w, 100, 100, G_MAXINT, G_MAXINT);
+	pump(&r, 30);
+	g_assert_cmpint(w->geom.width, >=, 1);
+	g_assert_cmpint(w->geom.width, <=, 1 << 20);
+	g_assert_cmpint(w->geom.height, <=, 1 << 20);
+	g_assert_cmpint((gint64)w->geom.x + w->geom.width, <=, G_MAXINT);
+
+	gowl_compositor_resize_client(r.comp, w, G_MAXINT - 10, G_MININT + 10,
+	                              G_MAXINT, 50);
+	pump(&r, 30);
+	g_assert_cmpint(ABS((gint64)w->geom.x), <=, 1 << 20);
+	g_assert_cmpint(ABS((gint64)w->geom.y), <=, 1 << 20);
+	g_assert_cmpint((gint64)w->geom.x + w->geom.width, <=, G_MAXINT);
+	rig_down(&r);
+}
+
+/* ── The lock ───────────────────────────────────────────────────── */
+
+/*
+ * Stopping a compositor while a lock client holds the session.  The
+ * teardown took the lock client down, its destroy read as "the lock
+ * program died", and the program was started again into a session that
+ * was ending.
+ */
+static void
+test_teardown_while_locked(void)
+{
+	Rig r;
+	Cl *c;
+	struct ext_session_lock_v1 *lock;
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *cmd = NULL;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	g_assert_nonnull(c->lock_mgr);
+	marker = g_build_filename(r.runtime, "respawned", NULL);
+	cmd = g_strdup_printf("touch %s", marker);
+	gowl_config_set_lock_command(r.config, cmd);
+
+	lock = ext_session_lock_manager_v1_lock(c->lock_mgr);
+	pump(&r, 50);
+	g_assert_true(r.comp->locked);
+	g_assert_nonnull(r.comp->cur_lock);
+
+	/* Down with the client still connected and holding the lock. */
+	g_clear_object(&r.comp);
+	g_usleep(300 * 1000);
+	g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+
+	(void)lock;
+	wl_display_disconnect(c->display);
+	c->display = NULL;
+	g_unlink(marker);
+	rig_down(&r);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/lifecycle/layer-on-removed-output",
+	                test_layer_on_removed_output);
+	g_test_add_func("/lifecycle/single-output-replug",
+	                test_single_output_replug);
+	g_test_add_func("/lifecycle/window-mapped-without-output",
+	                test_window_mapped_without_output);
+	g_test_add_func("/lifecycle/output-switched-off",
+	                test_output_switched_off);
+	g_test_add_func("/lifecycle/popup-after-parent-unmap",
+	                test_popup_after_parent_unmap);
+	g_test_add_func("/lifecycle/minimized-on-unplug",
+	                test_minimized_on_unplug);
+	g_test_add_func("/lifecycle/minimized-remap", test_minimized_remap);
+	g_test_add_func("/lifecycle/mirror-outlives-surface",
+	                test_mirror_outlives_surface);
+	g_test_add_func("/lifecycle/geometry-cannot-overflow",
+	                test_geometry_cannot_overflow);
+	g_test_add_func("/lifecycle/teardown-while-locked",
+	                test_teardown_while_locked);
+
+	return g_test_run();
+}

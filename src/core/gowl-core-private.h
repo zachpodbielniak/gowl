@@ -1561,6 +1561,14 @@ void     gowl_compositor_remap_handle_axis  (GowlCompositor *self, gboolean hori
                                              gdouble delta, gint32 value120,
                                              guint32 time_msec);
 
+/* Output on/off with the layout bookkeeping the lid does */
+gboolean gowl_compositor_set_output_enabled(GowlCompositor *self,
+                                            GowlMonitor    *m,
+                                            gboolean        enabled);
+
+/* gowl-client.c: mirrors off a surface that is being destroyed */
+void     gowl_client_detach_mirrors        (GowlClient *self);
+
 /* wlr-foreign-toplevel-management: gowl-foreign-toplevel.c */
 void     gowl_foreign_toplevel_init        (GowlCompositor *self);
 void     gowl_foreign_toplevel_client_map  (GowlCompositor *self, GowlClient *c);

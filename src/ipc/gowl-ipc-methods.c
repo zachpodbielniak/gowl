@@ -2602,7 +2602,7 @@ m_monitor_configure(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		return NULL;
 
 	if (json_object_has_member(p, "enabled")
-	    && !gowl_monitor_set_enabled(m,
+	    && !gowl_compositor_set_output_enabled(self, m,
 	            json_object_get_boolean_member(p, "enabled"))) {
 		g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
 		                    "the output refused to change enabled");

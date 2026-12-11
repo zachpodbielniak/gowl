@@ -59,18 +59,29 @@ static guint client_signals[N_SIGNALS] = { 0, };
 /* Forward declaration from gowl-mirror.c. */
 extern void _gowl_mirror_detach_from_client(GowlMirror *self);
 
-static void
-gowl_client_dispose(GObject *object)
+/*
+ * gowl_client_detach_mirrors:
+ * @self: a client whose surface is about to be freed
+ *
+ * Tears every mirror down while the surface it listens to is still
+ * valid -- each drops its commit listener and its scene buffer -- and
+ * releases the client's references on them.  After this the mirrors
+ * are dead handles to anyone else holding one.
+ *
+ * The compositor calls it when the window is destroyed
+ * (on_client_destroy()), because the surface goes then whether or not
+ * the #GowlClient does: with a reference held elsewhere, dispose came
+ * after the surface and wlroots aborted on the listener left on its
+ * commit signal.  Dispose calls it again for a client that never had a
+ * surface destroyed under it; the second call finds nothing.
+ */
+void
+gowl_client_detach_mirrors(GowlClient *self)
 {
-	GowlClient *self;
-	GList      *l;
+	GList *l;
 
-	self = GOWL_CLIENT(object);
+	g_return_if_fail(GOWL_IS_CLIENT(self));
 
-	/* Tear down mirrors BEFORE the underlying surface is freed so
-	 * each mirror can drop its commit listener while the surface
-	 * pointer is still valid.  After detach the mirrors are dead
-	 * handles and we drop our strong refs. */
 	for (l = self->mirrors; l != NULL; l = l->next) {
 		GowlMirror *m = GOWL_MIRROR(l->data);
 		if (m != NULL)
@@ -78,6 +89,20 @@ gowl_client_dispose(GObject *object)
 	}
 	g_list_free_full(self->mirrors, g_object_unref);
 	self->mirrors = NULL;
+}
+
+static void
+gowl_client_dispose(GObject *object)
+{
+	GowlClient *self;
+
+	self = GOWL_CLIENT(object);
+
+	/* Tear down mirrors BEFORE the underlying surface is freed so
+	 * each mirror can drop its commit listener while the surface
+	 * pointer is still valid.  After detach the mirrors are dead
+	 * handles and we drop our strong refs. */
+	gowl_client_detach_mirrors(self);
 
 	self->mon = NULL;
 	self->compositor = NULL;
@@ -1421,7 +1446,11 @@ gowl_client_add_mirror(GowlClient *self,
 
 	g_return_val_if_fail(GOWL_IS_CLIENT(self), NULL);
 	g_return_val_if_fail(self->compositor != NULL, NULL);
-	g_return_val_if_fail(self->xdg_toplevel != NULL, NULL);
+	/* No toplevel: an X11 window, or one already destroyed that a
+	 * reference kept alive.  Nothing to mirror, and not a caller's
+	 * error worth a critical -- it can lose that race innocently. */
+	if (self->xdg_toplevel == NULL || self->xdg_toplevel->base == NULL)
+		return NULL;
 
 	/* Mirror scene node lives on the overlay layer so it floats
 	 * above tiled clients, matching emskin's behaviour when the

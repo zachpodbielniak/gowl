@@ -646,6 +646,13 @@ gowl_compositor_finalize(GObject *object)
 			wl_event_source_remove(self->backdrop_idle);
 			self->backdrop_idle = NULL;
 		}
+		/* Taking the clients down takes a lock client down with them,
+		 * and its ::destroy reads "the lock program died, start it
+		 * again" -- so stopping a locked compositor launched a fresh
+		 * lock program into a session that was ending.  This is the
+		 * one exit that is on purpose, like an administrative unlock;
+		 * the flag says so, and nothing clears it again. */
+		self->lock_override = TRUE;
 		wl_display_destroy_clients(self->wl_display);
 
 #ifdef GOWL_HAVE_XWAYLAND
@@ -5701,35 +5708,64 @@ focustop(
 	return NULL;
 }
 
+/*
+ * The largest window side, and the furthest a window's corner may be
+ * from the origin, that the core does arithmetic on.  Far past any
+ * output (a 16K panel is 15360 wide), and small enough that position
+ * plus size cannot leave a gint whoever asked for the geometry.
+ */
+#define GOWL_GEOM_MAX_EXTENT (1 << 20)
+
 /**
  * applybounds:
  *
  * Ensures client @c stays within the bounding box @bbox.
  * Ported from dwl's applybounds().
+ *
+ * dwl does this in int, and so did this: x + width with either near
+ * G_MAXINT wrapped, the window landed somewhere absurd, and the
+ * renderer aborted on the rectangle (wlr_render_pass_add_rect()).  The
+ * IPC clamps what it is sent, but layouts, modules and embedders call
+ * resize_client() too, so the bounds are kept here, for all of them:
+ * sizes and positions are clamped to GOWL_GEOM_MAX_EXTENT and the
+ * comparisons done in 64 bits.
  */
 static void
 applybounds(
 	GowlClient  *c,
 	struct wlr_box *bbox
 ){
-	gint bw2;
+	gint64 bw2, x, y, w, h, bx, by, bw, bh;
 
-	bw2 = 2 * (gint)c->bw;
+	bw2 = 2 * (gint64)c->bw;
+	x = CLAMP((gint64)c->geom.x, -GOWL_GEOM_MAX_EXTENT, GOWL_GEOM_MAX_EXTENT);
+	y = CLAMP((gint64)c->geom.y, -GOWL_GEOM_MAX_EXTENT, GOWL_GEOM_MAX_EXTENT);
+	w = MIN((gint64)c->geom.width, GOWL_GEOM_MAX_EXTENT);
+	h = MIN((gint64)c->geom.height, GOWL_GEOM_MAX_EXTENT);
+	bx = bbox->x;
+	by = bbox->y;
+	bw = bbox->width;
+	bh = bbox->height;
 
 	/* set minimum possible */
-	if (c->geom.width < 1 + bw2)
-		c->geom.width = 1 + bw2;
-	if (c->geom.height < 1 + bw2)
-		c->geom.height = 1 + bw2;
+	if (w < 1 + bw2)
+		w = 1 + bw2;
+	if (h < 1 + bw2)
+		h = 1 + bw2;
 
-	if (c->geom.x >= bbox->x + bbox->width)
-		c->geom.x = bbox->x + bbox->width - c->geom.width;
-	if (c->geom.y >= bbox->y + bbox->height)
-		c->geom.y = bbox->y + bbox->height - c->geom.height;
-	if (c->geom.x + c->geom.width <= bbox->x)
-		c->geom.x = bbox->x;
-	if (c->geom.y + c->geom.height <= bbox->y)
-		c->geom.y = bbox->y;
+	if (x >= bx + bw)
+		x = bx + bw - w;
+	if (y >= by + bh)
+		y = by + bh - h;
+	if (x + w <= bx)
+		x = bx;
+	if (y + h <= by)
+		y = by;
+
+	c->geom.x = (gint)CLAMP(x, -GOWL_GEOM_MAX_EXTENT, GOWL_GEOM_MAX_EXTENT);
+	c->geom.y = (gint)CLAMP(y, -GOWL_GEOM_MAX_EXTENT, GOWL_GEOM_MAX_EXTENT);
+	c->geom.width = (gint)w;
+	c->geom.height = (gint)h;
 }
 
 /**
@@ -6378,6 +6414,18 @@ setmon(
 		c->tags = newtags ? newtags : m->tagset[m->seltags];
 		if ((c->isoverlay && !c->overlay_visible) || c->isstaged)
 			c->tags = 0;
+		/* Nor a minimized window, which stays minimized on its new
+		 * output.  It is on no tag (minimize keeps the tags it came
+		 * from in minimized_tags), so every caller that passes its
+		 * tags passes 0, and 0 meant "what the new output views":
+		 * unplugging the output a window was minimized on brought it
+		 * back visible and focused, still flagged minimized.  Tags
+		 * asked for explicitly become the ones it restores to. */
+		if (c->isminimized) {
+			if (newtags != 0)
+				c->minimized_tags = newtags;
+			c->tags = 0;
+		}
 		setfullscreen(self, c, c->isfullscreen);
 		setfloating(self, c, c->isfloating);
 	}
@@ -7308,6 +7356,7 @@ gowl_compositor_release_overlay(
 	GowlMonitor    *monitor
 ){
 	struct wlr_box box;
+	GowlMonitor *old_mon;
 
 	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
 	g_return_val_if_fail(GOWL_IS_CLIENT(c), FALSE);
@@ -7337,8 +7386,19 @@ gowl_compositor_release_overlay(
 	c->overlay_group = 0;
 	c->isfullscreen = FALSE;
 	c->isfloating = c->overlay_was_floating;
+	/* The parts of setmon() that are not placement -- the placement
+	 * is below, from the box it floated in: the foreign-toplevel handle
+	 * moves to the new output, and the output it leaves re-tiles.  Only
+	 * c->mon used to be assigned, so a taskbar went on listing the
+	 * window on the output it had left. */
+	old_mon = c->mon;
 	c->mon = monitor;
 	c->tags = monitor != NULL ? monitor->tagset[monitor->seltags] : 0;
+	if (old_mon != monitor) {
+		gowl_foreign_toplevel_client_monitor(c, old_mon, monitor);
+		if (old_mon != NULL)
+			gowl_compositor_arrange(self, old_mon);
+	}
 
 	if (c->isfloating) {
 		/* Back where it floated, on whichever output it lands on. */
@@ -8299,7 +8359,7 @@ apply_monitor_yaml_config(GowlCompositor *self, GowlMonitor *m)
 	if (mc->x != G_MININT && mc->y != G_MININT)
 		gowl_monitor_set_position(m, mc->x, mc->y);
 	if (mc->enabled == 0 || mc->enabled == 1)
-		gowl_monitor_set_enabled(m, mc->enabled != 0);
+		gowl_compositor_set_output_enabled(self, m, mc->enabled != 0);
 	/* HDR before adaptive sync: both end in an output commit, and a
 	 * colour-space change is the one that has to be settled before the
 	 * first frame is drawn in it. */
@@ -8369,6 +8429,201 @@ read_initial_lid_closed(void)
 
 	g_dir_close(dir);
 	return closed;
+}
+
+/*
+ * clients_rehome_orphans:
+ * @self: the compositor
+ *
+ * Puts every mapped window that is on no output onto the selected one,
+ * keeping its tags: dwl's updatemons() does this whenever the layout
+ * changes.  A window loses its output when the last one goes -- a
+ * single monitor power-cycled, a dock unplugged, the only screen
+ * switched off -- and windows that map while there is no output at
+ * all never had one.  Nothing gave them one back, so after a replug
+ * every window was gone from the screen for good: on no output, it is
+ * never arranged, drawn or focused.
+ *
+ * Called whenever an output joins the layout.  A no-op while there is
+ * still no selected output.
+ */
+static void
+clients_rehome_orphans(GowlCompositor *self)
+{
+	GList *l, *next;
+
+	if (self->selmon == NULL)
+		return;
+	for (l = self->clients; l != NULL; l = next) {
+		GowlClient *c = (GowlClient *)l->data;
+
+		next = l->next;
+		if (c->mon == NULL && c->scene != NULL)
+			setmon(self, c, self->selmon, c->tags);
+	}
+}
+
+/*
+ * monitor_pick_other:
+ * @self: the compositor
+ * @m: an output that is leaving the layout
+ *
+ * The output to hand @m's windows and the selection to: the first
+ * other one that is on and in the layout.  %NULL when there is none.
+ */
+static GowlMonitor *
+monitor_pick_other(
+	GowlCompositor *self,
+	GowlMonitor    *m
+){
+	GList *k;
+
+	for (k = self->monitors; k != NULL; k = k->next) {
+		GowlMonitor *cand = (GowlMonitor *)k->data;
+
+		if (cand != m && cand->in_layout
+		    && gowl_monitor_get_enabled(cand))
+			return cand;
+	}
+	return NULL;
+}
+
+/*
+ * monitor_leave_layout:
+ * @self: the compositor
+ * @m: an output that has just been switched off (its commit is done)
+ *
+ * Everything that has to follow an output being switched off, wherever
+ * the switch came from -- the lid, an output-management client
+ * (`wlr-randr --off', a display settings portal), the IPC: its
+ * wallpaper goes, it leaves the output layout (so the cursor and new
+ * windows cannot land on it), the selection moves to an output that is
+ * still lit, and its windows move there too, keeping their tags.
+ *
+ * Only the lid did this.  An output switched off any other way kept
+ * its windows, stayed the selected output, and took every new window
+ * as well, all of it on a screen that showed nothing.
+ *
+ * The scene output is deliberately kept: the monitor stays in
+ * self->monitors so it can come back, its module and bar nodes are
+ * torn down asynchronously on the next bar tick, and destroying it
+ * here once crashed in wlr_scene_output_commit().  A switched-off
+ * output emits no frames, so it simply never commits again.
+ */
+static void
+monitor_leave_layout(
+	GowlCompositor *self,
+	GowlMonitor    *m
+){
+	GList *l, *next;
+	GowlMonitor *to;
+
+	if (self->module_mgr != NULL)
+		gowl_module_manager_dispatch_wallpaper_output_destroy(
+			self->module_mgr, m);
+	wlr_output_layout_remove(self->output_layout, m->wlr_output);
+	m->in_layout = FALSE;
+
+	if (self->selmon == m || self->selmon == NULL)
+		self->selmon = monitor_pick_other(self, m);
+	to = self->selmon;
+
+	/* With nowhere to go they go nowhere (mon NULL), and are re-homed
+	 * by clients_rehome_orphans() when an output comes back. */
+	for (l = self->clients; l != NULL; l = next) {
+		GowlClient *c = (GowlClient *)l->data;
+
+		next = l->next;
+		if (c->mon == m)
+			setmon(self, c, to, c->tags);
+	}
+
+	/* Re-tile the survivor and re-focus its top client so the moved
+	 * surfaces get a fresh configure and a valid output-enter on the
+	 * live scene output, and so resume rendering. */
+	if (self->selmon != NULL) {
+		gowl_compositor_arrange(self, self->selmon);
+		gowl_compositor_focus_client(self,
+			focustop(self, self->selmon), TRUE);
+	}
+}
+
+/*
+ * monitor_join_layout:
+ * @self: the compositor
+ * @m: an output that has just been switched on (its commit is done)
+ *
+ * The other half of monitor_leave_layout(): back into the layout
+ * (placed automatically; a caller with a position sets it after),
+ * its kept scene output linked to the new layout output, selected if
+ * nothing is, and any window left on no output brought onto it.  The
+ * layout change this causes re-dispatches wallpaper and bar.  A no-op
+ * for an output already in the layout.
+ */
+static void
+monitor_join_layout(
+	GowlCompositor *self,
+	GowlMonitor    *m
+){
+	struct wlr_output_layout_output *lo;
+
+	if (wlr_output_layout_get(self->output_layout, m->wlr_output) != NULL) {
+		m->in_layout = TRUE;
+		return;
+	}
+	wlr_output_layout_add_auto(self->output_layout, m->wlr_output);
+	m->in_layout = TRUE;
+	/* wlr_output_layout_remove() freed the old layout output and
+	 * dropped the scene output's link to it.  add_auto made a fresh
+	 * one; re-link the kept scene output so it tracks the layout again
+	 * (otherwise it would be stuck at its last position, or at (0,0)
+	 * if it never had one). */
+	lo = wlr_output_layout_get(self->output_layout, m->wlr_output);
+	if (lo != NULL && self->scene_output_layout != NULL
+	    && m->scene_output != NULL)
+		wlr_scene_output_layout_add_output(self->scene_output_layout,
+		                                   lo, m->scene_output);
+	if (self->selmon == NULL)
+		self->selmon = m;
+	clients_rehome_orphans(self);
+	gowl_compositor_arrange(self, m);
+	gowl_compositor_focus_client(self, focustop(self, self->selmon), TRUE);
+}
+
+/**
+ * gowl_compositor_set_output_enabled:
+ * @self: the compositor
+ * @m: an output
+ * @enabled: on or off
+ *
+ * Switches an output on or off and does what has to follow, the way the
+ * lid does: off leaves the layout and hands its windows and the
+ * selection to an output still lit (monitor_leave_layout()), on joins
+ * it again and takes in any window on no output
+ * (monitor_join_layout()).  Output management, the IPC and the
+ * `monitors:' config go through here; gowl_monitor_set_enabled() alone
+ * only commits.
+ *
+ * Returns: %TRUE when the output took the change
+ */
+gboolean
+gowl_compositor_set_output_enabled(
+	GowlCompositor *self,
+	GowlMonitor    *m,
+	gboolean        enabled
+){
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+	g_return_val_if_fail(GOWL_IS_MONITOR(m), FALSE);
+
+	if (!gowl_monitor_set_enabled(m, enabled))
+		return FALSE;
+	if (enabled)
+		monitor_join_layout(self, m);
+	else if (m->in_layout
+	         || wlr_output_layout_get(self->output_layout,
+	                                  m->wlr_output) != NULL)
+		monitor_leave_layout(self, m);
+	return TRUE;
 }
 
 /**
@@ -8447,47 +8702,8 @@ gowl_compositor_update_lid_outputs(GowlCompositor *self)
 			 * (use-after-free → heap corruption).  A disabled output
 			 * stops emitting frame events, so its scene_output simply
 			 * never commits again — which is harmless. */
-			if (self->module_mgr != NULL)
-				gowl_module_manager_dispatch_wallpaper_output_destroy(
-					self->module_mgr, m);
 			gowl_monitor_set_enabled(m, FALSE);
-			wlr_output_layout_remove(self->output_layout,
-			                         m->wlr_output);
-			m->in_layout = FALSE;
-
-			if (self->selmon == m) {
-				GList *k;
-				self->selmon = NULL;
-				for (k = self->monitors; k != NULL; k = k->next) {
-					GowlMonitor *cand = (GowlMonitor *)k->data;
-					if (cand != m
-					    && gowl_monitor_get_enabled(cand)) {
-						self->selmon = cand;
-						break;
-					}
-				}
-			}
-
-			{
-				GList *c, *next;
-				for (c = self->clients; c != NULL; c = next) {
-					GowlClient *cl = (GowlClient *)c->data;
-					next = c->next;
-					if (cl->mon == m)
-						setmon(self, cl, self->selmon,
-						       cl->tags);
-				}
-			}
-
-			/* Re-tile the survivor and re-focus its top client so
-			 * the migrated surfaces get a fresh configure and a
-			 * valid output-enter on the live scene output, and so
-			 * resume rendering. */
-			if (self->selmon != NULL) {
-				gowl_compositor_arrange(self, self->selmon);
-				gowl_compositor_focus_client(self,
-					focustop(self, self->selmon), TRUE);
-			}
+			monitor_leave_layout(self, m);
 		} else {
 			/* The internal panel must be on and in the layout. */
 			if (have
@@ -8499,30 +8715,7 @@ gowl_compositor_update_lid_outputs(GowlCompositor *self)
 			 * The scene_output was never destroyed (see the disable
 			 * branch above), so it is reused as-is. */
 			gowl_monitor_set_enabled(m, TRUE);
-			wlr_output_layout_add_auto(self->output_layout,
-			                           m->wlr_output);
-			m->in_layout = TRUE;
-			/* The disable branch's wlr_output_layout_remove() freed
-			 * the old layout_output and dropped the scene_output
-			 * association.  add_auto above made a fresh one; re-link
-			 * the kept-alive scene_output so it tracks the layout
-			 * again (otherwise it would be stuck at its last
-			 * position, or (0,0) if it never had one). */
-			{
-				struct wlr_output_layout_output *lo =
-					wlr_output_layout_get(self->output_layout,
-					                       m->wlr_output);
-				if (lo != NULL && self->scene_output_layout != NULL) {
-					wlr_scene_output_layout_add_output(
-						self->scene_output_layout,
-						lo, m->scene_output);
-				}
-			}
-			if (self->selmon == NULL)
-				self->selmon = m;
-			gowl_compositor_arrange(self, m);
-			gowl_compositor_focus_client(self,
-				focustop(self, self->selmon), TRUE);
+			monitor_join_layout(self, m);
 		}
 	}
 }
@@ -8748,6 +8941,11 @@ on_new_output(struct wl_listener *listener, void *data)
 	/* Select this monitor if it's the first one */
 	if (self->selmon == NULL)
 		self->selmon = m;
+
+	/* Windows the last output took with it when it went, and windows
+	 * that mapped while there was no output at all, are on none: this
+	 * one is theirs now (see clients_rehome_orphans()). */
+	clients_rehome_orphans(self);
 
 	/* Apply per-output overrides from YAML `monitors:` section
 	 * (transform, scale, mode, position, enabled).  Fires now so a
@@ -9454,10 +9652,38 @@ on_monitor_destroy(struct wl_listener *listener, void *data)
 	if (m->fullscreen_bg != NULL)
 		wlr_scene_node_destroy(&m->fullscreen_bg->node);
 
-	/* Free layer surfaces list (surfaces themselves will be
-	 * destroyed by wlroots when the output goes away) */
-	g_list_free(m->layer_surfaces);
-	m->layer_surfaces = NULL;
+	/*
+	 * Close every layer surface that was on this output, as dwl's
+	 * cleanupmon() does.  wlroots does NOT destroy them when their
+	 * output goes: the client keeps the surface and goes on committing
+	 * to it, and each commit used to arrange the monitor ls->mon still
+	 * pointed at -- this one, freed a few lines down.  Unplugging a
+	 * screen with a bar or a notification on it was a use-after-free
+	 * on the next frame that bar drew.
+	 *
+	 * ls->mon is cleared first, so nothing the destroy runs (unmap,
+	 * then destroy, both synchronous) reaches back into this monitor;
+	 * every layer handler takes a NULL monitor as "on no output".  The
+	 * list is ours to free, since on_layer_destroy() no longer finds
+	 * it through ls->mon.  The client is told `closed' and makes a new
+	 * surface on an output that exists, which is what bars do.
+	 */
+	{
+		GList *layers = m->layer_surfaces;
+		GList *l;
+
+		m->layer_surfaces = NULL;
+		for (l = layers; l != NULL; l = l->next)
+			((GowlLayerSurface *)l->data)->mon = NULL;
+		for (l = layers; l != NULL; l = l->next) {
+			GowlLayerSurface *ls = (GowlLayerSurface *)l->data;
+
+			if (ls->wlr_layer_surface != NULL)
+				wlr_layer_surface_v1_destroy(
+					ls->wlr_layer_surface);
+		}
+		g_list_free(layers);
+	}
 
 	/* While it is still alive: a handler that keyed anything on this
 	 * output has this one chance to read its name. */
@@ -9657,14 +9883,20 @@ on_output_mgr_apply(struct wl_listener *listener, void *data)
 			continue;
 		}
 
+		/* Off and on go through the same layout bookkeeping as the
+		 * lid (monitor_leave_layout()/monitor_join_layout()): an
+		 * output `wlr-randr --off' switched off used to keep its
+		 * windows, the selection, and every window that mapped
+		 * after. */
 		if (!head->state.enabled) {
-			if (!gowl_monitor_set_enabled(m, FALSE))
+			if (!gowl_compositor_set_output_enabled(self, m, FALSE))
 				ok = FALSE;
 			continue;
 		}
 
-		if (!gowl_monitor_get_enabled(m))
-			gowl_monitor_set_enabled(m, TRUE);
+		if (!gowl_monitor_get_enabled(m)
+		    && !gowl_compositor_set_output_enabled(self, m, TRUE))
+			ok = FALSE;
 
 		if (head->state.mode != NULL) {
 			if (!gowl_monitor_set_mode(m,
@@ -15269,6 +15501,16 @@ begin_interactive(GowlCompositor *self, GowlClient *c, gint mode,
 {
 	if (c == NULL || gowl_client_get_embedded(c) || c->isfullscreen || c->isoverlay)
 		return;
+	/* Never an X11 override-redirect window (a menu, a tooltip, a
+	 * drag image): it is not managed, so nothing places it, no tiling
+	 * gives it back, and its unmap takes the unmanaged path -- which
+	 * left grabbed_client pointing at it.  _NET_WM_MOVERESIZE from one
+	 * was enough to start the grab.  Nor a window with no scene (not
+	 * mapped), a staged one (its drag would grab the person's real
+	 * pointer) or a minimized one (on no tag, off screen). */
+	if (client_is_unmanaged(c) || c->scene == NULL || c->isstaged
+	    || c->isminimized)
+		return;
 	/* Only one grab at a time. */
 	if (self->cursor_mode != GOWL_CURSOR_MODE_NORMAL
 	    && self->cursor_mode != GOWL_CURSOR_MODE_PRESSED)
@@ -15399,6 +15641,8 @@ resize_flush(
  * (wlr_seat_validate_pointer_grab_serial()), given to this window.
  *
  * A staged window never: its drag would grab the person's real pointer.
+ * Nor an X11 override-redirect window, which is not managed and cannot
+ * be placed (see begin_interactive()).
  */
 static gboolean
 client_may_start_grab(
@@ -15409,7 +15653,8 @@ client_may_start_grab(
 ){
 	struct wlr_surface *focused;
 
-	if (self == NULL || c == NULL || c->isstaged)
+	if (self == NULL || c == NULL || c->isstaged
+	    || client_is_unmanaged(c))
 		return FALSE;
 	if (self->wlr_seat->pointer_state.button_count == 0)
 		return FALSE;
@@ -16007,6 +16252,94 @@ on_client_map(struct wl_listener *listener, void *data)
 	        c->app_id != NULL ? c->app_id : "(no app_id)");
 }
 
+/*
+ * client_drop_scene:
+ * @c: a window whose scene tree is going
+ *
+ * Destroys the window's scene tree and, with it, the surface's link to
+ * it.  on_client_map() stores the tree in the surface's data, because
+ * on_popup_commit() reads a popup's parent tree from there; an unmap
+ * that destroyed the tree and left the pointer made the next popup of
+ * that toplevel -- a client may create one on an unmapped window --
+ * be built into freed memory inside wlroots: silent heap corruption.
+ * With data NULL, the popup takes on_popup_commit()'s "no parent tree"
+ * exit and is simply not shown.
+ */
+static void
+client_drop_scene(GowlClient *c)
+{
+	struct wlr_surface *surface;
+
+	if (c->scene == NULL)
+		return;
+	surface = client_surface(c);
+	if (surface != NULL && surface->data == (void *)c->scene)
+		surface->data = NULL;
+	wlr_scene_node_destroy(&c->scene->node);
+	c->scene = NULL;
+	c->scene_surface = NULL;
+}
+
+/*
+ * client_forget:
+ * @self: the compositor
+ * @c: a window that is unmapping or being destroyed
+ * @why: "unmap" or "destroy", for the confinement's log line
+ *
+ * Takes @c out of every compositor field that holds a #GowlClient
+ * without a reference, before the window can go.  Called by both
+ * unmap branches (managed and X11 override-redirect) and again by
+ * on_client_destroy() for a destroy that came with no unmap; every
+ * step is a no-op the second time.
+ *
+ *  - grabbed_client: a move or resize of this window.  The grab is
+ *    abandoned, not ended: end_interactive() drops the window on a
+ *    monitor and plays the release effect, which is the wrong thing to
+ *    do to a window that is leaving, and it is exactly what reads the
+ *    pointer about to dangle.  The mode goes back to NORMAL and the
+ *    cursor to the default; the buttons still down come up through the
+ *    ordinary path, to whatever is under the pointer then.  An X11
+ *    override-redirect window could get here: _NET_WM_MOVERESIZE from
+ *    a menu started a grab no unmap ever cleared, and the next motion
+ *    moved freed memory.
+ *  - exclusive_focus: an override-redirect menu holding the keyboard.
+ *  - confine_client: the compositor's own pointer confinement.
+ *
+ * The #GowlSeat's focused client is on_client_destroy()'s: an unmap is
+ * followed by a refocus that replaces it, and clearing it here first
+ * would announce a moment of no focus that never happened.
+ *
+ * batch_x_origin is not here: it lives only for the length of one
+ * delivery batch, inside a call stack no unmap can interrupt.
+ */
+static void
+client_forget(
+	GowlCompositor *self,
+	GowlClient     *c,
+	const gchar    *why
+){
+	if (self == NULL || c == NULL)
+		return;
+
+	if (c == self->confine_client)
+		gowl_compositor_release_pointer_confine(self, why);
+
+	if (c == self->grabbed_client) {
+		self->grabbed_client = NULL;
+		self->resize_has_pending = FALSE;
+		if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+		    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE) {
+			self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
+			if (self->wlr_cursor != NULL && self->xcursor_mgr != NULL)
+				wlr_cursor_set_xcursor(self->wlr_cursor,
+				                       self->xcursor_mgr, "default");
+		}
+	}
+
+	if (c == self->exclusive_focus)
+		self->exclusive_focus = NULL;
+}
+
 /**
  * on_client_unmap:
  *
@@ -16025,11 +16358,11 @@ on_client_unmap(struct wl_listener *listener, void *data)
 	(void)data;
 
 	/* First, before any of the window is torn down: a confinement must
-	 * never outlive the surface it measures.  Every unmap path --
-	 * managed, X11 override-redirect, a window that maps again later --
-	 * passes through here. */
-	if (c == self->confine_client)
-		gowl_compositor_release_pointer_confine(self, "unmap");
+	 * never outlive the surface it measures, nor a grab or a keyboard
+	 * hold the window it names.  Every unmap path -- managed, X11
+	 * override-redirect, a window that maps again later -- passes
+	 * through here. */
+	client_forget(self, c, "unmap");
 
 	/* Let effects release surface resources before unmapping. */
 	gowl_effects_client_event(self, c, GOWL_SCENE_EFFECT_UNMAP, NULL, FALSE);
@@ -16055,20 +16388,13 @@ on_client_unmap(struct wl_listener *listener, void *data)
 		    && client_surface(c)
 		       == self->wlr_seat->keyboard_state.focused_surface;
 
-		if (c == self->exclusive_focus)
-			self->exclusive_focus = NULL;
-
 		/* "Got no decoration" is the rule, but the decorator is a
 		 * module and its frame would be a child of c->scene: drop
 		 * anything it holds before the tree goes, exactly as the
 		 * managed path does below.  A no-op when nothing was drawn. */
 		client_drop_decoration(self, c);
 
-		if (c->scene != NULL) {
-			wlr_scene_node_destroy(&c->scene->node);
-			c->scene = NULL;
-			c->scene_surface = NULL;
-		}
+		client_drop_scene(c);
 		c->isunmanaged = FALSE;
 
 		if (had_kbd)
@@ -16087,12 +16413,6 @@ on_client_unmap(struct wl_listener *listener, void *data)
 			(GowlCaptureProvider *)self->capture_provider, c);
 	gowl_foreign_toplevel_client_unmap(c);
 
-	/* Cancel any interactive grab */
-	if (c == self->grabbed_client) {
-		self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
-		self->grabbed_client = NULL;
-	}
-
 	/* Remove from compositor lists */
 	self->clients = g_list_remove(self->clients, c);
 	setmon(self, c, NULL, 0);
@@ -16109,11 +16429,21 @@ on_client_unmap(struct wl_listener *listener, void *data)
 	client_drop_decoration(self, c);
 
 	/* Destroy the scene tree (including borders) */
-	wlr_scene_node_destroy(&c->scene->node);
-	c->scene = NULL;
-	c->scene_surface = NULL;
+	client_drop_scene(c);
 	memset(c->border, 0, sizeof(c->border));
 	c->isunmanaged = FALSE;
+
+	/* Minimized is a state of a mapped window.  It used to survive the
+	 * unmap: the window mapped again visible and focused but still
+	 * flagged minimized, on no tag the next time anything set its
+	 * tags from minimized_tags, and minimize refused it as already
+	 * minimized.  A window that maps again is an ordinary new window;
+	 * its foreign-toplevel handle went with the unmap above and the
+	 * map makes a fresh one, unminimized. */
+	if (c->isminimized) {
+		c->isminimized = FALSE;
+		c->minimized_tags = 0;
+	}
 
 	/* An adopted overlay goes back to being an ordinary window when it
 	 * unmaps.  Its owner let go of it on client-removed, and a toplevel
@@ -16145,10 +16475,18 @@ on_client_destroy(struct wl_listener *listener, void *data)
 	c = wl_container_of(listener, c, destroy_surface);
 	(void)data;
 
-	/* Safety belt for a destroy without an unmap: the confinement holds
-	 * an unowned pointer to this client. */
-	if (c->compositor != NULL && c == c->compositor->confine_client)
-		gowl_compositor_release_pointer_confine(c->compositor, "destroy");
+	/* Safety belt for a destroy without an unmap: the confinement, a
+	 * grab and an override-redirect keyboard hold all name this client
+	 * without a reference (see client_forget()), and so may the seat
+	 * object's focus. */
+	if (c->compositor != NULL) {
+		client_forget(c->compositor, c, "destroy");
+		if (c->compositor->seat != NULL
+		    && gowl_seat_get_focused_client(c->compositor->seat)
+		       == (gpointer)c)
+			gowl_seat_set_focused_client(c->compositor->seat,
+			                             NULL);
+	}
 
 	/* Modules must release captured client pointers before the object dies. */
 	g_signal_emit_by_name(c, "destroy");
@@ -16187,13 +16525,6 @@ on_client_destroy(struct wl_listener *listener, void *data)
 		wl_list_remove(&c->unmap.link);
 	}
 
-	/* Safety belt: if this X11 surface was the exclusive-focus popup
-	 * and is being destroyed without a preceding unmap, clear the
-	 * pointer so the focus_client guard never dereferences a freed
-	 * client via client_wants_focus(). */
-	if (c->compositor != NULL && c == c->compositor->exclusive_focus)
-		c->compositor->exclusive_focus = NULL;
-
 	/* Drop any decorator-module state for this client (e.g. the
 	 * roundcorners frame buffer and the extra client reference it
 	 * holds) before releasing our ownership ref.  Idempotent with the
@@ -16203,6 +16534,27 @@ on_client_destroy(struct wl_listener *listener, void *data)
 	 * pin the GowlClient and leak. */
 	if (c->compositor != NULL)
 		client_drop_decoration(c->compositor, c);
+
+	/*
+	 * The wlroots objects behind this window are freed when this
+	 * returns, but the #GowlClient is not if anyone else holds a
+	 * reference -- a module, the effect layer's switcher or hints, an
+	 * embedder's Lisp wrapper.  Two things must not survive into that:
+	 *
+	 *  - a mirror's commit listener on the surface.  They used to come
+	 *    off only in dispose, which runs at the LAST unref; with a ref
+	 *    held elsewhere the surface went first with a listener still on
+	 *    its commit signal, and wlroots asserts on that: an abort.
+	 *  - the pointers to the toplevel and the X11 surface.  Cleared, so
+	 *    a ref-holder that asks after the window (its surface, its pid,
+	 *    to close it) gets the "not mapped" answer every getter already
+	 *    has for a NULL, rather than reading freed memory.
+	 */
+	gowl_client_detach_mirrors(c);
+	c->xdg_toplevel = NULL;
+#ifdef GOWL_HAVE_XWAYLAND
+	c->xwayland_surface = NULL;
+#endif
 
 	g_debug("Client destroyed");
 	g_object_unref(c);
@@ -16943,9 +17295,15 @@ on_new_layer_surface(struct wl_listener *listener, void *data)
 		wlr_layer_surface->output = self->selmon->wlr_output;
 	}
 
+	/* An output that is not a monitor (a stage output, one already on
+	 * its way out): there is nowhere to put the surface, and one left
+	 * unconfigured would wait for ever.  Closed, the client tries
+	 * again on an output that exists. */
 	m = (GowlMonitor *)wlr_layer_surface->output->data;
-	if (m == NULL)
+	if (m == NULL) {
+		wlr_layer_surface_v1_destroy(wlr_layer_surface);
 		return;
+	}
 
 	scene_layer = self->layers[layermap(wlr_layer_surface->pending.layer)];
 

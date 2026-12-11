@@ -35,6 +35,9 @@
 #endif
 
 #include <gio/gio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4675,6 +4678,37 @@ gowl_compositor_screenshot_all(
 	return g_bytes_new_take(canvas, canvas_size);
 }
 
+/*
+ * png_write_fd:
+ *
+ * cairo's write callback for gowl_compositor_save_png(): the whole
+ * chunk, through short writes and EINTR.  Anything else is a write
+ * error, EAGAIN included -- a regular file never says it, and anything
+ * that does is not where a PNG should be waited on.
+ */
+static cairo_status_t
+png_write_fd(
+	void                *closure,
+	const unsigned char *data,
+	unsigned int         length
+){
+	gint fd = *(gint *)closure;
+
+	while (length > 0) {
+		ssize_t n;
+
+		n = write(fd, data, length);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return CAIRO_STATUS_WRITE_ERROR;
+		}
+		data += n;
+		length -= (unsigned int)n;
+	}
+	return CAIRO_STATUS_SUCCESS;
+}
+
 /**
  * gowl_compositor_save_png:
  * @rgba_data: (transfer none): raw RGBA pixel data
@@ -4685,6 +4719,18 @@ gowl_compositor_screenshot_all(
  *
  * Saves RGBA pixel data to a PNG file using cairo.  The RGBA data
  * is swizzled to cairo's ARGB32 format before writing.
+ *
+ * This runs on the compositor thread -- the IPC screenshot methods, the
+ * screenshot module and the MCP grab all call it there -- so it must
+ * never wait on anything but the disk.  cairo_surface_write_to_png()
+ * opened @path with fopen(): a FIFO with no reader blocked the open
+ * forever, a FIFO with one handed the picture to whoever was reading,
+ * and a symlink in a shared directory wrote wherever it pointed.  So
+ * the file is opened non-blocking (a FIFO with no reader fails at
+ * once), without following a final symlink, and refused unless it is a
+ * regular file; only then is it truncated and written.  A path on a
+ * hung network mount can still block in open(): nothing short of
+ * another thread avoids that.
  *
  * Returns: %TRUE on success, %FALSE on error
  */
@@ -4702,6 +4748,8 @@ gowl_compositor_save_png(
 	guint8 *dst;
 	gsize src_size;
 	gint x, y, src_stride, dst_stride;
+	gint fd;
+	struct stat st;
 
 	g_return_val_if_fail(rgba_data != NULL, FALSE);
 	g_return_val_if_fail(path != NULL, FALSE);
@@ -4739,8 +4787,47 @@ gowl_compositor_save_png(
 
 	cairo_surface_mark_dirty(surface);
 
-	status = cairo_surface_write_to_png(surface, path);
+	/* Opened without O_TRUNC: nothing is changed until fstat() has
+	 * said what the path is (O_TRUNC on a device would not be
+	 * harmless), and then the truncate is ours. */
+	fd = open(path, O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW
+	                | O_CLOEXEC, 0666);
+	if (fd < 0) {
+		gint saved = errno;
+
+		cairo_surface_destroy(surface);
+		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+		            "cannot open %s for the screenshot: %s", path,
+		            saved == ENXIO
+		            ? "it is a FIFO nobody is reading"
+		            : saved == ELOOP
+		            ? "it is a symbolic link"
+		            : g_strerror(saved));
+		return FALSE;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		cairo_surface_destroy(surface);
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_REGULAR_FILE,
+		            "refusing to write the screenshot to %s: "
+		            "not a regular file", path);
+		return FALSE;
+	}
+	if (ftruncate(fd, 0) != 0) {
+		gint saved = errno;
+
+		close(fd);
+		cairo_surface_destroy(surface);
+		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+		            "cannot truncate %s: %s", path,
+		            g_strerror(saved));
+		return FALSE;
+	}
+
+	status = cairo_surface_write_to_png_stream(surface, png_write_fd, &fd);
 	cairo_surface_destroy(surface);
+	if (close(fd) != 0 && status == CAIRO_STATUS_SUCCESS)
+		status = CAIRO_STATUS_WRITE_ERROR;
 
 	if (status != CAIRO_STATUS_SUCCESS) {
 		g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,

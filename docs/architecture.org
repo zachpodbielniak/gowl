@@ -1712,6 +1712,10 @@ A compositor bind repeats while its key is held: the press arms =key_repeat_sour
 
 =tests/test-key-repeat.c= drives the real keyboard group of a headless compositor: a held bind repeats (the control), a bind that rebuilds the keymap does not, and a key the intercept takes after a bind does not.
 
+*** The PNG writer never waits on a reader
+
+=gowl_compositor_save_png()= runs on the compositor thread -- the IPC =window.screenshot= / =monitor.screenshot= methods, the screenshot module and the MCP grab all call it there -- so whatever it waits on, the whole session waits on. It used to hand the path to =cairo_surface_write_to_png()=, which opens it with =fopen()=: a FIFO with no reader blocked the open, and every window, key and the cursor with it, for good; a FIFO with a reader handed the picture to whoever was reading; a symlink wrote wherever it pointed. Now the writer opens the path itself with =O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC= (a FIFO with no reader fails at once with =ENXIO=, a final symlink with =ELOOP=), refuses anything =fstat()= does not call a regular file, truncates only then, and writes through =cairo_surface_write_to_png_stream()=. The callers' own path checks stay as they are; this makes the writer safe for every caller, including ones that check nothing. A path on a hung network mount can still block in =open()=; nothing short of another thread avoids that. =tests/test-save-png.c= runs the writer on a thread with a deadline: a regular file, a FIFO with and without a reader, and a symlink.
+
 *** A captured image that outlives the frame needs a buffer we own
 :PROPERTIES:
 :CUSTOM_ID: fx-buffer-ownership

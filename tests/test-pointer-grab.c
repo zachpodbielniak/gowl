@@ -19,7 +19,11 @@
  *   - a window's own xdg_toplevel.move is honoured only for a press
  *     that is still down, given to it, with the serial it was sent;
  *   - a drag-and-drop dropped on B leaves the pointer in B, not in the
- *     window the drag came from.
+ *     window the drag came from;
+ *   - a release a module takes still ends the press A was given;
+ *   - while locked, nothing reaches A: not the pointer focus it had, a
+ *     click, the wheel, nor a module's wheel hotkey; and a move running
+ *     when the lock comes up ends there.
  *
  * Every case failed before the fix it is named for.
  */
@@ -39,6 +43,104 @@
 
 #include "gowl.h"
 #include "core/gowl-core-private.h"
+#include "interfaces/gowl-mouse-handler.h"
+#include "module/gowl-module-manager.h"
+
+/* ── A module that watches the pointer ───────────────────────────── */
+
+/*
+ * A GowlMouseHandler that counts what it is offered and claims nothing,
+ * unless told to take the next release -- what the menu does when a
+ * click outside closes it, and the screenshot selection when it ends.
+ */
+#define TEST_TYPE_MOUSE (test_mouse_get_type())
+G_DECLARE_FINAL_TYPE(TestMouse, test_mouse, TEST, MOUSE, GowlModule)
+
+struct _TestMouse {
+	GowlModule parent_instance;
+	gint       buttons;
+	gint       axes;
+	gboolean   eat_release;
+};
+
+static void test_mouse_iface_init(GowlMouseHandlerInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE(TestMouse, test_mouse, GOWL_TYPE_MODULE,
+	G_IMPLEMENT_INTERFACE(GOWL_TYPE_MOUSE_HANDLER, test_mouse_iface_init))
+
+static gboolean
+test_mouse_button(GowlMouseHandler *h, guint button, guint state,
+                  guint modifiers)
+{
+	TestMouse *self = TEST_MOUSE(h);
+
+	(void)button;
+	(void)modifiers;
+	self->buttons++;
+	if (state == 0 && self->eat_release) {
+		self->eat_release = FALSE;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+test_mouse_motion(GowlMouseHandler *h, gdouble x, gdouble y)
+{
+	(void)h;
+	(void)x;
+	(void)y;
+	return FALSE;
+}
+
+static gboolean
+test_mouse_axis(GowlMouseHandler *h, guint axis, gdouble delta,
+                gint discrete, guint modifiers)
+{
+	(void)axis;
+	(void)delta;
+	(void)discrete;
+	(void)modifiers;
+	TEST_MOUSE(h)->axes++;
+	return FALSE;
+}
+
+static void
+test_mouse_iface_init(GowlMouseHandlerInterface *iface)
+{
+	iface->handle_button = test_mouse_button;
+	iface->handle_motion = test_mouse_motion;
+	iface->handle_axis = test_mouse_axis;
+}
+
+static gboolean
+test_mouse_activate(GowlModule *mod)
+{
+	(void)mod;
+	return TRUE;
+}
+
+static const gchar *
+test_mouse_get_name(GowlModule *mod)
+{
+	(void)mod;
+	return "test-mouse";
+}
+
+static void
+test_mouse_class_init(TestMouseClass *klass)
+{
+	GowlModuleClass *mod_class = GOWL_MODULE_CLASS(klass);
+
+	mod_class->activate = test_mouse_activate;
+	mod_class->get_name = test_mouse_get_name;
+}
+
+static void
+test_mouse_init(TestMouse *self)
+{
+	(void)self;
+}
 
 /* ── A client with a pointer ─────────────────────────────────────── */
 
@@ -65,6 +167,7 @@ typedef struct {
 	guint32  press_serial;   /* serial of the newest button press */
 	gint     presses;
 	gint     releases;
+	gint     axes;
 	gboolean want_move;      /* send xdg_toplevel.move ... */
 	guint32  move_serial;    /* ... with this serial */
 	gboolean want_drag;      /* start a drag with press_serial */
@@ -197,9 +300,15 @@ p_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
 }
 
 static void
-p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v)
+p_axis(void *data, struct wl_pointer *p, uint32_t t, uint32_t a,
+       wl_fixed_t v)
 {
-	(void)d; (void)p; (void)t; (void)a; (void)v;
+	Client *c = data;
+
+	(void)p; (void)t; (void)a; (void)v;
+	g_mutex_lock(&c->lock);
+	c->axes++;
+	g_mutex_unlock(&c->lock);
 }
 
 static const struct wl_pointer_listener pointer_listener = {
@@ -346,6 +455,7 @@ typedef struct {
 	Client             ca, cb;
 	GThread           *ta, *tb;
 	GowlClient        *a, *b;
+	TestMouse         *mouse;
 } Rig;
 
 static void
@@ -382,6 +492,11 @@ rig_up(Rig *r, gboolean sloppy)
 	gowl_config_set_lock_command(r->config, "");
 	g_object_set(r->config, "sloppyfocus", sloppy, NULL);
 	r->modules = gowl_module_manager_new();
+	g_assert_true(gowl_module_manager_register(r->modules,
+	                                           TEST_TYPE_MOUSE, NULL));
+	gowl_module_manager_activate_all(r->modules);
+	r->mouse = TEST_MOUSE(gowl_module_manager_find_module(r->modules,
+	                                                      "test-mouse"));
 	r->compositor = gowl_compositor_new();
 	gowl_compositor_set_config(r->compositor, r->config);
 	gowl_compositor_set_module_manager(r->compositor, r->modules);
@@ -715,6 +830,122 @@ test_drop_enters_the_target(void)
 	rig_down(&r);
 }
 
+/*
+ * A module takes the release of a press A was given.  A must still be
+ * told the button came up, or the seat holds it for good and drops
+ * every later click on A as a repeat.
+ */
+static void
+test_module_release_reaches_the_window(void)
+{
+	Rig r;
+
+	RIG_OR_SKIP(&r, FALSE);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 30);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 1);
+
+	r.mouse->eat_release = TRUE;
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	pump(&r, 50);
+	g_assert_false(r.mouse->eat_release);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 1);
+
+	/* And the next click is a click, not a repeat. */
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	pump(&r, 50);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 2);
+
+	rig_down(&r);
+}
+
+/*
+ * The built-in lock, with no lock surface up: what a lock client that
+ * has not mapped yet, or has died, leaves.  The backdrop has no surface,
+ * and the hit test used to go on down to A behind it.  Nothing may reach
+ * A -- not the pointer focus it had, not a click, not the wheel -- and
+ * no module (a wheel hotkey) hears the wheel either.
+ */
+static void
+test_locked_pointer_reaches_no_window(void)
+{
+	Rig r;
+	gint axes_before;
+
+	RIG_OR_SKIP(&r, FALSE);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	g_assert_true(ptr_focus(&r) == gowl_client_get_wlr_surface(r.a));
+
+	gowl_compositor_set_locked(r.compositor, TRUE);
+	pump(&r, 30);
+	/* Taken away at once, not at the next motion. */
+	g_assert_null(ptr_focus(&r));
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 250, 250);
+	pump(&r, 30);
+	g_assert_null(ptr_focus(&r));
+
+	axes_before = r.mouse->axes;
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	gowl_compositor_inject_axis(r.compositor, FALSE, 10.0, 1);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	pump(&r, 50);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 0);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.axes), ==, 0);
+	g_assert_cmpint(r.mouse->axes, ==, axes_before);
+
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	pump(&r, 30);
+	g_assert_true(ptr_focus(&r) == gowl_client_get_wlr_surface(r.a));
+
+	rig_down(&r);
+}
+
+/*
+ * A move running when the lock comes up ends there: the window does
+ * not follow the pointer behind the lock, and A gets its press back.
+ */
+static void
+test_lock_ends_a_move(void)
+{
+	Rig r;
+	gint x0;
+
+	RIG_OR_SKIP(&r, FALSE);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 30);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, r.a));
+
+	gowl_compositor_set_locked(r.compositor, TRUE);
+	pump(&r, 30);
+	g_assert_cmpint(r.compositor->cursor_mode, !=, GOWL_CURSOR_MODE_MOVE);
+	g_assert_null(r.compositor->grabbed_client);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 1);
+
+	x0 = r.a->geom.x;
+	gowl_compositor_inject_pointer_warp(r.compositor, 400, 200);
+	pump(&r, 30);
+	g_assert_cmpint(r.a->geom.x, ==, x0);
+
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	pump(&r, 30);
+	g_assert_cmpint(r.a->geom.x, ==, x0);
+
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -731,6 +962,12 @@ main(int argc, char *argv[])
 	                test_client_move_needs_its_press);
 	g_test_add_func("/pointer-grab/drop-enters-the-target",
 	                test_drop_enters_the_target);
+	g_test_add_func("/pointer-grab/module-release-reaches-the-window",
+	                test_module_release_reaches_the_window);
+	g_test_add_func("/pointer-grab/locked-pointer-reaches-no-window",
+	                test_locked_pointer_reaches_no_window);
+	g_test_add_func("/pointer-grab/lock-ends-a-move",
+	                test_lock_ends_a_move);
 
 	return g_test_run();
 }

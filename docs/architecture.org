@@ -449,6 +449,23 @@ Three things this needs from the compositor, each of which was missing:
   =gowl_compositor_arrange_lock_surfaces= re-places and re-configures
   each from the layout change, and a display plugged in is covered by the
   backdrop until its client makes a surface for it.
+- *The pointer has to stop at the lock too.* =locked_bg= is a scene
+  rect, not a surface, so the hit test (=xytonode=) went on down past it
+  and found the window behind: a click on the lock screen was forwarded
+  to that window, and so were the wheel and the pen. While =locked=,
+  =xytonode= searches only the =BLOCK= layer, where the only surfaces
+  are lock surfaces; a lock client that has not mapped yet, or has died,
+  leaves nothing to find, and nothing is what gets the pointer. Taking
+  the lock (=gowl_compositor_set_locked=, =on_new_session_lock=) runs
+  =lock_take_pointer()=: a move or resize still running ends there
+  (=end_interactive()=; the window went on following the pointer behind
+  the lock), and the pointer focus is resolved again, so the window that
+  had it is sent leave at once instead of keeping it until the next
+  motion. Module pointer handlers hear no motion and no wheel while
+  locked, as they already heard no buttons: a wheel hotkey is a desktop
+  action. =tests/test-pointer-grab.c= (=/pointer-grab/locked-...=,
+  =/pointer-grab/lock-ends-a-move=) locks with no lock surface up and
+  checks that the window behind sees no focus, click or scroll.
 
 =gowl_compositor_lock_session= is the single entry point --- the =lock=
 keybind action, =gowl-msg lock=, the idle timer and the suspend path all

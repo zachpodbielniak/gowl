@@ -196,6 +196,7 @@ static void on_request_set_sel    (struct wl_listener *listener, void *data);
 static void on_request_set_psel   (struct wl_listener *listener, void *data);
 static void on_request_start_drag (struct wl_listener *listener, void *data);
 static void on_start_drag         (struct wl_listener *listener, void *data);
+static void end_interactive       (GowlCompositor *self, guint32 time_msec);
 static void on_cursor_motion      (struct wl_listener *listener, void *data);
 static void on_cursor_motion_abs  (struct wl_listener *listener, void *data);
 static void on_cursor_button      (struct wl_listener *listener, void *data);
@@ -2922,6 +2923,27 @@ gowl_compositor_is_locked(GowlCompositor *self)
 	return self->locked;
 }
 
+/*
+ * lock_take_pointer:
+ * @self: the compositor, just locked
+ *
+ * Takes the pointer off the desktop as the lock comes up.  A move or
+ * resize still running is ended where the pointer is -- a window went
+ * on following the pointer behind the lock, and was dropped wherever
+ * the pointer happened to be at unlock -- and the pointer focus is
+ * resolved again, which while locked finds a lock surface or nothing
+ * (see xytonode()), so the window that had it is sent leave rather than
+ * the next click.
+ */
+static void
+lock_take_pointer(GowlCompositor *self)
+{
+	if (self->wlr_seat == NULL || self->wlr_cursor == NULL)
+		return;
+	end_interactive(self, 0);
+	gowl_compositor_motionnotify(self, 0);
+}
+
 /**
  * gowl_compositor_set_locked:
  * @self: a #GowlCompositor
@@ -2956,6 +2978,8 @@ gowl_compositor_set_locked(
 		self->exclusive_layer = NULL;
 		/* Unfocus all clients */
 		gowl_compositor_focus_client(self, NULL, FALSE);
+		/* The pointer too: see lock_take_pointer(). */
+		lock_take_pointer(self);
 		/* The backdrop is what hides the desktop behind the module's
 		 * per-monitor surfaces, and what covers an output that has no
 		 * surface yet -- one plugged in mid-lock. */
@@ -6327,15 +6351,28 @@ xytonode(
 	struct wlr_scene_node *node, *pnode;
 	struct wlr_surface *surface;
 	GowlClient *c;
-	gint layer;
+	gint layer, bottom;
 	gdouble lx, ly;
 
 	surface = NULL;
 	c = NULL;
 	lx = ly = 0;
 
+	/*
+	 * While locked, only the lock's own layer is searched, and only a
+	 * lock surface is ever found there (the backdrop and the built-in
+	 * lock's pictures are scene rects and buffers, not surfaces).
+	 * The backdrop has no surface, so searching on downwards found
+	 * the window behind it: a click on the lock screen was forwarded
+	 * to that window, and so was the wheel, and the pen.  An
+	 * ext-session-lock client that has not mapped yet, or has died,
+	 * leaves nothing to find at all -- which is the answer, not a
+	 * reason to look further.
+	 */
+	bottom = self->locked ? GOWL_SCENE_LAYER_BLOCK : 0;
+
 	/* Search from top layer down */
-	for (layer = GOWL_SCENE_LAYER_COUNT - 1; surface == NULL && layer >= 0; layer--) {
+	for (layer = GOWL_SCENE_LAYER_COUNT - 1; surface == NULL && layer >= bottom; layer--) {
 		node = wlr_scene_node_at(&self->layers[layer]->node, x, y, &lx, &ly);
 		if (node == NULL)
 			continue;
@@ -14830,7 +14867,10 @@ compositor_handle_axis(
 			}
 		}
 
-		if (self->module_mgr != NULL
+		/* Not while locked, like the button and the bar above: a
+		 * wheel hotkey (the hotkey module binds the wheel) is a
+		 * desktop action, and the lock is in front of the desktop. */
+		if (self->module_mgr != NULL && !self->locked
 		    && gowl_module_manager_dispatch_axis(
 				self->module_mgr,
 				event->orientation
@@ -17022,6 +17062,9 @@ on_new_session_lock(struct wl_listener *listener, void *data)
 	/* Store lock reference */
 	self->cur_lock = session_lock;
 	self->locked = TRUE;
+
+	/* The pointer leaves the desktop with the keyboard. */
+	lock_take_pointer(self);
 
 	/* Register lock event listeners */
 	LISTEN(&session_lock->events.new_surface,

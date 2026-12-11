@@ -14081,6 +14081,48 @@ on_cursor_motion_abs(struct wl_listener *listener, void *data)
 }
 
 /*
+ * seat_release_held_button:
+ * @self: the compositor
+ * @button: the button being released
+ * @time_msec: the release's timestamp
+ *
+ * Hands a client the release of a press it was given, when the
+ * compositor is about to consume that release itself.
+ *
+ * A window that starts its own move -- a GTK header bar, a Steam or
+ * Electron title bar, anything calling xdg_toplevel.move or
+ * _NET_WM_MOVERESIZE -- gets the PRESS first; the grab only begins
+ * when the client asks for it.  Ending the grab then returned before
+ * the release was forwarded (a dwl inheritance), so the seat went on
+ * counting the button as held.  wlroots forwards only the first press
+ * and the last release of a button, so every later click on that
+ * window was dropped as a repeat of one already down, and an X11
+ * client kept the implicit grab of a press that never ended.  The
+ * window looked moved and answered no clicks there.
+ *
+ * Only a button the seat actually holds is released: a Super+drag's
+ * press never reached a client, and a release it never saw pressed
+ * would be noise.
+ */
+static void
+seat_release_held_button(
+	GowlCompositor *self,
+	guint32         button,
+	guint32         time_msec
+){
+	gsize i;
+
+	for (i = 0; i < self->wlr_seat->pointer_state.button_count; i++) {
+		if (self->wlr_seat->pointer_state.buttons[i].button != button)
+			continue;
+		wlr_seat_pointer_notify_button(self->wlr_seat, time_msec,
+		                               button,
+		                               WL_POINTER_BUTTON_STATE_RELEASED);
+		return;
+	}
+}
+
+/*
  * The whole pointer-button decision, shared by the real pointer and by
  * injected input.
  *
@@ -14289,6 +14331,11 @@ compositor_handle_button(
 					    button, FALSE, 0)) {
 					self->cursor_mode =
 						GOWL_CURSOR_MODE_NORMAL;
+					/* A press a window took and
+					 * the bar's release must still
+					 * end in that window. */
+					seat_release_held_button(self,
+						button, time_msec);
 					return;
 				}
 			}
@@ -14334,6 +14381,13 @@ compositor_handle_button(
 					gowl_compositor_apply_frame_geometry(self, gc,
 						gc->frame.width, gc->frame.height);
 			}
+			/* The press of a move the window started itself was
+			 * the window's; so is its release.  Then re-enter
+			 * whatever is under the cursor now: the grab sent no
+			 * motion, so the window still holds the pointer at
+			 * the place the drag began, not the one it ended. */
+			seat_release_held_button(self, button, time_msec);
+			gowl_compositor_motionnotify(self, 0);
 			return;
 		}
 		self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;

@@ -1068,6 +1068,12 @@ MOVE sends an xdg client no configure at all (it has no position to be
 told).  =tests/test-interactive-resize.c= drives a real client that
 holds its acks: fifty motion events, one configure.
 
+**** A grab hands the window back its own release
+
+A window that starts its own move or resize -- a GTK header bar (=xdg_toplevel.move=), a Steam, Electron or wine title bar (=_NET_WM_MOVERESIZE=) -- has already been sent the PRESS when it asks; the grab begins after. The release that ends the grab is the compositor's, and the button handler used to return without forwarding it (inherited from dwl). Against older wlroots that was harmless. Since wlroots 0.18 the seat counts held buttons and forwards only the first press and the last release of each, so the swallowed release left the button held for good: every later click on that window was dropped as a repeat, and an X11 client kept the implicit grab of a press that never ended. The window was drawn where it was dropped and answered no clicks there.
+
+Now =seat_release_held_button()= forwards the release whenever the seat holds that button -- at the end of a move/resize grab, and when the bar consumes a release whose press went to a window. A Super+drag's press never reached a client, so nothing is sent for it. The grab end then runs =gowl_compositor_motionnotify(self, 0)= so the window learns where the pointer is now: the grab sent it no motion, and it otherwise held the pointer at the spot the drag began until the next real motion. =tests/test-x11-windows.c= (=/x11/a-window-that-moved-itself-takes-clicks-where-it-went=) presses inside a real X11 window, moves it, and checks that it saw the release, that the seat holds nothing, and that a click at the new place reaches it at the right window-local spot.
+
 **** Minimized windows
 
 =gowl_compositor_minimize_client()= puts a window on no tag (=tags = 0=),

@@ -264,6 +264,116 @@ a_menu_over_a_fullscreen_window_is_seen(void)
 	x11_rig_down(&r);
 }
 
+/*
+ * Buttons an X11 window saw since @r was last drained: presses in
+ * @presses, releases in @releases, and the window-local position of
+ * the last press in @px/@py.
+ */
+static void
+count_buttons(X11Rig *r, gint *presses, gint *releases, gint *px, gint *py)
+{
+	xcb_generic_event_t *ev;
+
+	*presses = *releases = 0;
+	x11_rig_pump(r, 100);
+	while ((ev = xcb_poll_for_event(r->conn)) != NULL) {
+		guint8 type = ev->response_type & 0x7f;
+
+		if (type == XCB_BUTTON_PRESS) {
+			xcb_button_press_event_t *b =
+				(xcb_button_press_event_t *)ev;
+
+			(*presses)++;
+			*px = b->event_x;
+			*py = b->event_y;
+		} else if (type == XCB_BUTTON_RELEASE) {
+			(*releases)++;
+		}
+		free(ev);
+	}
+}
+
+static void
+click_at(X11Rig *r, gdouble x, gdouble y)
+{
+	gowl_compositor_inject_pointer_warp(r->compositor, x, y);
+	x11_rig_pump(r, 30);
+	gowl_compositor_inject_button(r->compositor, BTN_LEFT, TRUE);
+	x11_rig_pump(r, 30);
+	gowl_compositor_inject_button(r->compositor, BTN_LEFT, FALSE);
+}
+
+/*
+ * A window that started its own move still takes clicks where it went.
+ *
+ * Steam, Electron and wine title bars, and GTK header bars on Wayland,
+ * take the PRESS and then ask the window manager to move them
+ * (_NET_WM_MOVERESIZE, xdg_toplevel.move).  Ending that grab swallowed
+ * the release, so the seat counted the button as held for good; wlroots
+ * forwards only the first press of a held button, and every later click
+ * on the moved window went nowhere -- the window was drawn at its new
+ * place and answered none of its buttons there.
+ */
+static void
+a_window_that_moved_itself_takes_clicks_where_it_went(void)
+{
+	X11Rig r;
+	xcb_window_t win;
+	GowlClient *c;
+	gint i, presses, releases, px = -1, py = -1;
+	uint32_t mask = XCB_EVENT_MASK_BUTTON_PRESS
+	                | XCB_EVENT_MASK_BUTTON_RELEASE;
+
+	if (!x11_rig_up(&r, "x11-self-move"))
+		return;
+	win = x11_rig_create_toplevel(&r, "mover", 0, 0, 300, 200);
+	xcb_change_window_attributes(r.conn, win, XCB_CW_EVENT_MASK, &mask);
+	xcb_flush(r.conn);
+	c = x11_rig_map_managed(&r, win);
+	g_assert_nonnull(c);
+	gowl_compositor_set_floating(r.compositor, c, TRUE);
+	gowl_compositor_resize_client(r.compositor, c, 100, 100, 400, 300);
+	x11_rig_pump(&r, 200);
+	count_buttons(&r, &presses, &releases, &px, &py);
+
+	/* The press lands in the window, which then asks to be moved. */
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 150);
+	x11_rig_pump(&r, 20);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	x11_rig_pump(&r, 30);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, c));
+	for (i = 1; i <= 60; i++) {
+		gowl_compositor_inject_pointer_warp(r.compositor,
+		                                    200 + i * 10, 150 + i * 5);
+		x11_rig_pump(&r, 2);
+	}
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	count_buttons(&r, &presses, &releases, &px, &py);
+	g_assert_cmpint(c->geom.x, ==, 700);
+	g_assert_cmpint(c->geom.y, ==, 400);
+
+	/* The window saw its press end, and the seat holds nothing. */
+	g_assert_cmpint(presses, ==, 1);
+	g_assert_cmpint(releases, ==, 1);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+
+	/* A click where the window went reaches it, at the right spot. */
+	click_at(&r, 800, 450);
+	count_buttons(&r, &presses, &releases, &px, &py);
+	g_assert_cmpint(presses, ==, 1);
+	g_assert_cmpint(releases, ==, 1);
+	g_assert_cmpint(px, ==, 800 - 700 - (gint)c->bw);
+	g_assert_cmpint(py, ==, 450 - 400 - (gint)c->bw);
+
+	/* And one where it was reaches nothing. */
+	click_at(&r, 200, 150);
+	count_buttons(&r, &presses, &releases, &px, &py);
+	g_assert_cmpint(presses, ==, 0);
+
+	x11_rig_down(&r);
+}
+
 #else /* !GOWL_HAVE_XWAYLAND */
 
 static void skip(void) { g_test_skip("built without Xwayland"); }
@@ -272,6 +382,7 @@ static void a_floating_window_that_configures_itself_is_followed(void) { skip();
 static void a_menu_that_moves_is_drawn_where_it_went(void) { skip(); }
 static void an_urgent_hint_marks_the_window(void) { skip(); }
 static void a_menu_over_a_fullscreen_window_is_seen(void) { skip(); }
+static void a_window_that_moved_itself_takes_clicks_where_it_went(void) { skip(); }
 
 #endif
 
@@ -290,6 +401,8 @@ main(int argc, char **argv)
 	                an_urgent_hint_marks_the_window);
 	g_test_add_func("/x11/a-menu-over-a-fullscreen-window-is-seen",
 	                a_menu_over_a_fullscreen_window_is_seen);
+	g_test_add_func("/x11/a-window-that-moved-itself-takes-clicks-where-it-went",
+	                a_window_that_moved_itself_takes_clicks_where_it_went);
 
 	return g_test_run();
 }

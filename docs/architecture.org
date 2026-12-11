@@ -1944,6 +1944,22 @@ socket, and an embedder --- so
 =@{ action: ipc_command, arg: "expo" @}= opens the overview without gowl
 knowing an overview exists.
 
+While the session is locked, the socket runs a module command only if it
+is a query (=module_queries_while_locked= in =src/ipc/gowl-ipc-core.c=:
+lists, states, counts, searches, and the bar's slots); everything else
+gets the same =ERROR the session is locked= as the core's own actions
+(=gowl_compositor_ipc_refuse_locked()=).  None of the modules asks
+whether the session is locked, so through the socket =macro-run=
+replayed keys and clicks into the windows behind the lock screen, the
+screenshot commands captured what it hides, and =expo= or the switcher
+drew the desktop over it.  It is a list of what may run, not of what may
+not, so a command a module adds later is refused until someone decides
+it is harmless.  The check is at the socket (text commands and
+=gowl.command=), not in =gowl_compositor_run_command()=: a keybind marked
+=locked= is the person at the keyboard, and an embedder calling in
+process answers for itself.  =tests/test-ipc-rpc.c=
+(=/ipc-rpc/module-commands-while-locked=).
+
 Modules also see key RELEASES, not only presses. The interface always
 carried a =pressed= flag and it has to mean something: an alt-tab
 switcher is held open by a modifier and commits when it is let go, which

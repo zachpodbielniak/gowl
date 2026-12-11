@@ -684,10 +684,12 @@ $(OUTDIR)/test-broadcast-delivery: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-pro
 $(OBJDIR)/tests/test-broadcast-delivery.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client) -DGOWL_TEST_BROADCAST_MODULE='"$(abspath $(OUTDIR)/modules/broadcast.so)"'
 # test-ipc-rpc: the wire protocol against two real toplevels (the macro
 # rig's client) and a socket connection from the test process.
-$(OUTDIR)/test-ipc-rpc: $(OBJDIR)/tests/xdg-shell-protocol.o
+# It loads the real macro.so for the module commands refused while
+# locked.
+$(OUTDIR)/test-ipc-rpc: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/macro.so
 $(OBJDIR)/tests/test-ipc-rpc.o: xdg-shell-client-protocol.h tests/macro-test-client.h
 $(OUTDIR)/test-ipc-rpc: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client gio-unix-2.0 json-glib-1.0)
-$(OBJDIR)/tests/test-ipc-rpc.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client gio-unix-2.0 json-glib-1.0)
+$(OBJDIR)/tests/test-ipc-rpc.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client gio-unix-2.0 json-glib-1.0) -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 $(OUTDIR)/test-protocols: TEST_LDFLAGS += $(OBJDIR)/bar/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-protocols.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 

@@ -141,11 +141,65 @@ gowl_compositor_ipc_mode_declared(GowlCompositor *self, const gchar *mode)
  * The text commands that act on the screen, refused while the session
  * is locked: they focus, switch tags, press keys or run actions behind
  * the lock screen.  `tray' only for its verbs that click (its `list' is
- * a query).  Module commands are the modules' own business.
+ * a query).  Module commands are refused unless they are queries: see
+ * module_queries_while_locked below.
  */
 static const gchar *const refused_while_locked[] = {
 	"focus", "view", "dispatch", "action", NULL
 };
+
+/*
+ * The module commands the socket still runs while the session is
+ * locked: queries, and the bar's slots.  Every other module command is
+ * refused, the same way the core's own actions are.
+ *
+ * Module commands used to be "the modules' own business", and none of
+ * the modules asks whether the session is locked: `macro-run' replayed
+ * keys and clicks into the windows behind the lock screen, the
+ * screenshot commands captured what the lock is hiding, `expo' and the
+ * switcher drew the desktop over it, `hotkey-send' typed.  A list of
+ * what may run is the safe way round: a command a module adds later is
+ * refused until someone decides it is harmless, instead of acting
+ * until someone notices it should not.
+ *
+ * In-process callers (cmacs's gowl_compositor_run_command(), keybinds
+ * marked `locked') do not come through here: a locked keybind is the
+ * user at the keyboard, which is what the lock is for.
+ */
+static const gchar *const module_queries_while_locked[] = {
+	/* lists, states, counts */
+	"macro-list", "macro-info", "macro-status", "macro-dirs",
+	"macro-triggers", "macro-log",
+	"broadcast-list", "broadcast-status",
+	"inputremap-list", "inputremap-status", "inputremap-devices",
+	"inputremap-pads", "inputremap-log",
+	"hotkey-help", "hotkey-status", "hotkey-list", "hotkey-problems",
+	"hotkey-contexts", "hotkey-functions", "hotkey-timers",
+	"gabbrev-status", "gabbrev-list", "gabbrev-builtin",
+	"emoji-search", "emoji-recent", "emoji-status",
+	"sticker-search", "sticker-status",
+	"floatdesk-status",
+	"clipboard-list", "clipboard-path",
+	"hints-list", "menu-list", "menu-state", "menu-path",
+	"switcher-list", "notify-count",
+	"bar-plugins", "bar-widgets", "bar-quarantined", "bar-slot-list",
+	/* The bar's slots are text a script keeps current (a clock, a
+	 * build status); refusing them would only leave stale text on
+	 * the bar until the unlock. */
+	"bar-slot-set", "bar-slot-clear", "bar-slot-remove",
+	NULL
+};
+
+static gboolean
+module_command_allowed_while_locked(const gchar *word)
+{
+	guint i;
+
+	for (i = 0; module_queries_while_locked[i] != NULL; i++)
+		if (g_strcmp0(word, module_queries_while_locked[i]) == 0)
+			return TRUE;
+	return FALSE;
+}
 
 static gboolean
 text_refused_while_locked(const gchar *word, const gchar *args)
@@ -970,6 +1024,13 @@ gowl_compositor_ipc_command(
 		                ? "OK with problems" : "OK");
 	}
 
-	/* A module's command, or nothing. */
+	/* A module's command, or nothing -- and while locked, only one that
+	 * answers a question.  See module_command_allowed_while_locked(). */
+	if (!module_command_allowed_while_locked(word)) {
+		g_autoptr(GError) error = NULL;
+
+		if (gowl_compositor_ipc_refuse_locked(self, &error))
+			return g_strdup_printf("ERROR %s", error->message);
+	}
 	return gowl_compositor_run_command(self, line);
 }

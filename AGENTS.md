@@ -159,7 +159,9 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   reply, `mine` really being the caller's windows, fraction/area geometry
   landing where it says, `layout.apply` all-or-nothing, embedded windows
   refused, `tags.changed`/`window.changed`/text-derived events arriving,
-  and a stalled reader dropped instead of stalling the compositor
+  and a stalled reader dropped instead of stalling the compositor; with
+  the real macro.so, module commands refused while locked except the
+  queries (`module_queries_while_locked`)
 - `test-lifecycle` -- windows, layer surfaces, outputs and the lock going
   under each other, with a real client on the test's own thread: a layer
   surface on an unplugged output is closed (it arranged the freed

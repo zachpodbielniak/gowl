@@ -55,7 +55,7 @@ typedef struct {
 } Fx;
 
 static gboolean
-fx_up(Fx *f)
+fx_up_with(Fx *f, const gchar * const *modules)
 {
 	static const gchar *const titles[] = { "alpha", "beta", NULL };
 	static const gchar *const apps[] = { "org.test.alpha", "org.test.beta",
@@ -65,7 +65,7 @@ fx_up(Fx *f)
 	GError *error = NULL;
 
 	memset(f, 0, sizeof *f);
-	if (!rig_up(&f->rig, titles, apps, NULL))
+	if (!rig_up(&f->rig, titles, apps, modules))
 		return FALSE;
 
 	f->sock = g_build_filename(f->rig.runtime, "gowl.sock", NULL);
@@ -88,6 +88,12 @@ fx_up(Fx *f)
 		g_io_stream_get_input_stream(G_IO_STREAM(f->conn)));
 	pump(&f->rig, 30);
 	return TRUE;
+}
+
+static gboolean
+fx_up(Fx *f)
+{
+	return fx_up_with(f, NULL);
 }
 
 static void
@@ -986,6 +992,73 @@ test_output_is_valid_utf8(void)
 	fx_down(&f);
 }
 
+/* gowl.command's reply text for @line. */
+static gchar *
+command_reply(Fx *f, const gchar *line, gboolean *ok)
+{
+	g_autoptr(JsonObject) params = json_object_new();
+	g_autofree gchar *text = NULL;
+	g_autoptr(JsonGenerator) gen = json_generator_new();
+	g_autoptr(JsonNode) root = json_node_new(JSON_NODE_OBJECT);
+	g_autoptr(JsonObject) r = NULL;
+	JsonObject *res;
+
+	json_object_set_string_member(params, "line", line);
+	json_node_set_object(root, params);
+	json_generator_set_root(gen, root);
+	text = json_generator_to_data(gen, NULL);
+	r = call(f, "gowl.command", text);
+	res = json_node_get_object(result_of(r));
+	*ok = json_object_get_boolean_member(res, "ok");
+	return g_strdup(json_object_get_string_member(res, "reply"));
+}
+
+/*
+ * Module commands through the socket while locked: refused unless they
+ * only answer a question.  None of the modules asks whether the session
+ * is locked, so `macro-run' replayed input into the windows behind the
+ * lock screen, the screenshot commands captured what it hides and
+ * `expo' drew the desktop over it.  The real macro module stands in
+ * for all of them; its status is a query and still answers.
+ */
+static void
+test_module_commands_while_locked(void)
+{
+	static const gchar *const modules[] = {
+		GOWL_TEST_MODULE_DIR "/macro.so", NULL
+	};
+	Fx f;
+	g_autofree gchar *reply = NULL;
+	gboolean ok;
+
+	if (!fx_up_with(&f, modules))
+		return;
+
+	/* Unlocked, the module answers for itself. */
+	reply = command_reply(&f, "macro-run no-such-macro", &ok);
+	g_assert_null(strstr(reply, "locked"));
+	g_clear_pointer(&reply, g_free);
+
+	gowl_compositor_set_locked(f.rig.compositor, TRUE);
+	reply = command_reply(&f, "macro-run no-such-macro", &ok);
+	g_assert_false(ok);
+	g_assert_nonnull(strstr(reply, "the session is locked"));
+	g_clear_pointer(&reply, g_free);
+	reply = command_reply(&f, "screenshot-area", &ok);
+	g_assert_false(ok);
+	g_assert_nonnull(strstr(reply, "the session is locked"));
+	g_clear_pointer(&reply, g_free);
+
+	/* A query still answers, from the module. */
+	reply = command_reply(&f, "macro-status", &ok);
+	g_assert_true(ok);
+	g_assert_null(strstr(reply, "locked"));
+	g_clear_pointer(&reply, g_free);
+	gowl_compositor_set_locked(f.rig.compositor, FALSE);
+
+	fx_down(&f);
+}
+
 /*
  * While locked, nothing that acts reaches the screen -- key.dispatch and
  * action.run included, which run what a keybind runs (spawn among it) --
@@ -1062,6 +1135,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/ipc-rpc/output-is-valid-utf8",
 	                test_output_is_valid_utf8);
 	g_test_add_func("/ipc-rpc/locked-and-modes", test_locked_and_modes);
+	g_test_add_func("/ipc-rpc/module-commands-while-locked",
+	                test_module_commands_while_locked);
 
 	return g_test_run();
 }

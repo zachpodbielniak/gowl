@@ -335,12 +335,14 @@ struct _GowlSwallowHandlerInterface {
     GTypeInterface parent_iface;
     gboolean (*should_swallow) (GowlSwallowHandler *self,
                                 gpointer parent, gpointer child);
-    gboolean (*swallow)        (GowlSwallowHandler *self,
+    void     (*swallow)        (GowlSwallowHandler *self,
                                 gpointer parent, gpointer child);
     void     (*unswallow)      (GowlSwallowHandler *self,
                                 gpointer parent);
 };
 #+end_src
+
+*Not wired.* Nothing in the compositor dispatches this interface: no map or unmap path asks a swallow handler anything, and there is no hide/restore primitive a module could drive instead. The shipped =swallow= module therefore decides but is never asked. Its =should_swallow= is real --- the parent's app_id is in its =terminals= setting (a YAML list or a comma-separated string; default =st-256color=, =kitty=, =foot=, =Alacritty=, =gst=) and the child's process descends from the parent's, walked up through =/proc/PID/stat= --- while =swallow= and =unswallow= keep nothing and log once that swallowing is not wired, as does startup. It used to read its settings table as a string array, which crashed the compositor the moment =swallow: {enabled: true}= was applied, and kept raw window pointers nothing ever cleared. =tests/test-swallow-module.c= holds the settings, the decision (with a real child process) and the inert calls. Making it work needs the core to call the handler when a window maps and unmaps.
 
 *** GowlStickyHandler
 :PROPERTIES:
@@ -741,7 +743,7 @@ another.
 | =vanitygaps=     | Adds configurable inner/outer gaps to layouts         |
 | =pertag=         | Per-tag layout and mfact settings                     |
 | =scratchpad=     | Slide-up panel of windows, the dropdown's twin        |
-| =swallow=        | Terminal window swallowing                            |
+| =swallow=        | Terminal window swallowing (not wired yet: inert)     |
 | =movestack=      | Move clients within the stack                         |
 | =fibonacci=      | Fibonacci spiral layout                               |
 | =centeredmaster= | Centered master layout                                |

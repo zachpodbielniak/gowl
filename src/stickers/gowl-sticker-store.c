@@ -3140,7 +3140,8 @@ gowl_sticker_store_png_twin(
 	g_autofree gchar *dir = NULL;
 	g_autofree gchar *name = NULL;
 	g_autofree gchar *path = NULL;
-	g_autofree gchar *tmp = NULL;
+	g_autofree gchar *png = NULL;
+	gsize png_len = 0;
 	g_autoptr(GdkPixbuf) pix = NULL;
 
 	g_return_val_if_fail(GOWL_IS_STICKER_STORE(self), NULL);
@@ -3163,16 +3164,18 @@ gowl_sticker_store_png_twin(
 		            "%s: cannot create", dir);
 		return NULL;
 	}
-	tmp = g_strdup_printf("%s.%d.tmp", path, (gint)getpid());
-	if (!gdk_pixbuf_save(pix, tmp, "png", error, NULL)) {
-		g_unlink(tmp);
+	/* Encoded in memory, then written through a temporary file with a
+	 * name of its own (mkstemp) and renamed over: two paste workers
+	 * making the same twin at once each write their own file, and the
+	 * rename leaves one whole PNG either way.  The temporary name was
+	 * PATH.PID.tmp, the same for every thread of the process, so two
+	 * workers wrote into one file, and the cache kept the interleaved
+	 * result -- a broken twin for that sticker for good. */
+	if (!gdk_pixbuf_save_to_buffer(pix, &png, &png_len, "png", error, NULL))
 		return NULL;
-	}
-	if (g_rename(tmp, path) != 0) {
-		g_unlink(tmp);
-		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
-		            "%s: cannot write", path);
+	if (!g_file_set_contents_full(path, png, (gssize)png_len,
+	                              G_FILE_SET_CONTENTS_CONSISTENT, 0644,
+	                              error))
 		return NULL;
-	}
 	return g_steal_pointer(&path);
 }

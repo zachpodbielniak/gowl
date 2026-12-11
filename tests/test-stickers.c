@@ -835,6 +835,108 @@ test_store_thumbnail(
 	g_assert_cmpint(gdk_pixbuf_get_height(pix), ==, 32);
 }
 
+/*
+ * test_store_png_twin_race:
+ *
+ * Paste workers make a sticker's PNG twin on their own threads, and two
+ * can make the same one at once.  Every one of them must get a whole
+ * PNG, and none may leave a temporary file behind.  The temporary name
+ * was PATH.PID.tmp -- the same for every thread -- so racing workers
+ * wrote into one file and the cache kept a broken twin for good.  (A
+ * race: a run of the old code fails only sometimes, so this tries many
+ * rounds.)
+ */
+typedef struct {
+	GowlStickerStore *store;
+	GowlSticker      *sticker;
+	GMutex            lock;
+	GCond             cond;
+	gboolean          go;
+} TwinRace;
+
+static gpointer
+twin_worker(gpointer data)
+{
+	TwinRace *t = data;
+	GError *err = NULL;
+	gchar *path;
+
+	g_mutex_lock(&t->lock);
+	while (!t->go)
+		g_cond_wait(&t->cond, &t->lock);
+	g_mutex_unlock(&t->lock);
+	path = gowl_sticker_store_png_twin(t->store, t->sticker, &err);
+	g_assert_no_error(err);
+	return path;
+}
+
+static void
+test_store_png_twin_race(
+	Fixture       *f,
+	gconstpointer  data
+){
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *pack = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(GBytes) gif = NULL;
+	g_autoptr(GowlSticker) s = NULL;
+	TwinRace t;
+	guint round, i;
+
+	pack = gowl_sticker_store_create_pack(f->store, NULL, "Race", NULL, &err);
+	g_assert_no_error(err);
+	gif = g_bytes_new_static(gif_two_frames, sizeof(gif_two_frames));
+	id = gowl_sticker_store_add_bytes(f->store, NULL, pack, gif, "Blink",
+	                                  NULL, TRUE, &err);
+	g_assert_no_error(err);
+	s = gowl_sticker_store_lookup(f->store, id);
+	g_assert_nonnull(s);
+
+	memset(&t, 0, sizeof t);
+	t.store = f->store;
+	t.sticker = s;
+	g_mutex_init(&t.lock);
+	g_cond_init(&t.cond);
+
+	for (round = 0; round < 40; round++) {
+		GThread *threads[8];
+		gchar *paths[8];
+		g_autofree gchar *dir = NULL;
+		g_autoptr(GDir) d = NULL;
+		const gchar *name;
+
+		t.go = FALSE;
+		for (i = 0; i < G_N_ELEMENTS(threads); i++)
+			threads[i] = g_thread_new("twin", twin_worker, &t);
+		g_mutex_lock(&t.lock);
+		t.go = TRUE;
+		g_cond_broadcast(&t.cond);
+		g_mutex_unlock(&t.lock);
+		for (i = 0; i < G_N_ELEMENTS(threads); i++)
+			paths[i] = g_thread_join(threads[i]);
+
+		for (i = 0; i < G_N_ELEMENTS(paths); i++) {
+			g_autoptr(GdkPixbuf) pix = NULL;
+
+			g_assert_nonnull(paths[i]);
+			g_assert_cmpstr(paths[i], ==, paths[0]);
+			pix = gdk_pixbuf_new_from_file(paths[i], &err);
+			g_assert_no_error(err);
+			g_assert_nonnull(pix);
+		}
+		dir = g_path_get_dirname(paths[0]);
+		d = g_dir_open(dir, 0, NULL);
+		while (d != NULL && (name = g_dir_read_name(d)) != NULL)
+			g_assert_false(g_str_has_suffix(name, ".tmp"));
+		/* Next round makes it afresh. */
+		g_unlink(paths[0]);
+		for (i = 0; i < G_N_ELEMENTS(paths); i++)
+			g_free(paths[i]);
+	}
+	g_mutex_clear(&t.lock);
+	g_cond_clear(&t.cond);
+}
+
 int
 main(
 	int    argc,
@@ -868,6 +970,8 @@ main(
 	           fixture_set_up, test_store_refresh_and_problems, fixture_tear_down);
 	g_test_add("/stickers/store/thumbnail", Fixture, NULL,
 	           fixture_set_up, test_store_thumbnail, fixture_tear_down);
+	g_test_add("/stickers/store/png-twin-race", Fixture, NULL,
+	           fixture_set_up, test_store_png_twin_race, fixture_tear_down);
 
 	return g_test_run();
 }

@@ -741,7 +741,7 @@ another.
 | =autostart=      | Runs autostart commands from config                   |
 | =notifyd=        | org.freedesktop.Notifications daemon feeding the bar   |
 | =vanitygaps=     | Adds configurable inner/outer gaps to layouts         |
-| =pertag=         | Per-tag layout and mfact settings                     |
+| =pertag=         | Per-view mfact and nmaster, swapped on pre-arrange (the core keeps each view's layout) |
 | =scratchpad=     | Slide-up panel of windows, the dropdown's twin        |
 | =swallow=        | Terminal window swallowing (not wired yet: inert)     |
 | =movestack=      | Move clients within the stack                         |

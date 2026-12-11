@@ -312,6 +312,49 @@ test_finalize_later_reaps(void)
 	rig_down(&r);
 }
 
+/*
+ * Stopped while ffmpeg is behind, every frame queued still reaches it.
+ * The stand-in reads nothing for a second -- an encoder that has
+ * fallen behind -- then counts what it is given until the end of its
+ * input.  The stop used to SIGINT ffmpeg at once, and the queued tail
+ * was lost: here the stand-in died in its sleep and counted nothing.
+ * Now the stop only closes its input once the queue is written, and it
+ * finishes on that end of input, with no signal.
+ */
+static void
+test_stop_lets_ffmpeg_drain(void)
+{
+	g_autofree gchar *count = g_build_filename(scratch, "count", NULL);
+	g_autofree gchar *body = g_strdup_printf(
+		"trap 'echo killed > %s.sig; exit 1' INT TERM\n"
+		"sleep 1\n"
+		"wc -c > %s", count, count);
+	g_autofree gchar *ffmpeg = stub("slow", body);
+	g_autofree gchar *sig = g_strdup_printf("%s.sig", count);
+	g_autofree gchar *text = NULL;
+	Rig r;
+	gint i;
+
+	if (!rig_up(&r, ffmpeg)) {
+		rig_down(&r);
+		return;
+	}
+	start_desktop(&r);
+	pump(&r, 300);
+	g_assert_true(gowl_recording_provider_stop(provider(&r), NULL, NULL));
+	gowl_recording_provider_finalize_later(provider(&r));
+	for (i = 0; i < 400 && !g_file_test(count, G_FILE_TEST_EXISTS); i++)
+		pump(&r, 10);
+	pump(&r, 100);
+	g_assert_false(g_file_test(sig, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_get_contents(count, &text, NULL, NULL));
+	/* Frames arrived, and whole ones: nothing was cut short. */
+	g_assert_cmpuint(g_ascii_strtoull(text, NULL, 10), >, 0);
+	g_assert_cmpuint(g_ascii_strtoull(text, NULL, 10) % 4, ==, 0);
+	g_unlink(count);
+	rig_down(&r);
+}
+
 /* Waits for @path to hold @needle. */
 static gboolean
 file_says(const gchar *path, const gchar *needle, Rig *r)
@@ -412,6 +455,8 @@ main(int argc, char **argv)
 	g_test_add_func("/recording-module/log-location", test_log_location);
 	g_test_add_func("/recording-module/finalize-later-reaps",
 	                test_finalize_later_reaps);
+	g_test_add_func("/recording-module/stop-lets-ffmpeg-drain",
+	                test_stop_lets_ffmpeg_drain);
 
 	status = g_test_run();
 

@@ -108,6 +108,7 @@ struct _GowlModuleRecording {
 	gboolean    recording;
 	GPid        ffmpeg_pid;
 	GPid        ffmpeg_pid_to_reap;   /* pid handed off to finalize */
+	gint64      stopped_us;           /* when do_stop() ran, 0 never */
 	struct _RecWriter *writer;     /* owns ffmpeg's stdin; see RecWriter */
 	guint64     frames_dropped;    /* this recording's, for the stop line */
 	gulong      frame_rendered_id; /* signal handler id */
@@ -436,21 +437,39 @@ rec_writer_close(RecWriter *w)
  * ---------------------------------------------------------------- */
 
 /*
+ * How a stopped ffmpeg is let finish.  A stop closes nothing but
+ * ffmpeg's input: the writer thread writes every frame still queued,
+ * then closes the pipe, and ffmpeg ends at that end of input, having
+ * encoded all of it.  Only an ffmpeg that has not exited by
+ * REC_EOF_GRACE_US is told to (SIGINT), then made to (SIGTERM at
+ * REC_TERM_AFTER_US, SIGKILL at REC_KILL_AFTER_US, all from the stop).
+ *
+ * The stop used to send SIGINT at once, and ffmpeg quit with the frames
+ * still in the queue and the pipe unread: the last seconds of every
+ * recording whose encoder was behind (a 4K screen, a slow disk) were
+ * lost.  The non-blocking reaper's TERM at half a second made it worse.
+ */
+#define REC_EOF_GRACE_US  (10 * G_USEC_PER_SEC)
+#define REC_TERM_AFTER_US (12 * G_USEC_PER_SEC)
+#define REC_KILL_AFTER_US (13 * G_USEC_PER_SEC)
+
+/*
  * RecReaper:
  *
  * Normally the caller that stops a recording also calls the provider's
  * finalize, off the compositor's lock, which waits for ffmpeg (cmacs
  * does).  A recording that ends by itself -- the recorded window
- * closed, ffmpeg's pipe broke -- has no such caller, so its ffmpeg is
- * reaped here instead, on the compositor's event loop and without ever
- * waiting: poll every 50 ms, SIGTERM at half a second, SIGKILL at one.
- * The pid is handed over whole (ffmpeg_pid_to_reap is cleared), so a
- * later finalize cannot wait on it twice.
+ * closed, ffmpeg's pipe broke -- or one stopped from the compositor
+ * thread (finalize_later) has no such caller, so its ffmpeg is reaped
+ * here instead, on the compositor's event loop and without ever
+ * waiting: poll every 50 ms, escalating on the schedule above.  The pid
+ * is handed over whole (ffmpeg_pid_to_reap is cleared), so a later
+ * finalize cannot wait on it twice.
  */
 typedef struct {
 	GPid                    pid;
 	gint64                  started_us;
-	guint                   stage;    /* 0 SIGINT sent, 1 TERM, 2 KILL */
+	guint                   stage;    /* 0 none, 1 INT, 2 TERM, 3 KILL */
 	struct wl_event_source *timer;
 } RecReaper;
 
@@ -472,12 +491,15 @@ rec_reaper_tick(void *data)
 		return 0;
 	}
 	waited_us = g_get_monotonic_time() - r->started_us;
-	if (r->stage == 0 && waited_us > 500 * 1000) {
-		kill(r->pid, SIGTERM);
+	if (r->stage == 0 && waited_us > REC_EOF_GRACE_US) {
+		kill(r->pid, SIGINT);
 		r->stage = 1;
-	} else if (r->stage == 1 && waited_us > 1000 * 1000) {
-		kill(r->pid, SIGKILL);
+	} else if (r->stage == 1 && waited_us > REC_TERM_AFTER_US) {
+		kill(r->pid, SIGTERM);
 		r->stage = 2;
+	} else if (r->stage == 2 && waited_us > REC_KILL_AFTER_US) {
+		kill(r->pid, SIGKILL);
+		r->stage = 3;
 	}
 	wl_event_source_timer_update(r->timer, 50);
 	return 0;
@@ -496,7 +518,10 @@ rec_reap_later(GowlModuleRecording *self)
 		return;
 	r = g_new0(RecReaper, 1);
 	r->pid = self->ffmpeg_pid_to_reap;
-	r->started_us = g_get_monotonic_time();
+	/* From the stop, not from now: a finalize_later some time after
+	 * the stop does not extend the grace. */
+	r->started_us = self->stopped_us > 0 ? self->stopped_us
+	                                     : g_get_monotonic_time();
 	r->timer = wl_event_loop_add_timer(loop, rec_reaper_tick, r);
 	if (r->timer == NULL) {
 		g_free(r);
@@ -1027,19 +1052,13 @@ do_stop(GowlModuleRecording  *self,
 		self->writer = NULL;
 	}
 
-	/* Send SIGINT first for a chance at graceful shutdown.  If
-	 * ffmpeg doesn't exit in finalize(), we escalate to SIGTERM
-	 * then SIGKILL.  The fragmented MP4 output format ensures the
-	 * file is playable even if ffmpeg is killed abruptly. */
-	if (self->ffmpeg_pid > 0) {
-		if (kill(self->ffmpeg_pid, SIGINT) < 0 && errno != ESRCH) {
-			g_warning("recording: kill(SIGINT) failed: %s",
-			          g_strerror(errno));
-		}
-	}
-
-	/* Transfer the pid to ffmpeg_pid_to_reap so the caller can
-	 * wait for ffmpeg after releasing its mutex. */
+	/* No signal: ffmpeg finishes on the end of its input, after the
+	 * writer has handed it every queued frame (see REC_EOF_GRACE_US).
+	 * finalize() or the reaper only signals one that has not.  The
+	 * fragmented MP4 output keeps the file playable even if it does
+	 * come to SIGKILL.  The pid goes to ffmpeg_pid_to_reap so the
+	 * caller can wait for ffmpeg after releasing its mutex. */
+	self->stopped_us = g_get_monotonic_time();
 	self->ffmpeg_pid_to_reap = self->ffmpeg_pid;
 	self->ffmpeg_pid = 0;
 
@@ -1117,10 +1136,9 @@ recording_finalize(GowlRecordingProvider *provider)
 	GPid pid;
 	int status;
 	pid_t r;
-	gint64 deadline_us;
 
 	/* MUST be called WITHOUT holding cmacs_gowl_mutex — this
-	 * function blocks for up to ~6 seconds waiting for ffmpeg
+	 * function blocks for up to ~13 seconds waiting for ffmpeg
 	 * to finalize its output file.  Holding the compositor mutex
 	 * during that time deadlocks the dispatch thread. */
 	pid = self->ffmpeg_pid_to_reap;
@@ -1128,44 +1146,41 @@ recording_finalize(GowlRecordingProvider *provider)
 		return;
 	self->ffmpeg_pid_to_reap = 0;
 
-	/* Stage 1: SIGINT was already sent in do_stop.  Wait a short
-	 * time for ffmpeg to exit gracefully.  With fragmented MP4
-	 * output, the file is already playable, so we don't need to
-	 * wait long. */
-	deadline_us = g_get_monotonic_time() + 500 * 1000; /* 500ms */
-	while (g_get_monotonic_time() < deadline_us) {
-		r = waitpid(pid, &status, WNOHANG);
-		if (r > 0)
-			goto reaped;
-		if (r < 0 && errno != EINTR) {
-			g_warning("recording: waitpid failed: %s",
-			          g_strerror(errno));
-			goto reaped;
-		}
-		g_usleep(50 * 1000); /* 50ms */
-	}
+	/* Wait out the schedule above, from the stop: the end of input
+	 * first, then SIGINT, SIGTERM and SIGKILL.  Blocking: this runs off
+	 * the compositor's lock (cmacs calls it after releasing it). */
+	{
+		gint64 since = self->stopped_us > 0 ? self->stopped_us
+		                                    : g_get_monotonic_time();
+		guint  stage = 0;
 
-	/* Stage 2: ffmpeg still alive.  Send SIGTERM and wait 500ms. */
-	kill(pid, SIGTERM);
-	deadline_us = g_get_monotonic_time() + 500 * 1000;
-	while (g_get_monotonic_time() < deadline_us) {
-		r = waitpid(pid, &status, WNOHANG);
-		if (r > 0)
-			goto reaped;
-		if (r < 0 && errno != EINTR) {
-			g_warning("recording: waitpid failed: %s",
-			          g_strerror(errno));
-			goto reaped;
-		}
-		g_usleep(50 * 1000);
-	}
+		for (;;) {
+			gint64 waited = g_get_monotonic_time() - since;
 
-	/* Stage 3: still alive.  SIGKILL and reap.  Safe because we're
-	 * using fragmented MP4 (moov atom written at start). */
-	kill(pid, SIGKILL);
-	do {
-		r = waitpid(pid, &status, 0);
-	} while (r < 0 && errno == EINTR);
+			r = waitpid(pid, &status, WNOHANG);
+			if (r > 0)
+				goto reaped;
+			if (r < 0 && errno != EINTR) {
+				g_warning("recording: waitpid failed: %s",
+				          g_strerror(errno));
+				goto reaped;
+			}
+			if (stage == 0 && waited > REC_EOF_GRACE_US) {
+				kill(pid, SIGINT);
+				stage = 1;
+			} else if (stage == 1 && waited > REC_TERM_AFTER_US) {
+				kill(pid, SIGTERM);
+				stage = 2;
+			} else if (stage == 2 && waited > REC_KILL_AFTER_US) {
+				kill(pid, SIGKILL);
+				do {
+					r = waitpid(pid, &status, 0);
+				} while (r < 0 && errno == EINTR);
+				goto reaped;
+			}
+			g_usleep(50 * 1000);
+		}
+	}
 
 reaped:
 	if (r > 0) {
@@ -1175,7 +1190,7 @@ reaped:
 				g_warning("recording: ffmpeg exited with %d",
 				          ec);
 		} else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) {
-			/* The SIGINT do_stop sent: the ordinary way it ends. */
+			/* Told to, past the grace: still an orderly end. */
 			g_debug("recording: ffmpeg stopped by SIGINT");
 		} else if (WIFSIGNALED(status)) {
 			g_warning("recording: ffmpeg killed by signal %d",

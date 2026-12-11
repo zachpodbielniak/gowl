@@ -1563,8 +1563,13 @@ failed write (ffmpeg exited) ends the recording on the next frame, with
 =recording-error=, a toast and a log line; so does the recorded window
 closing in window mode (the window is held through a weak pointer and
 =client-removed=).  A recording that ends by itself has no caller to
-wait for ffmpeg, so it is reaped on the event loop (SIGTERM at half a
-second, SIGKILL at one).  ffmpeg's stderr goes to
+wait for ffmpeg, so it is reaped on the event loop.  A stop sends
+ffmpeg no signal: the writer thread hands it every frame still queued,
+then closes its input, and ffmpeg finishes on that end of input.  Only
+one still running ten seconds after the stop is sent SIGINT, then
+SIGTERM at twelve and SIGKILL at thirteen -- by the reaper, or by the
+blocking =finalize()=.  The stop used to SIGINT at once, and the queued
+tail of a recording whose encoder was behind was lost.  ffmpeg's stderr goes to
 =$XDG_STATE_HOME/gowl/recording.log= (else =$XDG_RUNTIME_DIR/gowl/=),
 opened =O_NOFOLLOW|O_CLOEXEC=; it used to be =/tmp/gowl-recording.log=,
 which a symlink in the shared =/tmp= could aim at any of your files.

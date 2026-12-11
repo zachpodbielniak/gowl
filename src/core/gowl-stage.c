@@ -885,10 +885,7 @@ gowl_compositor_stage_client(
 
 	if (client->isfullscreen)
 		gowl_compositor_set_client_fullscreen(self, client, FALSE);
-	if (client == self->grabbed_client) {
-		self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
-		self->grabbed_client = NULL;
-	}
+	gowl_compositor_abandon_interactive(self, client);
 	if (client == self->confine_client)
 		gowl_compositor_release_pointer_confine(self, "staged");
 

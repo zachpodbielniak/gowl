@@ -161,6 +161,10 @@ void gowl_tablet_finish (GowlCompositor *self);
  */
 gboolean gowl_tablet_has_devices (GowlCompositor *self);
 
+gpointer gowl_tablet_tool_for_grab (GowlCompositor     *self,
+                                    struct wlr_surface *root,
+                                    guint32             serial);
+
 G_END_DECLS
 
 #endif /* GOWL_TABLET_H */

@@ -131,6 +131,10 @@ tablet_tip_release(GowlTabletTool *tool, guint32 time_msec)
 	switch (tool->tip_route) {
 	case GOWL_TABLET_ROUTE_TABLET:
 		wlr_tablet_v2_tablet_tool_notify_up(tool->tool_v2);
+		/* A move or resize the window started on this stroke ends
+		 * with it, as a mouse's ends with its button. */
+		gowl_compositor_end_tool_grab(tool->compositor, tool,
+		                              time_msec);
 		break;
 	case GOWL_TABLET_ROUTE_POINTER:
 		gowl_compositor_handle_pointer_button(
@@ -245,6 +249,17 @@ on_tablet_axis(struct wl_listener *listener, void *data)
 			self, &tablet->wlr_tablet->base,
 			(ev->updated_axes & WLR_TABLET_TOOL_AXIS_X) ? ev->x : NAN,
 			(ev->updated_axes & WLR_TABLET_TOOL_AXIS_Y) ? ev->y : NAN);
+	}
+
+	/* A window being moved or resized on this pen's stroke follows
+	 * the pen: the compositor's motion path drives the grab.  The
+	 * stroke's tool events would only tell the window about a drag it
+	 * already handed over. */
+	if (self->grab_tool == (gpointer)tool
+	    && (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	        || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)) {
+		gowl_compositor_motionnotify(self, ev->time_msec);
+		return;
 	}
 
 	surface = tablet_surface_under(self, &sx, &sy);
@@ -455,11 +470,52 @@ on_tool_destroy(struct wl_listener *listener, void *data)
 	GowlTabletTool *tool = wl_container_of(listener, tool, destroy);
 
 	(void)data;
+	gowl_compositor_end_tool_grab(tool->compositor, tool, 0);
 	wl_list_remove(&tool->destroy.link);
 	wl_list_remove(&tool->link);
 	if (tool->wlr_tool != NULL)
 		tool->wlr_tool->data = NULL;
 	g_free(tool);
+}
+
+/**
+ * gowl_tablet_tool_for_grab:
+ * @self: the compositor
+ * @root: (nullable): the root surface of the window asking to be moved
+ * @serial: the serial its move or resize request names
+ *
+ * The pen whose stroke a window's xdg_toplevel.move / .resize answers:
+ * its tip is down, as a tablet stroke (a tablet-aware window was given
+ * a tool down, not a click), on @root's surface tree, and @serial is
+ * that down's serial.  A tablet-aware toolkit (GTK 4 on a pen) starts a
+ * title-bar drag with the tool's serial, which the pointer check in
+ * client_may_start_grab() rightly refused -- so a pen could not move
+ * such a window by its title bar.
+ *
+ * Returns: (transfer none) (nullable): the tool (a #GowlTabletTool),
+ *   or %NULL when no pen's stroke matches
+ */
+gpointer
+gowl_tablet_tool_for_grab(
+	GowlCompositor     *self,
+	struct wlr_surface *root,
+	guint32             serial
+){
+	GowlTabletTool *tool;
+
+	if (self == NULL || root == NULL || self->tablet_tools.next == NULL)
+		return NULL;
+	wl_list_for_each(tool, &self->tablet_tools, link) {
+		struct wlr_tablet_v2_tablet_tool *t = tool->tool_v2;
+
+		if (tool->tip_route != GOWL_TABLET_ROUTE_TABLET || t == NULL
+		    || !t->is_down || t->down_serial != serial
+		    || t->focused_surface == NULL)
+			continue;
+		if (wlr_surface_get_root_surface(t->focused_surface) == root)
+			return tool;
+	}
+	return NULL;
 }
 
 static void

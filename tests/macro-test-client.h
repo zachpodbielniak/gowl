@@ -569,6 +569,10 @@ client_thread(gpointer data)
 
 /* ── The rig ────────────────────────────────────────────────────── */
 
+/* Optional: called with the loaded modules before they are activated,
+ * to configure them (a setting read at activation must be in by then). */
+G_GNUC_UNUSED static void (*rig_before_activate)(GowlModuleManager *modules);
+
 /* Optional buffer sizes, set by a test before rig_up(); 0 for the
  * default SURFACE_W x SURFACE_H. */
 G_GNUC_UNUSED static gint rig_window_size[N_WINDOWS][2];
@@ -652,6 +656,8 @@ rig_up(
 			return FALSE;
 		}
 	}
+	if (rig_before_activate != NULL)
+		rig_before_activate(r->modules);
 	gowl_module_manager_activate_all(r->modules);
 	r->compositor = gowl_compositor_new();
 	gowl_compositor_set_config(r->compositor, r->config);

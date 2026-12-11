@@ -147,6 +147,7 @@ struct _GowlModuleFloatdesk {
 	gulong title_id;
 	gulong minimized_id;
 	gulong monitor_removed_id;
+	gulong interactive_ended_id;
 };
 
 /* --- gowl-module-floatdesk.c ------------------------------------- */
@@ -187,8 +188,10 @@ void     floatdesk_titlebar_drop_all  (GowlModuleFloatdesk *self);
 gboolean floatdesk_titlebar_button    (GowlModuleFloatdesk *self,
                                        guint                button,
                                        gboolean             pressed);
-void     floatdesk_titlebar_release   (GowlModuleFloatdesk *self,
-                                       guint                button);
+void     floatdesk_titlebar_dropped   (GowlModuleFloatdesk *self,
+                                       GowlClient          *c,
+                                       gdouble              x,
+                                       gdouble              y);
 
 /* --- gowl-floatdesk-dock.c --------------------------------------- */
 

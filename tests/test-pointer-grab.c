@@ -50,6 +50,9 @@
 #include "gowl.h"
 #include "core/gowl-core-private.h"
 #include "core/gowl-tablet.h"
+#include "core/gowl-input-capture.h"
+#include "boxed/gowl-input-barrier.h"
+#include "boxed/gowl-input-zone.h"
 #include "interfaces/gowl-mouse-handler.h"
 #include "module/gowl-module-manager.h"
 
@@ -68,6 +71,9 @@ struct _TestMouse {
 	gint       buttons;
 	gint       axes;
 	gboolean   eat_release;
+	/* Set by a test: the releases offered while a move was running. */
+	GowlCompositor *comp;
+	gint       releases_in_move;
 };
 
 static void test_mouse_iface_init(GowlMouseHandlerInterface *iface);
@@ -84,6 +90,9 @@ test_mouse_button(GowlMouseHandler *h, guint button, guint state,
 	(void)button;
 	(void)modifiers;
 	self->buttons++;
+	if (state == 0 && self->comp != NULL
+	    && self->comp->cursor_mode == GOWL_CURSOR_MODE_MOVE)
+		self->releases_in_move++;
 	if (state == 0 && self->eat_release) {
 		self->eat_release = FALSE;
 		return TRUE;
@@ -181,6 +190,20 @@ typedef struct {
 	gboolean want_move;      /* send xdg_toplevel.move ... */
 	guint32  move_serial;    /* ... with this serial */
 	gboolean want_drag;      /* start a drag with press_serial */
+	gboolean want_popup;     /* open a grabbing popup on press_serial */
+	guint32  tool_down_serial;  /* serial of the newest pen tool down */
+	gint     tool_downs;
+	gint     popup_enters;   /* pointer events on the popup */
+	gint     popup_motions;
+	gint     popup_releases;
+	gint     parent_releases;
+
+	/* The popup; client thread only, but read by the test after the
+	 * thread has made it. */
+	struct wl_surface   *psurf;
+	struct xdg_surface  *pxdg;
+	struct xdg_popup    *popup;
+	struct wl_surface   *pointer_on;   /* surface the pointer is in */
 
 	/* Client thread only. */
 	gint     want_w, want_h;
@@ -271,25 +294,44 @@ static const struct xdg_wm_base_listener wm_base_listener = {
 	.ping = on_ping,
 };
 
-/* The pointer: only the buttons matter here. */
+/* The pointer: the buttons, and which surface (window or popup) the
+ * pointer is in. */
 static void
 p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf,
         wl_fixed_t x, wl_fixed_t y)
 {
-	(void)d; (void)p; (void)s; (void)sf; (void)x; (void)y;
+	Client *c = d;
+
+	(void)p; (void)s; (void)x; (void)y;
+	g_mutex_lock(&c->lock);
+	c->pointer_on = sf;
+	if (sf != NULL && sf == c->psurf)
+		c->popup_enters++;
+	g_mutex_unlock(&c->lock);
 }
 
 static void
 p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf)
 {
-	(void)d; (void)p; (void)s; (void)sf;
+	Client *c = d;
+
+	(void)p; (void)s; (void)sf;
+	g_mutex_lock(&c->lock);
+	c->pointer_on = NULL;
+	g_mutex_unlock(&c->lock);
 }
 
 static void
 p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x,
          wl_fixed_t y)
 {
-	(void)d; (void)p; (void)t; (void)x; (void)y;
+	Client *c = d;
+
+	(void)p; (void)t; (void)x; (void)y;
+	g_mutex_lock(&c->lock);
+	if (c->pointer_on != NULL && c->pointer_on == c->psurf)
+		c->popup_motions++;
+	g_mutex_unlock(&c->lock);
 }
 
 static void
@@ -305,6 +347,10 @@ p_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
 		c->presses++;
 	} else {
 		c->releases++;
+		if (c->pointer_on != NULL && c->pointer_on == c->psurf)
+			c->popup_releases++;
+		else if (c->pointer_on != NULL && c->pointer_on == c->surface)
+			c->parent_releases++;
 	}
 	g_mutex_unlock(&c->lock);
 }
@@ -389,6 +435,140 @@ static const struct wl_data_source_listener source_listener = {
 	.target = src_target, .send = src_send, .cancelled = src_cancelled,
 };
 
+/* A pen, the tablet-v2 way: only its down serial is read. */
+static void tool_type(void *d, struct zwp_tablet_tool_v2 *t, uint32_t a)
+{ (void)d; (void)t; (void)a; }
+static void tool_hw_serial(void *d, struct zwp_tablet_tool_v2 *t,
+                           uint32_t a, uint32_t b)
+{ (void)d; (void)t; (void)a; (void)b; }
+static void tool_hw_id(void *d, struct zwp_tablet_tool_v2 *t, uint32_t a,
+                       uint32_t b)
+{ (void)d; (void)t; (void)a; (void)b; }
+static void tool_capability(void *d, struct zwp_tablet_tool_v2 *t,
+                            uint32_t a)
+{ (void)d; (void)t; (void)a; }
+static void tool_done(void *d, struct zwp_tablet_tool_v2 *t)
+{ (void)d; (void)t; }
+static void tool_removed(void *d, struct zwp_tablet_tool_v2 *t)
+{ (void)d; (void)t; }
+static void tool_prox_in(void *d, struct zwp_tablet_tool_v2 *t, uint32_t s,
+                         struct zwp_tablet_v2 *tb, struct wl_surface *sf)
+{ (void)d; (void)t; (void)s; (void)tb; (void)sf; }
+static void tool_prox_out(void *d, struct zwp_tablet_tool_v2 *t)
+{ (void)d; (void)t; }
+static void
+tool_down(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial)
+{
+	Client *c = d;
+
+	(void)t;
+	g_mutex_lock(&c->lock);
+	c->tool_down_serial = serial;
+	c->tool_downs++;
+	g_mutex_unlock(&c->lock);
+}
+static void tool_up(void *d, struct zwp_tablet_tool_v2 *t)
+{ (void)d; (void)t; }
+static void tool_motion(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t x,
+                        wl_fixed_t y)
+{ (void)d; (void)t; (void)x; (void)y; }
+static void tool_u32(void *d, struct zwp_tablet_tool_v2 *t, uint32_t a)
+{ (void)d; (void)t; (void)a; }
+static void tool_tilt(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t a,
+                      wl_fixed_t b)
+{ (void)d; (void)t; (void)a; (void)b; }
+static void tool_fixed(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t a)
+{ (void)d; (void)t; (void)a; }
+static void tool_slider(void *d, struct zwp_tablet_tool_v2 *t, int32_t a)
+{ (void)d; (void)t; (void)a; }
+static void tool_wheel(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t a,
+                       int32_t b)
+{ (void)d; (void)t; (void)a; (void)b; }
+static void tool_button(void *d, struct zwp_tablet_tool_v2 *t, uint32_t s,
+                        uint32_t b, uint32_t st)
+{ (void)d; (void)t; (void)s; (void)b; (void)st; }
+
+static const struct zwp_tablet_tool_v2_listener tool_listener = {
+	.type = tool_type, .hardware_serial = tool_hw_serial,
+	.hardware_id_wacom = tool_hw_id, .capability = tool_capability,
+	.done = tool_done, .removed = tool_removed,
+	.proximity_in = tool_prox_in, .proximity_out = tool_prox_out,
+	.down = tool_down, .up = tool_up, .motion = tool_motion,
+	.pressure = tool_u32, .distance = tool_u32, .tilt = tool_tilt,
+	.rotation = tool_fixed, .slider = tool_slider, .wheel = tool_wheel,
+	.button = tool_button, .frame = tool_u32,
+};
+
+static void
+tseat_tablet(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_v2 *t)
+{ (void)d; (void)s; (void)t; }
+static void
+tseat_tool(void *d, struct zwp_tablet_seat_v2 *s,
+           struct zwp_tablet_tool_v2 *t)
+{
+	(void)s;
+	zwp_tablet_tool_v2_add_listener(t, &tool_listener, d);
+}
+static void
+tseat_pad(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_pad_v2 *p)
+{ (void)d; (void)s; (void)p; }
+static const struct zwp_tablet_seat_v2_listener tablet_seat_listener = {
+	.tablet_added = tseat_tablet, .tool_added = tseat_tool,
+	.pad_added = tseat_pad,
+};
+
+/* The popup: a 150x150 menu, drawn when configured. */
+static void
+popup_configure(void *d, struct xdg_popup *x, int32_t a, int32_t b,
+                int32_t w, int32_t h)
+{ (void)d; (void)x; (void)a; (void)b; (void)w; (void)h; }
+static void
+popup_done(void *d, struct xdg_popup *x)
+{ (void)d; (void)x; }
+static void
+popup_repositioned(void *d, struct xdg_popup *x, uint32_t t)
+{ (void)d; (void)x; (void)t; }
+static const struct xdg_popup_listener popup_listener = {
+	.configure = popup_configure, .popup_done = popup_done,
+	.repositioned = popup_repositioned,
+};
+
+static void
+popup_surface_configure(void *d, struct xdg_surface *s, uint32_t serial)
+{
+	Client *c = d;
+
+	xdg_surface_ack_configure(s, serial);
+	wl_surface_attach(c->psurf, make_buffer(c, 150, 150), 0, 0);
+	wl_surface_damage_buffer(c->psurf, 0, 0, INT32_MAX, INT32_MAX);
+	wl_surface_commit(c->psurf);
+}
+static const struct xdg_surface_listener popup_surface_listener = {
+	.configure = popup_surface_configure,
+};
+
+/* A menu opened on a press: below and right of (150,150) in the
+ * window, grabbing the pointer with that press's serial. */
+static void
+open_popup(Client *c, guint32 serial)
+{
+	struct xdg_positioner *pos;
+
+	c->psurf = wl_compositor_create_surface(c->compositor);
+	c->pxdg = xdg_wm_base_get_xdg_surface(c->wm_base, c->psurf);
+	xdg_surface_add_listener(c->pxdg, &popup_surface_listener, c);
+	pos = xdg_wm_base_create_positioner(c->wm_base);
+	xdg_positioner_set_size(pos, 150, 150);
+	xdg_positioner_set_anchor_rect(pos, 150, 150, 1, 1);
+	xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+	xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	c->popup = xdg_surface_get_popup(c->pxdg, c->xdg_surface, pos);
+	xdg_popup_add_listener(c->popup, &popup_listener, c);
+	xdg_popup_grab(c->popup, c->seat, serial);
+	xdg_positioner_destroy(pos);
+	wl_surface_commit(c->psurf);
+}
+
 static gpointer
 client_thread(gpointer data)
 {
@@ -411,9 +591,12 @@ client_thread(gpointer data)
 	/* A tablet seat is what makes this client's surfaces accept
 	 * tablet-v2 (wlr_surface_accepts_tablet_v2()); nothing it is sent
 	 * there is read. */
-	if (c->tablet_mgr != NULL)
+	if (c->tablet_mgr != NULL) {
 		c->tablet_seat = zwp_tablet_manager_v2_get_tablet_seat(
 			c->tablet_mgr, c->seat);
+		zwp_tablet_seat_v2_add_listener(c->tablet_seat,
+		                                &tablet_seat_listener, c);
+	}
 	c->pointer = wl_seat_get_pointer(c->seat);
 	wl_pointer_add_listener(c->pointer, &pointer_listener, c);
 	c->data_device = wl_data_device_manager_get_data_device(c->ddm,
@@ -428,17 +611,22 @@ client_thread(gpointer data)
 	wl_surface_commit(c->surface);
 
 	while (!g_atomic_int_get(&c->stop)) {
-		gboolean move, drag;
+		gboolean move, drag, popup;
 		guint32  move_serial, press_serial;
 
 		g_mutex_lock(&c->lock);
 		move = c->want_move;
 		move_serial = c->move_serial;
 		drag = c->want_drag;
+		popup = c->want_popup;
 		press_serial = c->press_serial;
 		c->want_move = FALSE;
 		c->want_drag = FALSE;
+		c->want_popup = FALSE;
 		g_mutex_unlock(&c->lock);
+
+		if (popup)
+			open_popup(c, press_serial);
 
 		if (move)
 			xdg_toplevel_move(c->toplevel, c->seat, move_serial);
@@ -820,6 +1008,136 @@ test_client_move_needs_its_press(void)
  * during a drag, so after the drop the pointer focus has to be given to
  * B; it used to stay on A until the pointer moved again.
  */
+/*
+ * A KVM barrier crossed mid-drag (InputCapture activating while a
+ * button is down): the press is let go of here.  The implicit grab
+ * stayed up and the release went to the other machine, so on the way
+ * back the pointer was pinned to the window the press went to and the
+ * seat held the button.  Now the window is sent its release, the mode
+ * is NORMAL and nothing is held; after the capture ends, the pointer
+ * enters what is under it.
+ */
+static void
+test_barrier_mid_drag_lets_go(void)
+{
+	Rig r;
+	g_autoptr(GowlInputCapture) cap = gowl_input_capture_new();
+	struct wlr_box box;
+	GList *zones = NULL, *bars = NULL;
+
+	RIG_OR_SKIP(&r, FALSE);
+	wlr_output_layout_get_box(r.compositor->output_layout, NULL, &box);
+	zones = g_list_append(zones, gowl_input_zone_new(box.width, box.height,
+	                                                 box.x, box.y, "X"));
+	gowl_input_capture_set_zones(cap, zones);
+	g_list_free_full(zones, (GDestroyNotify)gowl_input_zone_free);
+	bars = g_list_append(bars, gowl_input_barrier_new(1, box.x, box.y,
+	                     box.x, box.y + box.height));
+	g_assert_true(gowl_input_capture_set_barriers(cap, bars, NULL, NULL));
+	g_list_free_full(bars, (GDestroyNotify)gowl_input_barrier_free);
+	gowl_input_capture_enable(cap);
+	gowl_compositor_set_input_capture(r.compositor, cap);
+
+	/* Press in A and drag over B: the implicit grab holds it in A. */
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 30);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_PRESSED);
+
+	/* The pointer goes through the barrier. */
+	g_assert_true(gowl_input_capture_check_crossing(cap, box.x + 5, 200,
+	                                                box.x - 5, 200));
+	pump(&r, 30);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+	g_assert_cmpuint(r.compositor->held_count, ==, 0);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 1);
+
+	/* The release happens on the other machine; then it comes back. */
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	gowl_input_capture_deactivate(cap);
+	gowl_compositor_inject_pointer_warp(r.compositor, 700, 200);
+	pump(&r, 30);
+	g_assert_true(ptr_focus(&r) == gowl_client_get_wlr_surface(r.b));
+
+	gowl_compositor_set_input_capture(r.compositor, NULL);
+	rig_down(&r);
+}
+
+/*
+ * The modules hear every button of a move, the last release included,
+ * while the mode is still MOVE: a hotkey or an observer counting
+ * buttons used to miss them, and floatdesk's drop never ran because the
+ * release ended the grab and returned before any module was asked.
+ * What a module answers does not change the grab.
+ */
+static void
+test_modules_hear_the_drag(void)
+{
+	Rig r;
+
+	RIG_OR_SKIP(&r, FALSE);
+	r.mouse->comp = r.compositor;
+	r.mouse->eat_release = TRUE;   /* answered TRUE: must not matter */
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 30);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, r.a));
+	gowl_compositor_inject_pointer_warp(r.compositor, 300, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	pump(&r, 30);
+	g_assert_cmpint(r.mouse->releases_in_move, ==, 1);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+	g_assert_null(r.compositor->grabbed_client);
+	r.mouse->comp = NULL;
+	rig_down(&r);
+}
+
+/*
+ * Press on a window, a menu opens on the press with a popup grab, drag
+ * into the menu, let go on it.  The implicit grab pinned the pointer to
+ * the window while the button was down, so the menu saw no hover, and
+ * the release went to the window at window coordinates -- the menu item
+ * under the pointer was never chosen.  Under a popup grab the pointer
+ * follows the hit test (within the client, as wlroots' grab enforces),
+ * and the release goes to the menu: wlroots forgot the press when the
+ * pointer entered the menu, so the compositor sends it there itself.
+ */
+static void
+test_popup_press_drag_release(void)
+{
+	Rig r;
+
+	RIG_OR_SKIP(&r, FALSE);
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 50);
+	g_mutex_lock(&r.ca.lock);
+	r.ca.want_popup = TRUE;
+	g_mutex_unlock(&r.ca.lock);
+	pump(&r, 200);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 300, 300);
+	pump(&r, 50);
+	gowl_compositor_inject_pointer_warp(r.compositor, 320, 320);
+	pump(&r, 50);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.popup_enters), >=, 1);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.popup_motions), >=, 1);
+
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	pump(&r, 80);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.popup_releases), ==, 1);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.parent_releases), ==, 0);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+	g_assert_cmpuint(r.compositor->held_count, ==, 0);
+	rig_down(&r);
+}
+
 static void
 test_drop_enters_the_target(void)
 {
@@ -1095,6 +1413,55 @@ test_pen_ink_stays_ink(void)
 	rig_down(&r);
 }
 
+/*
+ * A tablet-aware window moved by its title bar with a pen: the toolkit
+ * asks with the pen's tool-down serial, not a pointer press's.
+ * client_may_start_grab() only knew pointer serials, so the pen could
+ * not move such a window at all.  Now the grab is the pen's: its motion
+ * moves the window and its tip coming up ends the move.
+ */
+static void
+test_pen_moves_a_tablet_window(void)
+{
+	Rig r;
+	Pen pen;
+	struct wlr_box before;
+	guint32 serial;
+	gint i;
+
+	RIG_OR_SKIP(&r, FALSE);
+	pen_up(&r, &pen);
+
+	pen_move(&r, &pen, 700, 200);
+	pen_tip(&r, &pen, TRUE);
+	g_assert_cmpint(client_count(&r.cb, &r.cb.tool_downs), ==, 1);
+	g_mutex_lock(&r.cb.lock);
+	serial = r.cb.tool_down_serial;
+	r.cb.move_serial = serial;
+	r.cb.want_move = TRUE;
+	g_mutex_unlock(&r.cb.lock);
+	for (i = 0; i < 100 && r.compositor->grabbed_client != r.b; i++)
+		pump(&r, 5);
+	g_assert_true(r.compositor->grabbed_client == r.b);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_MOVE);
+	before = r.b->geom;
+
+	pen_move(&r, &pen, 760, 260);
+	g_assert_cmpint(r.b->geom.x, ==, before.x + 60);
+	g_assert_cmpint(r.b->geom.y, ==, before.y + 60);
+
+	pen_tip(&r, &pen, FALSE);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+	g_assert_null(r.compositor->grabbed_client);
+	g_assert_null(r.compositor->grab_tool);
+	/* Lifted, the pen moves nothing. */
+	pen_move(&r, &pen, 800, 300);
+	g_assert_cmpint(r.b->geom.x, ==, before.x + 60);
+
+	pen_down(&r, &pen);
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1109,6 +1476,12 @@ main(int argc, char *argv[])
 	                test_confine_holds_while_pressed);
 	g_test_add_func("/pointer-grab/client-move-needs-its-press",
 	                test_client_move_needs_its_press);
+	g_test_add_func("/pointer-grab/barrier-mid-drag-lets-go",
+	                test_barrier_mid_drag_lets_go);
+	g_test_add_func("/pointer-grab/modules-hear-the-drag",
+	                test_modules_hear_the_drag);
+	g_test_add_func("/pointer-grab/popup-press-drag-release",
+	                test_popup_press_drag_release);
 	g_test_add_func("/pointer-grab/drop-enters-the-target",
 	                test_drop_enters_the_target);
 	g_test_add_func("/pointer-grab/module-release-reaches-the-window",
@@ -1119,6 +1492,8 @@ main(int argc, char *argv[])
 	                test_lock_ends_a_move);
 	g_test_add_func("/pointer-grab/pen-release-follows-its-press",
 	                test_pen_release_follows_its_press);
+	g_test_add_func("/pointer-grab/pen-moves-a-tablet-window",
+	                test_pen_moves_a_tablet_window);
 	g_test_add_func("/pointer-grab/pen-ink-stays-ink",
 	                test_pen_ink_stays_ink);
 

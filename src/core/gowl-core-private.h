@@ -636,6 +636,10 @@ struct _GowlCompositor {
 	/* cursor grab state (for interactive move/resize) */
 	gint      cursor_mode;    /* GowlCursorMode */
 	GowlClient *grabbed_client;
+	/* The pen (a GowlTabletTool) whose stroke started the running move
+	 * or resize, or NULL for a pointer's.  Its tip coming up ends the
+	 * grab (gowl_compositor_end_tool_grab()); its motion drives it. */
+	gpointer    grab_tool;
 	gdouble   grab_x, grab_y;
 	struct wlr_box grab_geobox;
 	guint32   resize_edges;
@@ -1560,6 +1564,15 @@ void     gowl_compositor_remap_handle_motion(GowlCompositor *self, gdouble dx,
 void     gowl_compositor_remap_handle_axis  (GowlCompositor *self, gboolean horizontal,
                                              gdouble delta, gint32 value120,
                                              guint32 time_msec);
+
+/* The move/resize a pen started ends with its stroke */
+void     gowl_compositor_end_tool_grab     (GowlCompositor *self,
+                                            gpointer        tool,
+                                            guint32         time_msec);
+
+/* A move/resize of @c dropped, not ended (see the definition) */
+void     gowl_compositor_abandon_interactive(GowlCompositor *self,
+                                             GowlClient     *c);
 
 /* Output on/off with the layout bookkeeping the lid does */
 gboolean gowl_compositor_set_output_enabled(GowlCompositor *self,

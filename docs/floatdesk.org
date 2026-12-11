@@ -204,6 +204,8 @@ A floating window on a floating desktop gets a title bar across the top of its f
 | drop at the top edge     | maximize                                                 |
 | a border, or 6 px outside it | resize from that edge or corner                      |
 
+The drop is decided from the compositor's =interactive-ended= signal, not from the button release.  The compositor ends a move on the last release before any module is offered it -- the grab owns the pointer until every button is up -- so the release handler this used to run from found no grab, and nothing snapped (=tests/test-floatdesk-drag.c= drags a real window to the edges).  An abandoned grab (the window minimized or unmapped mid-drag) and a drop forced by the lock snap nothing.
+
 Snapping remembers the size the window had before, the first time only: snapping left, then right, then maximizing and restoring comes back to the original.  Moving a snapped window by hand drops the memory --- the size it has is now its own.
 
 *** The bar is part of the frame
@@ -385,6 +387,7 @@ The module needed, and the core now offers to any module:
 | =GowlCompositor::pre-arrange= (monitor)        | start of every arrange, before visibility and the layout    |
 | =GowlCompositor::arranged= (monitor)           | end of every arrange                                        |
 | =GowlCompositor::client-minimized= (client, bool) | minimized / restored                                     |
+| =GowlCompositor::interactive-ended= (client, mode, x, y, cancelled) | a move or resize ended: where, and whether it was let go of or abandoned |
 | =gowl_compositor_float_in_place()=             | change floating state and layer without arranging           |
 | =gowl_compositor_minimize_client()=, =_unminimize_client()= | the hidden workspace                           |
 | =gowl_compositor_begin_move()=, =_begin_resize()= | start the pointer grabs Super+Button1/3 start            |

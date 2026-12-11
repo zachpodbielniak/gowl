@@ -1010,29 +1010,36 @@ monitor_at(
 	return NULL;
 }
 
+/*
+ * floatdesk_titlebar_dropped:
+ * @self: the module
+ * @c: the window a move grab just dropped
+ * @x: where the cursor let go, layout coordinates
+ * @y: where the cursor let go, layout coordinates
+ *
+ * Called from the compositor's ::interactive-ended for a move that was
+ * let go of (not abandoned).  It used to run from the button release,
+ * reading the grab off the compositor; the compositor now ends the
+ * grab on that release before any module is offered it, so the release
+ * found no grab and an edge snap or a corner maximize never happened.
+ */
 void
-floatdesk_titlebar_release(
+floatdesk_titlebar_dropped(
 	GowlModuleFloatdesk *self,
-	guint                button
+	GowlClient          *c,
+	gdouble              x,
+	gdouble              y
 ){
-	GowlCompositor   *comp = self->compositor;
-	GowlClient       *c;
 	GowlMonitor      *m;
 	GowlFloatdeskSnap kind;
 
-	(void)button;
-	if (comp->cursor_mode != GOWL_CURSOR_MODE_MOVE
-	    || comp->grabbed_client == NULL)
-		return;
-	c = comp->grabbed_client;
-	if (!floatdesk_client_on_floating(self, c))
+	if (c == NULL || !floatdesk_client_on_floating(self, c))
 		return;
 
-	m = monitor_at(self, comp->wlr_cursor->x, comp->wlr_cursor->y);
+	m = monitor_at(self, x, y);
 	kind = m != NULL
 		? gowl_floatdesk_snap_at(m->m.x, m->m.y, m->m.width, m->m.height,
-		                         comp->wlr_cursor->x, comp->wlr_cursor->y,
-		                         self->snap_threshold)
+		                         x, y, self->snap_threshold)
 		: GOWL_FLOATDESK_SNAP_NONE;
 	if (kind == GOWL_FLOATDESK_SNAP_NONE) {
 		/* Moved by hand: whatever size it has now is its own. */
@@ -1044,5 +1051,6 @@ floatdesk_titlebar_release(
 	self->snap_monitor = m;
 	if (self->snap_idle == NULL)
 		self->snap_idle = wl_event_loop_add_idle(
-			gowl_compositor_get_event_loop(comp), snap_idle_cb, self);
+			gowl_compositor_get_event_loop(self->compositor),
+			snap_idle_cb, self);
 }

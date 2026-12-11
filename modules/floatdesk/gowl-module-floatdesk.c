@@ -1538,6 +1538,33 @@ floatdesk_ipc_init(GowlIpcHandlerInterface *iface)
 /* Pointer and keys                                                  */
 /* ================================================================ */
 
+/*
+ * on_interactive_ended:
+ *
+ * A move or resize ended.  A move that was let go of (not abandoned)
+ * over an edge or a corner of a floating desktop snaps or maximizes
+ * there (floatdesk_titlebar_dropped()).
+ */
+static void
+on_interactive_ended(
+	GowlCompositor *comp,
+	GowlClient     *client,
+	gint            mode,
+	gdouble         x,
+	gdouble         y,
+	gboolean        cancelled,
+	gpointer        data
+){
+	GowlModuleFloatdesk *self = GOWL_MODULE_FLOATDESK(data);
+
+	/* Not a drop the lock forced: the window stays where it was let
+	 * go, and the edge it happened to be near means nothing. */
+	if (cancelled || mode != GOWL_CURSOR_MODE_MOVE || client == NULL
+	    || !floatdesk_active(self) || comp->locked)
+		return;
+	floatdesk_titlebar_dropped(self, client, x, y);
+}
+
 static gboolean
 floatdesk_handle_button(
 	GowlMouseHandler *handler,
@@ -1554,10 +1581,11 @@ floatdesk_handle_button(
 	 * first. */
 	if (floatdesk_dock_button(self, button, state != 0))
 		return TRUE;
-	if (state == 0) {
-		floatdesk_titlebar_release(self, button);
+	/* A release is not ours to act on: a move this module started
+	 * ends in the compositor, which says how through
+	 * ::interactive-ended (on_interactive_ended()). */
+	if (state == 0)
 		return FALSE;
-	}
 	return floatdesk_titlebar_button(self, button, TRUE);
 }
 
@@ -1942,6 +1970,9 @@ detach(
 		g_signal_handler_disconnect(comp, self->minimized_id);
 	if (self->monitor_removed_id != 0)
 		g_signal_handler_disconnect(comp, self->monitor_removed_id);
+	if (self->interactive_ended_id != 0)
+		g_signal_handler_disconnect(comp, self->interactive_ended_id);
+	self->interactive_ended_id = 0;
 	self->pre_arrange_id = self->arranged_id = self->pre_map_id = 0;
 	self->added_id = self->removed_id = self->focus_id = 0;
 	self->title_id = self->minimized_id = self->monitor_removed_id = 0;
@@ -2026,6 +2057,8 @@ floatdesk_on_startup(
 		G_CALLBACK(on_client_minimized), self);
 	self->monitor_removed_id = g_signal_connect(comp, "monitor-removed",
 		G_CALLBACK(on_monitor_removed), self);
+	self->interactive_ended_id = g_signal_connect(comp,
+		"interactive-ended", G_CALLBACK(on_interactive_ended), self);
 
 	/* Restore the saved modes onto every output now, not at the next
 	 * key press. */

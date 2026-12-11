@@ -957,6 +957,12 @@ security-context-v1-protocol.c:
 $(OBJDIR)/tests/security-context-v1-protocol.o: security-context-v1-protocol.c security-context-v1-client-protocol.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+# test-floatdesk-drag: a real client dragged on a floating desktop with
+# the real floatdesk.so.
+$(OUTDIR)/test-floatdesk-drag: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/floatdesk.so
+$(OBJDIR)/tests/test-floatdesk-drag.o: xdg-shell-client-protocol.h tests/macro-test-client.h
+$(OUTDIR)/test-floatdesk-drag: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-floatdesk-drag.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client) -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 # test-recording-window: a WINDOW recording whose window closes, with
 # the real recording.so and the macro rig's client.
 $(OUTDIR)/test-recording-window: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/recording.so

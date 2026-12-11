@@ -433,6 +433,52 @@ test_sandboxed_client_sees_no_privileged_global(void)
 	rig_down(&r);
 }
 
+/*
+ * `security-context: allow:' hands named privileged globals back to one
+ * sandboxed application, by its app_id: the test's sandbox says it is
+ * org.gowl.Test, and gets the virtual keyboard back -- the one Flatpak
+ * Fcitx 5 needs -- and nothing else.  Another app_id gets nothing.
+ */
+static void
+test_allow_list_hands_back_named_globals(void)
+{
+	static const gchar *const vk[] = {
+		"zwp_virtual_keyboard_manager_v1", NULL
+	};
+	static const gchar *const other[] = {
+		"zwlr_screencopy_manager_v1", NULL
+	};
+	Rig r;
+	Job job;
+
+	if (!rig_up(&r)) {
+		g_test_skip("no headless compositor here");
+		rig_down(&r);
+		return;
+	}
+	gowl_config_set_security_context_allow(r.config, "org.gowl.Test", vk);
+	gowl_config_set_security_context_allow(r.config, "org.gowl.Other",
+	                                       other);
+	memset(&job, 0, sizeof job);
+	registry_init(&job.plain);
+	registry_init(&job.inside);
+	job.sandboxed = TRUE;
+	run_client(&r, &job);
+
+	g_assert_true(g_hash_table_contains(job.plain.names,
+		"zwp_virtual_keyboard_manager_v1"));
+	g_assert_true(g_hash_table_contains(job.inside.names,
+		"zwp_virtual_keyboard_manager_v1"));
+	g_assert_false(g_hash_table_contains(job.inside.names,
+		"zwlr_screencopy_manager_v1"));
+	g_assert_false(g_hash_table_contains(job.inside.names,
+		"zgowl_input_capture_manager_v1"));
+
+	registry_clear(&job.plain);
+	registry_clear(&job.inside);
+	rig_down(&r);
+}
+
 /* The list itself: the names the policy is documented to hide. */
 static void
 test_privileged_list(void)
@@ -459,6 +505,8 @@ main(int argc, char *argv[])
 	                test_plain_client_sees_everything);
 	g_test_add_func("/security-context/sandboxed-sees-no-privileged",
 	                test_sandboxed_client_sees_no_privileged_global);
+	g_test_add_func("/security-context/allow-list",
+	                test_allow_list_hands_back_named_globals);
 
 	return g_test_run();
 }

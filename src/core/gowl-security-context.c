@@ -146,6 +146,41 @@ gowl_security_context_client_is_sandboxed(
 }
 
 /*
+ * client_is_allowed:
+ * @self: the compositor
+ * @client: a sandboxed client
+ * @interface_name: a privileged global's interface
+ *
+ * Whether the config hands this privileged global back to @client's
+ * sandboxed application (`security-context: allow:', by the app_id its
+ * sandbox set on the context).  Keeping every Flatpak from every
+ * privileged global took the input method from Flatpak Fcitx 5, the
+ * clipboard from a Flatpak clipboard manager and screencopy from
+ * Flatpak OBS; this is the way to give one of them its one protocol
+ * back, by name, without opening the rest.  Read from the config at
+ * each bind, so a reload takes effect for the next client.
+ */
+static gboolean
+client_is_allowed(
+	GowlCompositor         *self,
+	const struct wl_client *client,
+	const gchar            *interface_name
+){
+	const struct wlr_security_context_v1_state *state;
+	const gchar * const *allowed;
+
+	if (self->config == NULL || self->security_context_mgr == NULL)
+		return FALSE;
+	state = wlr_security_context_manager_v1_lookup_client(
+		self->security_context_mgr, client);
+	if (state == NULL || state->app_id == NULL)
+		return FALSE;
+	allowed = gowl_config_get_security_context_allow(self->config,
+	                                                 state->app_id);
+	return allowed != NULL && g_strv_contains(allowed, interface_name);
+}
+
+/*
  * The global filter: libwayland asks it before advertising a global to
  * a client and before letting the client bind one.
  */
@@ -156,6 +191,7 @@ global_filter(
 	void                   *data
 ){
 	GowlCompositor *self = data;
+	const gchar    *name;
 
 #ifdef GOWL_HAVE_XWAYLAND
 	/* Only the Xwayland server may bind xwayland_shell_v1; wlroots
@@ -170,8 +206,10 @@ global_filter(
 
 	if (!gowl_security_context_client_is_sandboxed(self, client))
 		return true;
-	return !gowl_security_context_interface_is_privileged(
-		wl_global_get_interface(global)->name);
+	name = wl_global_get_interface(global)->name;
+	if (!gowl_security_context_interface_is_privileged(name))
+		return true;
+	return client_is_allowed(self, client, name);
 }
 
 /**

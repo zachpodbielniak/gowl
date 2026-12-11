@@ -805,6 +805,39 @@ gboolean gowl_config_get_input_recording(GowlConfig *self);
 const gchar *gowl_config_get_input_recording_deny_apps(GowlConfig *self);
 
 /**
+ * gowl_config_set_security_context_allow:
+ * @self: a #GowlConfig
+ * @app_id: a sandboxed application's id, as its sandbox reports it
+ *   in wp_security_context_v1 (a Flatpak's is its application id,
+ *   e.g. "com.obsproject.Studio")
+ * @interfaces: (array zero-terminated=1) (nullable): privileged
+ *   global interface names it may bind after all, e.g.
+ *   "zwlr_screencopy_manager_v1"; %NULL or empty to remove the entry
+ *
+ * The `security-context: allow:' section, one application at a time
+ * -- for a C config, and what the YAML section is read into.  A
+ * sandboxed client is kept from every privileged global (see "Sandboxed
+ * clients" in docs/architecture.org); this hands named ones back to one
+ * application: an input method (Fcitx 5) its zwp_input_method_manager_v2
+ * and virtual keyboard, a clipboard manager its data-control, OBS its
+ * screencopy.  Empty by default.
+ */
+void gowl_config_set_security_context_allow (GowlConfig          *self,
+                                             const gchar         *app_id,
+                                             const gchar * const *interfaces);
+
+/**
+ * gowl_config_get_security_context_allow:
+ * @self: a #GowlConfig
+ * @app_id: (nullable): a sandboxed application's id
+ *
+ * Returns: (transfer none) (array zero-terminated=1) (nullable): the
+ *   privileged interfaces @app_id may bind, or %NULL for none
+ */
+const gchar * const *gowl_config_get_security_context_allow (GowlConfig  *self,
+                                                            const gchar *app_id);
+
+/**
  * gowl_config_get_log_level:
  * @self: a #GowlConfig
  *

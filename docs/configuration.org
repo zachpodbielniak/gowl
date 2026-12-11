@@ -75,6 +75,28 @@ General compositor settings.
 | =input-recording= | bool | =false=       | Allow a recording of real key and pointer input to be started.  See [[file:input-recording.org][Input Recording]] |
 | =input-recording-deny-apps= | string | ="" | Comma-separated globs; recording pauses while the focused window matches one.  *Added* to the built-in list, never replacing it |
 | =force-seat-keyboard= | bool | =false= | Advertise =wl_keyboard= on the seat even when no keyboard exists.  See [[#seat-keyboard][Machines without a keyboard]] |
+| =security-context= | mapping | none | =allow:= hands privileged globals back to a sandboxed application.  See [[#security-context][Sandboxed applications]] |
+
+**** Sandboxed applications
+:PROPERTIES:
+:CUSTOM_ID: security-context
+:END:
+A client a sandbox started (Flatpak, through =wp_security_context_v1=) is kept from the privileged globals: other applications' input, clipboard and pixels, the outputs, the session lock, the window lists (the list is in =docs/architecture.org=, "Sandboxed clients").  Some sandboxed applications need one of them for their whole job.  =security-context: allow:= gives named globals back to one application, keyed by the =app_id= its sandbox reports (a Flatpak's application id):
+
+#+begin_src yaml
+security-context:
+  allow:
+    org.fcitx.Fcitx5:           # an input method in a Flatpak
+      - zwp_input_method_manager_v2
+      - zwp_virtual_keyboard_manager_v1
+    com.github.hluk.copyq:      # a clipboard manager
+      - zwlr_data_control_manager_v1
+      - ext_data_control_manager_v1
+    com.obsproject.Studio:      # wlrobs
+      - zwlr_screencopy_manager_v1
+#+end_src
+
+Empty by default.  Each entry opens exactly the named interfaces to exactly that application and nothing else; a name that is not a privileged global changes nothing and is logged.  From a C config: =gowl_config_set_security_context_allow(config, "com.obsproject.Studio", names)=, with =names= a =NULL=-terminated array.  The =app_id= is what the sandbox says, so it only means something for a sandbox you trust to say it -- Flatpak sets it from the application, not the application from itself.
 
 When =manage_lid= is enabled (the default), gowl turns the laptop's
 built-in panel off while the lid is closed and at least one external

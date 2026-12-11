@@ -26,6 +26,12 @@
 #include "boxed/gowl-broadcast.h"
 #include "boxed/gowl-broadcast-private.h"
 
+/* gowl-security-context.c: whether a global is kept from sandboxed
+ * clients.  Declared here rather than through gowl-core-private.h,
+ * which would drag the wlroots headers into the config parser. */
+gboolean gowl_security_context_interface_is_privileged(
+	const gchar *interface_name);
+
 #include <glib.h>
 #include <glib-object.h>
 #include <string.h>
@@ -1069,6 +1075,8 @@ struct _GowlConfig {
 	gchar   *pointer_confine_escape;
 	gboolean input_recording;
 	gchar   *input_recording_deny_apps;
+	/* security-context: allow: -- app_id -> GStrv of interface names */
+	GHashTable *security_context_allow;
 
 	/* Programs */
 	gchar   *terminal;
@@ -1670,6 +1678,7 @@ gowl_config_finalize(GObject *object)
 	g_free(self->log_level);
 	g_free(self->log_file);
 	g_free(self->input_recording_deny_apps);
+	g_clear_pointer(&self->security_context_allow, g_hash_table_unref);
 	g_free(self->focus_on_activate);
 	g_free(self->pointer_confine_escape);
 	g_free(self->animation_curve);
@@ -2883,7 +2892,7 @@ static const gchar *const top_level_keys[] = {
 	"hdr-encode", "hdr-bpc",
 	"focus-on-activate",
 	"pointer-confine-focus-pin", "pointer-confine-escape",
-	"input-recording", "input-recording-deny-apps",
+	"input-recording", "input-recording-deny-apps", "security-context",
 	"evaluate_gowl_config_with_cmacs", "evaluate-gowl-config-with-cmacs",
 	"evaluate_c_config_with_cmacs", "evaluate-c-config-with-cmacs",
 	"xkb-layout", "xkb-variant", "xkb-model", "xkb-options", "xkb-rules",
@@ -5366,6 +5375,76 @@ gowl_config_apply_mapping(
 			g_object_set(self, "input-recording-deny-apps",
 			             val, NULL);
 	}
+	/*
+	 * security-context:
+	 *   allow:
+	 *     org.fcitx.Fcitx5: [zwp_input_method_manager_v2,
+	 *                        zwp_virtual_keyboard_manager_v1]
+	 *     com.obsproject.Studio: [zwlr_screencopy_manager_v1]
+	 *
+	 * Privileged globals handed back to one sandboxed application, by
+	 * its security-context app_id.  A name that is not privileged is
+	 * accepted (it changes nothing) but reported, since it is usually
+	 * a typo for one that is.
+	 */
+	if (yaml_mapping_has_member(mapping, "security-context")) {
+		static const gchar *const sc_keys[] = { "allow", NULL };
+		YamlMapping *sc = yaml_mapping_get_mapping_member(mapping,
+		                                                  "security-context");
+		YamlMapping *allow = NULL;
+
+		if (sc == NULL) {
+			self->problems++;
+			g_warning("gowl_config: security-context: is a mapping");
+		} else {
+			check_known_keys(self, sc, "security-context", sc_keys);
+			if (yaml_mapping_has_member(sc, "allow"))
+				allow = yaml_mapping_get_mapping_member(sc, "allow");
+		}
+		if (allow != NULL) {
+			guint n = yaml_mapping_get_size(allow);
+			guint i;
+
+			for (i = 0; i < n; i++) {
+				const gchar *app = yaml_mapping_get_key(allow, i);
+				YamlSequence *seq;
+				g_autoptr(GPtrArray) names = NULL;
+				guint len, j;
+
+				if (app == NULL || *app == '\0')
+					continue;
+				seq = yaml_mapping_get_sequence_member(allow, app);
+				if (seq == NULL) {
+					self->problems++;
+					g_warning("gowl_config: security-context: "
+					          "allow: %s: a list of interface "
+					          "names", app);
+					continue;
+				}
+				names = g_ptr_array_new();
+				len = yaml_sequence_get_length(seq);
+				for (j = 0; j < len; j++) {
+					const gchar *iface =
+						yaml_sequence_get_string_element(seq, j);
+
+					if (iface == NULL || *iface == '\0')
+						continue;
+					if (!gowl_security_context_interface_is_privileged(
+						    iface))
+						g_message("gowl_config: security-"
+						          "context: allow: %s: %s is "
+						          "not a privileged global; "
+						          "it changes nothing", app,
+						          iface);
+					g_ptr_array_add(names, (gpointer)iface);
+				}
+				g_ptr_array_add(names, NULL);
+				gowl_config_set_security_context_allow(self, app,
+					(const gchar * const *)names->pdata);
+			}
+		}
+	}
+
 	if (yaml_mapping_has_member(mapping, "log-level")) {
 		const gchar *val = yaml_mapping_get_string_member(mapping, "log-level");
 		if (val != NULL)
@@ -6961,6 +7040,57 @@ gowl_config_get_pointer_confine_focus_pin(GowlConfig *self)
 	g_return_val_if_fail(GOWL_IS_CONFIG(self),
 	                     GOWL_CONFIG_DEFAULT_POINTER_CONFINE_FOCUS_PIN);
 	return self->pointer_confine_focus_pin;
+}
+
+/**
+ * gowl_config_set_security_context_allow:
+ * @self: a #GowlConfig
+ * @app_id: a sandboxed application's id
+ * @interfaces: (array zero-terminated=1) (nullable): privileged global
+ *   interface names, or %NULL to remove the entry
+ *
+ * See the header.
+ */
+void
+gowl_config_set_security_context_allow(
+	GowlConfig          *self,
+	const gchar         *app_id,
+	const gchar * const *interfaces
+){
+	g_return_if_fail(GOWL_IS_CONFIG(self));
+	g_return_if_fail(app_id != NULL);
+
+	if (interfaces == NULL || interfaces[0] == NULL) {
+		if (self->security_context_allow != NULL)
+			g_hash_table_remove(self->security_context_allow, app_id);
+		return;
+	}
+	if (self->security_context_allow == NULL)
+		self->security_context_allow = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free,
+			(GDestroyNotify)g_strfreev);
+	g_hash_table_insert(self->security_context_allow, g_strdup(app_id),
+	                    g_strdupv((gchar **)interfaces));
+}
+
+/**
+ * gowl_config_get_security_context_allow:
+ * @self: a #GowlConfig
+ * @app_id: (nullable): a sandboxed application's id
+ *
+ * Returns: (transfer none) (array zero-terminated=1) (nullable): the
+ *   privileged interfaces @app_id may bind, or %NULL for none
+ */
+const gchar * const *
+gowl_config_get_security_context_allow(
+	GowlConfig  *self,
+	const gchar *app_id
+){
+	g_return_val_if_fail(GOWL_IS_CONFIG(self), NULL);
+
+	if (app_id == NULL || self->security_context_allow == NULL)
+		return NULL;
+	return g_hash_table_lookup(self->security_context_allow, app_id);
 }
 
 /**

@@ -1853,6 +1853,49 @@ test_config_wallpaper_tags_rejects_bad_keys(void)
  * and for nobody else, which is the mistake five HDR settings made
  * before this (see below).
  */
+/* security-context: allow: -- per application, by app_id; empty by
+ * default; an unknown key under the section is reported. */
+static void
+test_security_context_allow(void)
+{
+	GowlConfig *config = gowl_config_new();
+	GError     *err = NULL;
+	const gchar * const *got;
+
+	g_assert_null(gowl_config_get_security_context_allow(config,
+		"com.obsproject.Studio"));
+	g_assert_true(load_yaml_from_string(config,
+		"security-context:\n"
+		"  allow:\n"
+		"    com.obsproject.Studio: [zwlr_screencopy_manager_v1]\n"
+		"    org.fcitx.Fcitx5:\n"
+		"      - zwp_input_method_manager_v2\n"
+		"      - zwp_virtual_keyboard_manager_v1\n", &err));
+	g_assert_no_error(err);
+	got = gowl_config_get_security_context_allow(config,
+		"com.obsproject.Studio");
+	g_assert_nonnull(got);
+	g_assert_true(g_strv_contains(got, "zwlr_screencopy_manager_v1"));
+	g_assert_cmpuint(g_strv_length((gchar **)got), ==, 1);
+	got = gowl_config_get_security_context_allow(config, "org.fcitx.Fcitx5");
+	g_assert_cmpuint(g_strv_length((gchar **)got), ==, 2);
+	g_assert_null(gowl_config_get_security_context_allow(config,
+		"org.example.Other"));
+	g_assert_cmpuint(gowl_config_get_problem_count(config), ==, 0);
+	g_object_unref(config);
+
+	/* A typo warns (structured logging: allowed through, as in
+	 * test_tag_wallpapers_bad_keys) and is counted. */
+	config = gowl_config_new();
+	expect_warning("unknown key 'alow'");
+	g_assert_true(load_yaml_from_string(config,
+		"security-context:\n  alow: {}\n", &err));
+	g_assert_true(saw_expected_warning);
+	expected_warning = NULL;
+	g_assert_cmpuint(gowl_config_get_problem_count(config), ==, 1);
+	g_object_unref(config);
+}
+
 static void
 test_no_fx_apps_takes_a_string_or_a_list(void)
 {
@@ -2019,6 +2062,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/config/rule-entry-init", test_config_rule_entry_init);
 	g_test_add_func("/config/force-seat-keyboard",
 	                test_config_force_seat_keyboard);
+	g_test_add_func("/config/security-context-allow",
+	                test_security_context_allow);
 	g_test_add_func("/config/no-fx-apps",
 	                test_no_fx_apps_takes_a_string_or_a_list);
 	g_test_add_func("/config/hdr-properties",

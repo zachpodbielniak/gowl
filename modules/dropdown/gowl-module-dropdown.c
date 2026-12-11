@@ -273,6 +273,19 @@ dd_on_client_mapped(
 		c, "destroy",
 		G_CALLBACK(dd_on_client_destroy), s);
 
+	/* Spawned before the module was switched off and mapping only now:
+	 * it is the user's window, not a dropdown nobody will toggle.  Shown
+	 * and released at once, it ends up an ordinary window -- the hint
+	 * alone would leave it floating on the overlay layer, above
+	 * everything. */
+	if (!gowl_module_get_is_active(GOWL_MODULE(s->module))) {
+		dd_present((GowlModuleDropdown *)s->module, s, TRUE);
+		s->visible = FALSE;
+		if (((GowlModuleDropdown *)s->module)->compositor != NULL)
+			gowl_compositor_release_overlay(
+				((GowlModuleDropdown *)s->module)->compositor, c, NULL);
+		return;
+	}
 	dd_present((GowlModuleDropdown *)s->module, s, s->visible);
 	g_debug("dropdown: captured client for '%s'", s->name);
 }
@@ -455,16 +468,42 @@ dd_activate(GowlModule *mod)
 	return TRUE;
 }
 
+/*
+ * dd_deactivate:
+ * @mod: the module
+ *
+ * Switched off, the module gives every window back, as the scratchpad
+ * does (sp_release_all()).  It used to HIDE them instead: a hidden
+ * overlay is on no tag, unfocusable and drawn nowhere, and with the
+ * module off nothing would ever show it again -- the terminal was still
+ * running, out of reach until it was killed.  Released, it is an
+ * ordinary window on the tags the output is showing.
+ *
+ * The entry keeps its window (and the destroy handler that forgets it),
+ * so switching the module back on and pressing the key takes the same
+ * terminal back as a dropdown rather than starting a second one.  A
+ * terminal still starting is given back as it maps: see
+ * dd_on_client_mapped().
+ */
 static void
 dd_deactivate(GowlModule *mod)
 {
 	GowlModuleDropdown *self = GOWL_MODULE_DROPDOWN(mod);
 	guint i;
+
 	if (self->compositor != NULL && self->focus_handler != 0)
 		g_signal_handler_disconnect(self->compositor, self->focus_handler);
 	self->focus_handler = 0;
-	for (i = 0; i < self->entries->len; i++)
-		dd_present(self, g_ptr_array_index(self->entries, i), FALSE);
+	if (self->entries == NULL)
+		return;
+	for (i = 0; i < self->entries->len; i++) {
+		DropdownState *s = g_ptr_array_index(self->entries, i);
+
+		s->visible = FALSE;
+		if (s->client != NULL && self->compositor != NULL)
+			gowl_compositor_release_overlay(self->compositor, s->client,
+			                                NULL);
+	}
 }
 
 static const gchar *

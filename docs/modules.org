@@ -1141,6 +1141,14 @@ and reverses from its current position on rapid toggles. A second toggle
 during startup keeps the shell hidden without a flash. Without animation,
 visibility changes immediately.
 
+Switching the module off gives its window back, as the scratchpad does:
+the shell becomes an ordinary window on the tags the output is showing.
+It used to be hidden instead -- an overlay on no tag, unfocusable, with
+nothing left to show it.  The entry keeps the window, so switching the
+module on again and pressing the key takes the same shell back as a
+dropdown; a shell still starting when the module went off maps as an
+ordinary window.  =tests/test-dropdown-module.c= holds both.
+
 *** Scratchpad
 :PROPERTIES:
 :CUSTOM_ID: scratchpad

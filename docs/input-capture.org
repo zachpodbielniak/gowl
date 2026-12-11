@@ -387,19 +387,62 @@ set by the KVM client, not the user.
   [[file:architecture.org][architecture.org]].
 - =org.freedesktop.impl.portal.desktop.gowl.service= -- D-Bus activation.
 
-- =org.freedesktop.impl.portal.Secret= is pinned to =gnome-keyring=. It is
-  the only interface here that gowl does not implement itself, and it is
-  pinned because it would otherwise have *no* backend at all: the
-  implementation lives in =gnome-keyring.portal=, whose backend name is
-  =gnome-keyring= and whose =UseIn= is =gnome=, so neither =default=wlr=
-  nor a =default=gtk;gnome= ever names it. A sandboxed app asking
-  =org.freedesktop.portal.Secret= for its master key then gets nothing.
-  =gnome-keyring-daemon= owns =org.freedesktop.secrets= regardless of which
-  compositor is in front of it; only the routing was missing.
+- =org.freedesktop.impl.portal.Secret= is pinned to =oo7-portal;gnome-keyring=.
+  It is the only interface here that gowl does not implement itself, and it
+  is pinned because it would otherwise have *no* backend at all: both
+  implementations (=oo7-portal.portal=, =gnome-keyring.portal=) carry
+  =UseIn=gnome=, so neither =default=wlr= nor a =default=gtk;gnome= ever
+  names them. A sandboxed app asking =org.freedesktop.portal.Secret= for its
+  master key then gets nothing. =oo7-portal= goes first, as in GNOME's own
+  =gnome-portals.conf=: where oo7 is the keyring (Fedora 45 on),
+  =gnome-keyring.portal= points at =org.freedesktop.secrets=, which oo7-daemon
+  owns and which does not implement the portal interface. A host without oo7
+  falls through to =gnome-keyring=. See [[#input-capture-secret-service][The secret service]].
 
 The session's =XDG_CURRENT_DESKTOP= must contain =gowl=. Gowl's own session
 =data/gowl.desktop= uses =DesktopNames=gowl:wlroots:GNOME=; the cmacs session
 uses =DesktopNames=CMacs:gowl:GNOME=.
+
+*** The secret service
+:PROPERTIES:
+:CUSTOM_ID: input-capture-secret-service
+:END:
+Fedora 45 replaced gnome-keyring with oo7 as the Secret Service. At login
+=pam_oo7= hands the password to a helper, and =oo7-daemon= collects it when it
+starts; =pam_gnome_keyring= is no longer installed, so gnome-keyring is never
+given it. But =oo7-daemon.service= is =WantedBy=gnome-session-services.target=
+-- GNOME only.
+
+Under a bare gowl or =cmacs --gowl= session nothing started oo7, so the first
+secret lookup D-Bus-activated =org.freedesktop.secrets= through
+gnome-keyring's service file (=/usr/share/dbus-1/services/org.freedesktop.secrets.service=)
+instead. That daemon opens the keyring as it was *before* oo7 migrated it
+(=~/.local/share/keyrings/login.keyring=, beside =login.keyring.migrated=),
+locked, and asks:
+
+#+begin_example
+Authentication required
+The login keyring did not get unlocked when you logged into your computer.
+#+end_example
+
+Typing the password does not help much: applications then read the
+pre-migration copy, so anything saved under oo7 since is missing.
+
+So =data/gowl-session.target= =Wants=oo7-daemon.service oo7-portal.service=,
+the same thing =gnome-session= does. oo7 claims the name and unlocks with the
+helper's password; on a host without oo7 the =Wants== names no unit and does
+nothing. The Secret portal routes =oo7-portal= first for the same reason (see
+above). =tests/test-secret-service.sh= guards both.
+
+To check a running session:
+
+#+begin_src sh
+busctl --user status org.freedesktop.secrets | grep '^Comm='   # oo7-daemon
+journalctl --user -b -u oo7-daemon | grep 'Unlocked keyring'
+#+end_src
+
+An installed copy of the unit or the portal file in =~/.config= overrides the
+shipped one; refresh it after upgrading.
 
 *** Why =GNOME= is on the end
 :PROPERTIES:
@@ -426,9 +469,9 @@ the backend changed underneath them. Chromium records this in its
 #+end_example
 
 so switching between a GNOME session and a gowl one is exactly what
-invalidates it. Nothing is wrong with the keyring in this state:
-=gnome-keyring-daemon= is running, owns =org.freedesktop.secrets=, and the
-login collection is unlocked. Only the advertised desktop name was wrong.
+invalidates it. Nothing is wrong with the keyring in this state: the secret
+service is running, owns =org.freedesktop.secrets=, and the login collection
+is unlocked. Only the advertised desktop name was wrong.
 
 =GNOME= goes *last* so every first-match consumer still resolves to gowl:
 =xdg-desktop-portal= picks =gowl-portals.conf= (the first name with a

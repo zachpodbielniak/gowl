@@ -8,8 +8,22 @@
 # service -- xdg-desktop-portal, flatpak-session-helper, gvfs, ... -- has
 # no target to bind to and stays dead.  gowl starts this target from
 # gowl_compositor_start() (src/util/gowl-systemd.c) to bridge that gap.
+#
+# The secret service is the other thing gnome-session starts and a bare
+# compositor does not.  Where oo7 is the keyring (Fedora 45 on), the
+# login password goes to pam_oo7 and oo7-daemon.service is WantedBy=
+# gnome-session-services.target -- GNOME only.  Without it here, the
+# first secret lookup D-Bus-activates org.freedesktop.secrets through
+# gnome-keyring's service file instead: a daemon PAM never unlocked,
+# holding the keyring as it was before oo7 migrated it, so the user gets
+# "The login keyring did not get unlocked" and, past it, stale secrets.
+# Starting oo7 with the session lets it claim the name first and unlock
+# with the password the PAM helper is holding.  Wants= on a unit that is
+# not installed is a no-op, so a gnome-keyring-only host is unchanged.
+# tests/test-secret-service.sh guards this.
 
 [Unit]
 Description=gowl compositor session
 Wants=graphical-session.target
+Wants=oo7-daemon.service oo7-portal.service
 After=graphical-session-pre.target

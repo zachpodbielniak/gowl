@@ -7,7 +7,7 @@
 # on a backend that actually implements it.
 #
 # portals.conf entries name backends, not interfaces.  Both
-# `default=wlr' and `org.freedesktop.impl.portal.Secret=gnome-keyring'
+# `default=wlr' and `org.freedesktop.impl.portal.Secret=oo7-portal;gnome-keyring'
 # are a LIST that xdg-desktop-portal SEARCHES for a backend whose
 # Interfaces= declares the interface being asked for -- and `default' is
 # not one fallback backend, it is the list every interface without a

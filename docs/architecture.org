@@ -385,7 +385,11 @@ starts the shipped =gowl-session.target= (=Wants==graphical-session.target=,
 which itself refuses manual start).  This brings up the
 graphical-session-bound user services -- =xdg-desktop-portal=,
 =flatpak-session-helper=, =gvfs= -- that flatpak and other graphical apps
-depend on (without it, flatpaks get no Settings portal and mis-theme).
+depend on (without it, flatpaks get no Settings portal and mis-theme).  The target also
+=Wants==oo7-daemon.service= and =oo7-portal.service=, the Secret Service
+=gnome-session= starts on GNOME: without it a secret lookup activates an
+unlocked-by-nobody gnome-keyring instead (see /The secret service/ in
+[[file:input-capture.org][input-capture.org]]).
 =gowl_compositor_quit= stops the target.  Best-effort: no-op where
 =systemctl= is absent, and =GOWL_DISABLE_SYSTEMD=1= opts out.
 

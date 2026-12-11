@@ -72,7 +72,10 @@ struct _GowlModuleAlpha {
 	   border already says which window has focus, and a window that
 	   changes opacity as you move between them is distracting. */
 	gulong     focus_handler_id;  /* g_signal_connect handler */
-	gpointer   prev_focused;      /* last focused GowlClient* */
+	gulong     removed_handler_id; /* "client-removed" handler */
+	/* The last focused GowlClient, as a WEAK pointer, and forgotten
+	   the moment the window unmaps: see alpha_set_prev(). */
+	gpointer   prev_focused;
 
 	gboolean   dim_inactive;      /* darken unfocused windows */
 	gfloat     dim_strength;      /* 0..1 */
@@ -231,6 +234,53 @@ alpha_effect_init(GowlSceneEffectInterface *iface)
 	iface->client_placed = alpha_client_placed;
 }
 
+/* --- The previously focused window --- */
+
+/*
+ * alpha_set_prev:
+ * @self: the module
+ * @client: (nullable): the window that has focus now
+ *
+ * Remembers @client as the window to dim on the next focus change.
+ *
+ * Held weakly, and also dropped when the window unmaps
+ * (alpha_on_client_removed()).  A focus change that is refused is not
+ * emitted at all -- the lock screen or a launcher's keyboard grab is
+ * up, the focused window exits, and focus_client() on the next one
+ * does nothing -- so the window can be unmapped and freed without
+ * this module ever hearing of a focus change away from it.  A raw
+ * pointer here was then read on the next focus change, after the lock
+ * came down: a freed client handed to gowl_client_set_alpha().  The
+ * weak pointer covers the free; the unmap covers a window that is gone
+ * from the screen but still referenced (its scene is already
+ * destroyed, so there is nothing to make translucent).
+ */
+static void
+alpha_set_prev(GowlModuleAlpha *self, GowlClient *client)
+{
+	if (self->prev_focused == (gpointer)client)
+		return;
+	if (self->prev_focused != NULL)
+		g_object_remove_weak_pointer(G_OBJECT(self->prev_focused),
+		                             &self->prev_focused);
+	self->prev_focused = client;
+	if (client != NULL)
+		g_object_add_weak_pointer(G_OBJECT(client), &self->prev_focused);
+}
+
+/* A window going away is never dimmed afterwards: see alpha_set_prev(). */
+static void
+alpha_on_client_removed(GowlCompositor *comp,
+                        GObject        *client_obj,
+                        gpointer        user_data)
+{
+	GowlModuleAlpha *self = GOWL_MODULE_ALPHA(user_data);
+
+	(void)comp;
+	if (client_obj != NULL && self->prev_focused == (gpointer)client_obj)
+		alpha_set_prev(self, NULL);
+}
+
 /* --- Focus change callback --- */
 
 static void
@@ -269,7 +319,7 @@ alpha_on_focus_changed(GowlCompositor *comp,
 			alpha_dim_update(self, client, TRUE);
 	}
 
-	self->prev_focused = client;
+	alpha_set_prev(self, client);
 }
 
 /* --- Apply initial alpha to all existing clients --- */
@@ -300,7 +350,7 @@ alpha_apply_initial(GowlModuleAlpha *self)
 		                      self->focused_alpha, self->unfocused_alpha));
 	}
 
-	self->prev_focused = focused;
+	alpha_set_prev(self, focused);
 }
 
 /* --- Reset all clients to opaque --- */
@@ -363,12 +413,16 @@ alpha_detach(GowlModuleAlpha *self)
 		if (self->focus_handler_id != 0)
 			g_signal_handler_disconnect(self->compositor,
 			                            self->focus_handler_id);
+		if (self->removed_handler_id != 0)
+			g_signal_handler_disconnect(self->compositor,
+			                            self->removed_handler_id);
 		g_object_remove_weak_pointer(G_OBJECT(self->compositor),
 		                             &self->compositor);
 		self->compositor = NULL;
 	}
 	self->focus_handler_id = 0;
-	self->prev_focused = NULL;
+	self->removed_handler_id = 0;
+	alpha_set_prev(self, NULL);
 }
 
 /* --- GowlModule virtual methods --- */
@@ -485,6 +539,9 @@ alpha_on_startup(GowlStartupHandler *handler, gpointer compositor)
 	self->focus_handler_id =
 		g_signal_connect(compositor, "focus-changed",
 		                 G_CALLBACK(alpha_on_focus_changed), self);
+	self->removed_handler_id =
+		g_signal_connect(compositor, "client-removed",
+		                 G_CALLBACK(alpha_on_client_removed), self);
 
 	/* Apply initial alpha to any clients already present */
 	alpha_apply_initial(self);
@@ -564,6 +621,7 @@ gowl_module_alpha_init(GowlModuleAlpha *self)
 	self->focused_alpha    = 0.9f;
 	self->unfocused_alpha  = 0.9f;
 	self->focus_handler_id = 0;
+	self->removed_handler_id = 0;
 	self->prev_focused     = NULL;
 	self->dim_inactive     = FALSE;
 	self->dim_strength     = 0.25f;

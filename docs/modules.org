@@ -1367,6 +1367,8 @@ The alpha module controls per-client window opacity. When the focused client cha
 
 *Pinned opacity.* A window can have its opacity /pinned/, and then the module gives it that value whether it has focus or not. A window rule's =opacity=, the IPC's =window.set_opacity=, and the effects opt-out (=no-fx-apps=, =GOWL_NO_FX=1=, which pins 1.0 unless a rule pinned something else) all pin. That is what makes "keep this window opaque" hold: before pins, the module rewrote every window's opacity on each focus change, so a rule's opacity lasted until the next focus, and anything that put it back afterwards showed as a flash of the dimmed value. The decision lives in one call, =gowl_client_focus_alpha()=; =gowl_client_set_pinned_alpha()= pins (0.0 unpins). Unloading the module leaves pinned windows at their pinned value and everything else opaque. =dim-inactive= still darkens a pinned window when it is unfocused: that is a dark layer over the window, not its opacity.
 
+*The window it dims next.* The module remembers the last focused window so the next focus change can dim it. That memory is a weak pointer, and it is also dropped on =client-removed=: a focus change that is refused (the lock screen is up, a launcher holds the keyboard) is never emitted, so a window can unmap and be freed with no focus change away from it, and the next focus change after the lock came down used to dim freed memory. =tests/test-alpha.c= (=/alpha/module/=) holds both cases against the real =alpha.so=.
+
 *Interfaces:* =GowlStartupHandler=, =GowlShutdownHandler=
 
 *Configuration keys:*

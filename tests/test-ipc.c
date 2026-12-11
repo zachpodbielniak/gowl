@@ -32,6 +32,10 @@
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/resource.h>
 #include <json-glib/json-glib.h>
 #include "gowl.h"
 #include "core/gowl-core-private.h"
@@ -240,6 +244,17 @@ test_commands_answer_ok_or_error(Fixture *f, gconstpointer data)
 	r = ask(f, "mode");
 	g_assert_cmpstr(r, ==, "default");
 	g_free(r);
+	/* A mode exists when a keybind is in it.  One no bind declares
+	 * is refused: entering it left no key bound, not even one to get
+	 * back out by. */
+	r = ask(f, "mode resize");
+	g_assert_true(g_str_has_prefix(r, "ERROR"));
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f->compositor), ==,
+	                "default");
+	g_free(r);
+	gowl_config_add_keybind_ex(f->config, 0, XKB_KEY_Escape,
+	                           GOWL_ACTION_MODE, "default", NULL, "resize",
+	                           0);
 	r = ask(f, "mode resize");
 	g_assert_cmpstr(r, ==, "resize");
 	g_assert_cmpstr(gowl_compositor_get_key_mode(f->compositor), ==, "resize");
@@ -318,6 +333,241 @@ test_subscriber_gets_events(Fixture *f, gconstpointer data)
 	r = NULL;
 }
 
+/*
+ * While the session is locked the commands that act on the screen are
+ * refused -- they focus, switch tags, press keys or run actions behind
+ * the lock screen -- and `unlock' never opens it: it used to, with no
+ * password, for any process that could reach the socket.  Queries
+ * still answer.
+ */
+static void
+test_locked_refuses_and_cannot_unlock(Fixture *f, gconstpointer data)
+{
+	static const gchar *const refused[] = {
+		"view 2", "focus 1", "action tag-view 2", "dispatch Super+F12",
+		"tray activate x", NULL
+	};
+	gchar *r;
+	guint i;
+	(void)data;
+
+	gowl_config_add_keybind_full(f->config, GOWL_KEY_MOD_LOGO, XKB_KEY_F12,
+	                             GOWL_ACTION_TAG_VIEW, "2", NULL);
+	gowl_compositor_set_locked(f->compositor, TRUE);
+	for (i = 0; refused[i] != NULL; i++) {
+		r = ask(f, refused[i]);
+		g_assert_cmpstr(r, ==, "ERROR the session is locked");
+		g_free(r);
+	}
+	g_assert_cmpuint(
+		f->compositor->selmon->tagset[f->compositor->selmon->seltags],
+		==, 1);
+
+	r = ask(f, "unlock");
+	g_assert_true(g_str_has_prefix(r, "ERROR"));
+	g_free(r);
+	g_assert_true(gowl_compositor_is_locked(f->compositor));
+	r = ask(f, "locked");
+	g_assert_cmpstr(r, ==, "locked");
+	g_free(r);
+	r = ask(f, "tags");
+	g_assert_cmpuint(r[0], ==, '{');
+	g_free(r);
+
+	/* And the same commands work again once it is open. */
+	gowl_compositor_set_locked(f->compositor, FALSE);
+	r = ask(f, "view 2");
+	g_assert_cmpstr(r, ==, "OK");
+	g_free(r);
+}
+
+/* Writes @len raw bytes, NULs and all; reads the reply line. */
+static gchar *
+ask_raw(Fixture *f, const gchar *bytes, gsize len)
+{
+	GError *error = NULL;
+	gchar *reply;
+
+	g_assert_true(g_output_stream_write_all(f->out, bytes, len, NULL, NULL,
+	                                        &error));
+	g_assert_no_error(error);
+	pump(f, 50);
+	reply = g_data_input_stream_read_line_utf8(f->in, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(reply);
+	return reply;
+}
+
+/*
+ * A line with a NUL byte in it is answered.  One starting with a NUL
+ * was read as a blank line and answered with nothing: the caller
+ * waited for a reply that never came.
+ */
+static void
+test_nul_byte_is_answered(Fixture *f, gconstpointer data)
+{
+	static const gchar text_line[] = "ping\0junk\n";
+	static const gchar bare_nul[] = "\0\n";
+	static const gchar json_line[] = "{\"id\":1,\0\"method\":\"rpc.ping\"}\n";
+	gchar *r;
+	JsonNode *n;
+	(void)data;
+
+	r = ask_raw(f, text_line, sizeof text_line - 1);
+	g_assert_cmpstr(r, ==, "ERROR the line contains a NUL byte");
+	g_free(r);
+
+	r = ask_raw(f, bare_nul, sizeof bare_nul - 1);
+	n = parse(r);
+	g_assert_cmpint(json_object_get_int_member(
+		json_object_get_object_member(json_node_get_object(n), "error"),
+		"code"), ==, GOWL_IPC_ERROR_PARSE);
+	json_node_unref(n);
+	g_free(r);
+
+	r = ask_raw(f, json_line, sizeof json_line - 1);
+	n = parse(r);
+	g_assert_cmpint(json_object_get_int_member(
+		json_object_get_object_member(json_node_get_object(n), "error"),
+		"code"), ==, GOWL_IPC_ERROR_PARSE);
+	json_node_unref(n);
+	g_free(r);
+
+	/* The connection is fine afterwards. */
+	r = ask(f, "ping");
+	g_assert_cmpstr(r, ==, "pong");
+	g_free(r);
+}
+
+static GSocketConnection *
+connect_to(Fixture *f)
+{
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketAddress) addr = g_unix_socket_address_new(
+		gowl_ipc_get_socket_path(f->ipc));
+	GError *error = NULL;
+	GSocketConnection *c;
+
+	c = g_socket_client_connect(client, G_SOCKET_CONNECTABLE(addr), NULL,
+	                            &error);
+	g_assert_no_error(error);
+	return c;
+}
+
+/*
+ * Past GOWL_IPC_MAX_CLIENTS connections a newcomer is told why in one
+ * line and closed; the ones already open are untouched.
+ */
+static void
+test_connection_cap(Fixture *f, gconstpointer data)
+{
+	GPtrArray *conns = g_ptr_array_new_with_free_func(g_object_unref);
+	GSocketConnection *extra;
+	g_autoptr(GDataInputStream) in = NULL;
+	g_autofree gchar *line = NULL;
+	GError *error = NULL;
+	gchar *r;
+	guint i;
+	(void)data;
+
+	/* The fixture's own connection is one. */
+	for (i = 1; i < GOWL_IPC_MAX_CLIENTS; i++) {
+		g_ptr_array_add(conns, connect_to(f));
+		if (i % 16 == 0)
+			pump(f, 10);
+	}
+	pump(f, 50);
+	g_assert_cmpuint(gowl_ipc_get_client_count(f->ipc), ==,
+	                 GOWL_IPC_MAX_CLIENTS);
+
+	extra = connect_to(f);
+	g_socket_set_timeout(g_socket_connection_get_socket(extra), 3);
+	pump(f, 50);
+	in = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(extra)));
+	line = g_data_input_stream_read_line_utf8(in, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(line);
+	g_assert_nonnull(strstr(line, "too many connections"));
+	g_clear_pointer(&line, g_free);
+	/* Then closed: end of stream. */
+	line = g_data_input_stream_read_line_utf8(in, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_null(line);
+	g_assert_cmpuint(gowl_ipc_get_client_count(f->ipc), ==,
+	                 GOWL_IPC_MAX_CLIENTS);
+	g_clear_object(&in);
+	g_object_unref(extra);
+
+	r = ask(f, "ping");
+	g_assert_cmpstr(r, ==, "pong");
+	g_free(r);
+
+	/* One hangs up; there is room again. */
+	g_ptr_array_remove_index(conns, 0);
+	pump(f, 50);
+	g_ptr_array_add(conns, connect_to(f));
+	pump(f, 50);
+	g_assert_cmpuint(gowl_ipc_get_client_count(f->ipc), ==,
+	                 GOWL_IPC_MAX_CLIENTS);
+	g_ptr_array_unref(conns);
+	pump(f, 50);
+}
+
+/*
+ * accept() failing for want of descriptors pauses the listener rather
+ * than being called again at once, forever: the pending connection
+ * stays in the backlog, so the listening fd stays readable, and the
+ * old loop spun at 100% CPU.  Counted as event-loop turns: a loop that
+ * waits makes a few dozen in 150 ms, a spinning one thousands.  Once
+ * descriptors are back, the waiting connection is accepted.
+ */
+static void
+test_accept_backs_off_without_descriptors(Fixture *f, gconstpointer data)
+{
+	struct rlimit old, low;
+	GArray *fillers = g_array_new(FALSE, FALSE, sizeof(gint));
+	GSocketConnection *waiting;
+	gint64 until;
+	guint turns = 0;
+	guint before;
+	gint fd, i;
+	(void)data;
+
+	g_assert_cmpint(getrlimit(RLIMIT_NOFILE, &old), ==, 0);
+	low = old;
+	low.rlim_cur = MIN(old.rlim_cur, (rlim_t)512);
+	g_assert_cmpint(setrlimit(RLIMIT_NOFILE, &low), ==, 0);
+	while ((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0)
+		g_array_append_val(fillers, fd);
+	g_assert_cmpint(errno, ==, EMFILE);
+	/* One for this side of the connection; the server's accept()
+	 * then has none. */
+	close(g_array_index(fillers, gint, fillers->len - 1));
+	g_array_set_size(fillers, fillers->len - 1);
+	before = gowl_ipc_get_client_count(f->ipc);
+	waiting = connect_to(f);
+
+	/* The first turn fails the accept and pauses; then count. */
+	wl_event_loop_dispatch(f->compositor->event_loop, 5);
+	until = g_get_monotonic_time() + 150 * 1000;
+	while (g_get_monotonic_time() < until) {
+		wl_event_loop_dispatch(f->compositor->event_loop, 5);
+		turns++;
+	}
+	g_assert_cmpuint(turns, <, 200);
+	g_assert_cmpuint(gowl_ipc_get_client_count(f->ipc), ==, before);
+
+	for (i = 0; i < (gint)fillers->len; i++)
+		close(g_array_index(fillers, gint, i));
+	g_array_unref(fillers);
+	g_assert_cmpint(setrlimit(RLIMIT_NOFILE, &old), ==, 0);
+	pump(f, GOWL_IPC_ACCEPT_BACKOFF_MS + 100);
+	g_assert_cmpuint(gowl_ipc_get_client_count(f->ipc), ==, before + 1);
+	g_object_unref(waiting);
+	pump(f, 50);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -330,6 +580,17 @@ main(int argc, char *argv[])
 	           fixture_teardown);
 	g_test_add("/ipc/subscriber-gets-events", Fixture, NULL,
 	           fixture_setup, test_subscriber_gets_events, fixture_teardown);
+
+	g_test_add("/ipc/locked-refuses-and-cannot-unlock", Fixture, NULL,
+	           fixture_setup, test_locked_refuses_and_cannot_unlock,
+	           fixture_teardown);
+	g_test_add("/ipc/nul-byte-is-answered", Fixture, NULL,
+	           fixture_setup, test_nul_byte_is_answered, fixture_teardown);
+	g_test_add("/ipc/connection-cap", Fixture, NULL,
+	           fixture_setup, test_connection_cap, fixture_teardown);
+	g_test_add("/ipc/accept-backs-off-without-descriptors", Fixture, NULL,
+	           fixture_setup, test_accept_backs_off_without_descriptors,
+	           fixture_teardown);
 
 	return g_test_run();
 }

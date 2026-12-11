@@ -49,7 +49,7 @@ Under =cmacs --gowl= the socket is opened when =cmacs-gowl-mode= starts, and =cm
 | =tags [OUTPUT]=               | ={"active", "occupied", "urgent"}= bitmasks for an output (the focused one by default) |
 | =layouts=                     | JSON array of layout names                        |
 | =layout [NAME]=               | The focused output's layout; with NAME, selects it |
-| =mode [NAME]=                 | The key mode in force; with NAME, enters it (=default= leaves) |
+| =mode [NAME]=                 | The key mode in force; with NAME, enters it (=default= leaves). A NAME no keybind's =mode:= declares is =ERROR no keybind is in mode ...=: entering it left no key bound, not even one to leave by |
 | =keybinds=                    | JSON array: key, action, arg, desc, mode           |
 | =keyboard-layout [next\vert{}prev\vert{}N]= | ={"name", "index"}=; with an argument, switches first |
 | =focus ID=                    | Activates a window by id, under =focus-on-activate= |
@@ -71,7 +71,7 @@ Under =cmacs --gowl= the socket is opened when =cmacs-gowl-mode= starts, and =cm
 | =hints-list= | =LABEL ID TITLE= per line, for whatever the overlay is showing |
 | =tag-transition [NAME\vert{}next\vert{}prev\vert{}random\vert{}none\vert{}list]= | What a tag switch looks like: no argument reports the selection (=OK cube=), =list= the loaded transitions as JSON, anything else selects -- =next= is what Super+: does. See [[file:transitions.org][transitions.org]] |
 | =lock=                        | Locks the screen, by whichever route =lock-command= names |
-| =unlock=                      | Opens the session with no password: the administrative override, for a lock program that is broken |
+| =unlock=                      | Always =ERROR=: the socket cannot open a locked session. See [[#locked-session][While the session is locked]] |
 | =locked=                      | =locked= or =unlocked=                             |
 | =reload=                      | Reloads the config; =OK with problems= when the validator found any |
 | =ping=, =version=, =help=     |                                                    |
@@ -94,6 +94,17 @@ Under =cmacs --gowl= the socket is opened when =cmacs-gowl-mode= starts, and =cm
 | anything else                 | A module's command (=expo=, =screenshot-area=, =scratchpad-toggle=, =clipboard-list=, =notify-dnd=, ...), or =ERROR unknown command= |
 
 A tag argument is a bitmask, as everywhere in gowl: tag 1 is =1=, tag 3 is =4=, all nine =511=.
+
+A line holding a NUL byte is answered =ERROR the line contains a NUL byte= (or, when nothing but blanks comes before the NUL, a JSON-RPC parse error). It used to be cut short at the NUL, and one starting with a NUL was taken for a blank line and answered with nothing -- its caller waited forever.
+
+** While the session is locked
+:PROPERTIES:
+:CUSTOM_ID: locked-session
+:END:
+
+The commands that act on the screen -- =focus=, =view=, =dispatch=, =action= and =tray activate|menu|secondary= -- answer =ERROR the session is locked= until it is unlocked; queries (=locked=, =clients=, =tags=, ...) still answer, so a bar keeps drawing. The wire protocol refuses the same things (see below); both ask one check, so the dialects cannot disagree.
+
+There is no =unlock= on the socket. It used to open the session with no password -- "only from inside the session", the reasoning went, but every process of the user's can reach the socket: whatever was left running when the user walked away, and anything started since, which is exactly what a lock screen is locked against. The session opens through the lock program (PAM) or =loginctl unlock-session= (polkit). Nothing in gowl or cmacs used the socket's =unlock= (cmacs's =gowl-unlock= calls the compositor directly); =tests/test-lock.sh= now checks that it is refused and the session stays sealed.
 
 * Text events
 
@@ -242,9 +253,31 @@ A response:
 
 *Back-pressure.* The compositor never waits for a client. Output to a connection that is not reading is queued; past 16 MiB (=GOWL_IPC_MAX_PENDING=) the connection is dropped and a message logged. Before the queue, one write to a paused =gowl-msg -s | less= spun the compositor's event loop -- the whole desktop -- until the pager scrolled.
 
+*UTF-8.* Every line the compositor sends is valid UTF-8. Window titles (an X11 client's are often Latin-1), process command lines and working directories, tray item text and EDID strings are whatever bytes their source chose; each invalid sequence becomes U+FFFD (=�=) where the string enters the reply or event, and the transport repairs any line that still is not valid before it goes out. One Latin-1 title used to make =windows.list= unparseable and break every JSON subscriber's stream at the first event carrying it.
+
+*NUL bytes.* A line containing one is answered with a parse error (or, in the text dialect, =ERROR the line contains a NUL byte=) and nothing in it runs.
+
+*Limits.* Everything a line can ask for is bounded, because the compositor answers on its own thread and the desktop waits while it does:
+
+| Limit | Value | Past it |
+|-------+-------+---------|
+| a request line (=GOWL_IPC_MAX_LINE=) | 1 MiB | =invalid request=, the line discarded |
+| unread output (=GOWL_IPC_MAX_PENDING=) | 16 MiB | the connection is dropped |
+| requests in a batch (=GOWL_IPC_MAX_BATCH=) | 256 | =invalid request=; none of it runs |
+| a batch's reply | 16 MiB | the batch stops, see [[*Batches][Batches]] |
+| event patterns per connection (=GOWL_IPC_MAX_FILTERS=) | 64 | =invalid params=; the old subscription stays |
+| open connections (=GOWL_IPC_MAX_CLIENTS=) | 128 | one error line (=refused=, =id= null), then closed |
+| ids in =layout.order= | the number of windows | =invalid params=; a repeated id counts once |
+| a window size from a request | 1 -- 32767 px | clamped (below 1 is =invalid params=) |
+| a window position from a request | within 32767 px of the outputs | clamped |
+
+If =accept()= fails for want of file descriptors (=EMFILE=, =ENFILE=) or memory, the socket stops accepting for 250 ms (=GOWL_IPC_ACCEPT_BACKOFF_MS=) and logs it once: the waiting connection stays in the backlog, which kept the listening socket readable and the old loop calling =accept()= at 100% CPU. It is accepted when descriptors are back.
+
 ** Batches
 
 A line that is a JSON array is a batch. Its requests run in order, in one callback; the reply is one line holding an array of the responses, in request order, with notifications left out. A batch of only notifications is answered with nothing; an empty batch is an =invalid request=. One request failing does not stop the rest: atomicity, where a method needs it, is the method's (=layout.apply= checks every entry before moving any).
+
+A batch holds at most 256 requests (=GOWL_IPC_MAX_BATCH=); a longer one is an =invalid request= and none of it runs. Its reply is measured as it is built: if it would pass 16 MiB, the batch stops at that request and the whole reply is one =invalid request= error (=id= null) naming where it stopped. The requests before that point *did* run -- their effects stand, only their replies are lost -- so a batch that might answer that much belongs in several. Before the cap, 6000 =rpc.discover= calls in a 198 KB line grew the compositor by 1.8 GB and held its thread for two seconds.
 
 #+begin_src json
 [{"id":"a","method":"tags.view","params":{"tag":2}},
@@ -259,7 +292,7 @@ A line that is a JSON array is a batch. Its requests run in order, in one callba
 | Code   | Name                | Meaning                                                                         |
 |--------+---------------------+---------------------------------------------------------------------------------|
 | -32700 | parse error         | the line is not JSON (the response's =id= is null)                               |
-| -32600 | invalid request     | JSON, but not a request: no =method=, a bad =id=, an empty batch, too long        |
+| -32600 | invalid request     | JSON, but not a request: no =method=, a bad =id=, an empty or over-long batch, a batch reply too large, a line too long |
 | -32601 | method not found    | no such method; =rpc.discover= lists them                                        |
 | -32602 | invalid params      | a parameter unknown, missing, of the wrong type or out of range; the message names it |
 | -32603 | internal error      | the compositor's fault (it is shutting down, say)                                |
@@ -296,6 +329,8 @@ Methods that place windows (=window.set_geometry=, =layout.apply=, =spawn=) take
 
 A member left out keeps its current value, so ={"x":0}= moves a window to the left edge and leaves its size. Placing a window floats it -- a tiled window's place belongs to the layout, and the next arrange would put it back -- and takes it out of fullscreen.
 
+Sizes are clamped to 1 -- 32767 px and positions to within 32767 px of the box the outputs cover (a size below 1 is an error, not a clamp); =window.move_by= and =window.center= clamp the same way, and stage sizes to 0 -- 32767. 32767 is the largest window X11 can describe, so nothing real is bigger, and it keeps the compositor's own position-plus-size arithmetic far inside an =int=: =window.set_geometry= with a width of 2^31 - 1 used to overflow there and abort the compositor in the renderer.
+
 ** Methods
 :PROPERTIES:
 :CUSTOM_ID: wire-protocol-methods
@@ -309,7 +344,7 @@ Every method below is also described by the running compositor: =gowl-msg -d MET
 |----------------------+----------------------------------+----------------------------------------------------|
 | =rpc.discover=       | =method?=                        | ={protocol, version, server, caller{pid,uid,connection}, methods[{name, summary, params[{name,type,required,doc}], result}], events[{name,doc}]}= |
 | =rpc.ping=           |                                  | ="pong"=                                           |
-| =events.subscribe=   | =events?= (glob patterns), =add?= | ={subscribed, events[]}=; events follow on this connection |
+| =events.subscribe=   | =events?= (glob patterns, at most 64 per connection), =add?= | ={subscribed, events[]}=; events follow on this connection |
 | =events.unsubscribe= |                                  | ={subscribed:false, events:[]}=                    |
 | =events.list=        |                                  | =[{name, doc}]=                                    |
 
@@ -344,7 +379,7 @@ The window object:
 | =window.get=             | =id?=                                                                    | window          |
 | =window.focused=         |                                                                          | window or null  |
 | =window.focus=           | =id=                                                                     | window: switches to its tag and output, restores it if minimized |
-| =window.close=           | =id=                                                                     | ={ok}=: asks it to close, as the close key does |
+| =window.close=           | =id=                                                                     | ={ok}=: asks it to close, as the close key does; =refused= for a window embedded in an Emacs buffer (killing the buffer is cmacs's) |
 | =window.set_geometry=    | =id?=, =x?=, =y?=, =width?=, =height?=, =relative_to?=, =units?=          | window          |
 | =window.move_by=         | =id?=, =dx?=, =dy?=, =dwidth?=, =dheight?=                                | window          |
 | =window.center=          | =id?=, =width?=, =height?=                                               | window: floated, centred on its output's window area |
@@ -354,7 +389,7 @@ The window object:
 | =window.set_below=       | =id?=, =value?=: floating, but behind the tiles                          | window          |
 | =window.set_minimized=   | =id?=, =value?=, =monitor?=, =tags?=/=tag?= (where a restore lands)       | window          |
 | =window.set_urgent=      | =id?=, =value?=                                                          | window          |
-| =window.set_opacity=     | =id?=, =opacity= (0.0 -- 1.0); pins it, so focus dimming keeps it (0.0 sets transparent and unpins) | window          |
+| =window.set_opacity=     | =id?=, =opacity= (0.0 -- 1.0); pins it, so focus dimming keeps it (0.0 sets transparent and unpins); =refused= for an embedded window | window          |
 | =window.set_tags=        | =id?=, =tags=/=tag=: tags of its own output                              | window          |
 | =window.send_to_monitor= | =id?=, =monitor=, =tags?=/=tag?= (default: what that output shows)        | window          |
 | =window.swap=            | =id?=, =with=: two windows trade tiling slots                            | ={ok}=          |
@@ -421,10 +456,10 @@ The monitor object:
 | =keyboard.get_layout= |                                                | ={name, index}= |
 | =keyboard.set_layout= | =layout= (="next"=, ="prev"= or an index)       | ={name, index}= |
 | =keymode.get=         |                                                | the mode's name |
-| =keymode.set=         | =mode= (="default"= leaves)                     | the mode now in force |
+| =keymode.set=         | =mode= (="default"= leaves); =not found= for a mode no keybind declares | the mode now in force |
 | =keybinds.list=       |                                                | =[{key, action, arg, desc, mode}]= |
-| =key.dispatch=        | =key= (="Super+Return"=)                        | =true= if something was bound to it |
-| =action.run=          | =name= (an action nick, ="tag-view"=), =arg?=    | =true= if it did something |
+| =key.dispatch=        | =key= (="Super+Return"=)                        | =true= if something was bound to it; =refused= while locked |
+| =action.run=          | =name= (an action nick, ="tag-view"=), =arg?=    | =true= if it did something; =refused= while locked |
 
 *** Tag transitions
 
@@ -444,7 +479,7 @@ The monitor object:
 
 =spawn= starts the program from the compositor and registers where its first window goes -- tags, output, floating geometry -- keyed by the pid it started, because a window is matched to a pid when it maps. A program that hands its window to an already-running instance (a browser's remote, most flatpaks, =emacsclient=) maps it under another pid and the placement does not apply; subscribe to =window.added= and place it then. Without a placement the window goes where any new window goes.
 
-Methods that act on the screen -- focus, typing, keys, screenshots, viewing tags, the pointer -- answer =refused= while the session is locked.
+Methods that act on the screen -- focus, typing, keys (=key.dispatch=), actions (=action.run=), spawning, screenshots, viewing tags, the pointer -- answer =refused= while the session is locked; =gowl.command= gets the text dialect's refusals ([[#locked-session][While the session is locked]]), and its =unlock= is refused like the text command's.
 
 ** Events
 :PROPERTIES:

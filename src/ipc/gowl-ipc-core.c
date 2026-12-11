@@ -57,6 +57,108 @@ json_finish(JsonBuilder *b)
 	return out;
 }
 
+/*
+ * Adds a string a client or the system chose -- a title, an app id, a
+ * mode name -- repaired to valid UTF-8 first.  json-glib writes what it
+ * is given byte for byte, so a Latin-1 X11 title made the whole reply
+ * invalid JSON.  Valid strings, nearly all, cost one scan.
+ */
+static void
+add_text(JsonBuilder *b, const gchar *s)
+{
+	g_autofree gchar *valid = NULL;
+
+	if (s == NULL)
+		s = "";
+	if (!g_utf8_validate(s, -1, NULL)) {
+		valid = g_utf8_make_valid(s, -1);
+		s = valid;
+	}
+	json_builder_add_string_value(b, s);
+}
+
+/*
+ * gowl_compositor_ipc_refuse_locked:
+ * @self: the compositor
+ * @error: (out) (optional): set to %GOWL_IPC_ERROR_REFUSED when locked
+ *
+ * The one check every IPC path that acts on the screen makes while the
+ * session is locked: focusing, viewing tags, running a keybind or an
+ * action (which can spawn, close, move or type), keys, the pointer,
+ * screenshots.  Both dialects ask this, so they cannot disagree about
+ * what a locked session allows.  Queries stay answerable -- a bar still
+ * draws over a lock screen's edges, and `locked' must be askable.
+ *
+ * Not in a header: every header under src/ipc is installed as public
+ * API, and this is not.  gowl-ipc-methods.c declares it itself.
+ *
+ * Returns: %TRUE when the session is locked and the caller must refuse
+ */
+gboolean
+gowl_compositor_ipc_refuse_locked(GowlCompositor *self, GError **error)
+{
+	if (!gowl_compositor_is_locked(self))
+		return FALSE;
+	g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+	                    "the session is locked");
+	return TRUE;
+}
+
+/*
+ * gowl_compositor_ipc_mode_declared:
+ * @self: the compositor
+ * @mode: a key mode name
+ *
+ * Whether entering @mode leaves any key bound.  `default' always does;
+ * any other mode exists only as the `mode:' of a keybind.  Entering one
+ * no bind declares -- a typo, `mode resise' -- silently disabled every
+ * default-mode bind, with no bind to leave it by: the keyboard reached
+ * applications and nothing else until a script put it back.
+ *
+ * Shared with gowl-ipc-methods.c like gowl_compositor_ipc_refuse_locked().
+ *
+ * Returns: %TRUE when @mode is `default' (or empty) or some keybind
+ *   declares it
+ */
+gboolean
+gowl_compositor_ipc_mode_declared(GowlCompositor *self, const gchar *mode)
+{
+	GArray *kbs;
+	guint i;
+
+	if (mode == NULL || *mode == '\0' || g_strcmp0(mode, "default") == 0)
+		return TRUE;
+	kbs = self->config != NULL ? gowl_config_get_keybinds(self->config)
+	                           : NULL;
+	for (i = 0; kbs != NULL && i < kbs->len; i++)
+		if (g_strcmp0(g_array_index(kbs, GowlKeybindEntry, i).mode,
+		              mode) == 0)
+			return TRUE;
+	return FALSE;
+}
+
+/*
+ * The text commands that act on the screen, refused while the session
+ * is locked: they focus, switch tags, press keys or run actions behind
+ * the lock screen.  `tray' only for its verbs that click (its `list' is
+ * a query).  Module commands are the modules' own business.
+ */
+static const gchar *const refused_while_locked[] = {
+	"focus", "view", "dispatch", "action", NULL
+};
+
+static gboolean
+text_refused_while_locked(const gchar *word, const gchar *args)
+{
+	guint i;
+
+	for (i = 0; refused_while_locked[i] != NULL; i++)
+		if (g_strcmp0(word, refused_while_locked[i]) == 0)
+			return TRUE;
+	return g_strcmp0(word, "tray") == 0 && args != NULL && *args != '\0'
+	       && !g_str_has_prefix(args, "list");
+}
+
 static void
 add_client(JsonBuilder *b, GowlClient *c)
 {
@@ -64,9 +166,9 @@ add_client(JsonBuilder *b, GowlClient *c)
 	json_builder_set_member_name(b, "id");
 	json_builder_add_int_value(b, c->id);
 	json_builder_set_member_name(b, "app_id");
-	json_builder_add_string_value(b, c->app_id != NULL ? c->app_id : "");
+	add_text(b, c->app_id);
 	json_builder_set_member_name(b, "title");
-	json_builder_add_string_value(b, c->title != NULL ? c->title : "");
+	add_text(b, c->title);
 	json_builder_set_member_name(b, "pid");
 	json_builder_add_int_value(b, gowl_client_get_pid(c));
 	json_builder_set_member_name(b, "tags");
@@ -126,18 +228,13 @@ add_monitor(GowlCompositor *self, JsonBuilder *b, GowlMonitor *m)
 	json_builder_set_member_name(b, "name");
 	json_builder_add_string_value(b,
 		m->wlr_output != NULL ? m->wlr_output->name : "");
+	/* From the display's EDID: bytes a monitor chose. */
 	json_builder_set_member_name(b, "make");
-	json_builder_add_string_value(b,
-		m->wlr_output != NULL && m->wlr_output->make != NULL
-		? m->wlr_output->make : "");
+	add_text(b, m->wlr_output != NULL ? m->wlr_output->make : NULL);
 	json_builder_set_member_name(b, "model");
-	json_builder_add_string_value(b,
-		m->wlr_output != NULL && m->wlr_output->model != NULL
-		? m->wlr_output->model : "");
+	add_text(b, m->wlr_output != NULL ? m->wlr_output->model : NULL);
 	json_builder_set_member_name(b, "serial");
-	json_builder_add_string_value(b,
-		m->wlr_output != NULL && m->wlr_output->serial != NULL
-		? m->wlr_output->serial : "");
+	add_text(b, m->wlr_output != NULL ? m->wlr_output->serial : NULL);
 	json_builder_set_member_name(b, "focused");
 	json_builder_add_boolean_value(b, m == self->selmon);
 	json_builder_set_member_name(b, "enabled");
@@ -276,7 +373,7 @@ static const gchar *const help_text =
 	"pointer-confine [on|off|toggle|state] | "
 	"tray [list|activate|menu|secondary KEY] | "
 	"tag-transition [NAME|next|prev|random|none|list] | "
-	"lock | unlock | locked | "
+	"lock | locked | "
 	"reload | version | ping | subscribe | help";
 
 /**
@@ -312,6 +409,13 @@ gowl_compositor_ipc_command(
 			args++;
 	} else {
 		word = g_strdup(line);
+	}
+
+	if (text_refused_while_locked(word, args)) {
+		g_autoptr(GError) error = NULL;
+
+		if (gowl_compositor_ipc_refuse_locked(self, &error))
+			return g_strdup_printf("ERROR %s", error->message);
 	}
 
 	if (g_strcmp0(word, "help") == 0)
@@ -429,9 +533,17 @@ gowl_compositor_ipc_command(
 		return g_strdup(e != NULL && e->name != NULL ? e->name : "");
 	}
 	if (g_strcmp0(word, "mode") == 0) {
-		if (args != NULL && *args != '\0')
+		g_autofree gchar *reply = NULL;
+
+		if (args != NULL && *args != '\0') {
+			if (!gowl_compositor_ipc_mode_declared(self, args)) {
+				reply = g_strdup_printf("ERROR no keybind is in "
+				                        "mode '%s'", args);
+				return g_utf8_make_valid(reply, -1);
+			}
 			gowl_compositor_set_key_mode(self, args);
-		return g_strdup(gowl_compositor_get_key_mode(self));
+		}
+		return g_utf8_make_valid(gowl_compositor_get_key_mode(self), -1);
 	}
 	if (g_strcmp0(word, "keybinds") == 0) {
 		GArray *kbs = self->config != NULL
@@ -453,11 +565,11 @@ gowl_compositor_ipc_command(
 			json_builder_set_member_name(b, "action");
 			json_builder_add_string_value(b, v != NULL ? v->value_nick : "");
 			json_builder_set_member_name(b, "arg");
-			json_builder_add_string_value(b, kb->arg != NULL ? kb->arg : "");
+			add_text(b, kb->arg);
 			json_builder_set_member_name(b, "desc");
-			json_builder_add_string_value(b, kb->desc != NULL ? kb->desc : "");
+			add_text(b, kb->desc);
 			json_builder_set_member_name(b, "mode");
-			json_builder_add_string_value(b, kb->mode != NULL ? kb->mode : "default");
+			add_text(b, kb->mode != NULL ? kb->mode : "default");
 			json_builder_end_object(b);
 		}
 		json_builder_end_array(b);
@@ -654,11 +766,9 @@ gowl_compositor_ipc_command(
 			else
 				json_builder_add_null_value(b);
 			json_builder_set_member_name(b, "app_id");
-			json_builder_add_string_value(b,
-				(cc != NULL && cc->app_id != NULL) ? cc->app_id : "");
+			add_text(b, cc != NULL ? cc->app_id : NULL);
 			json_builder_set_member_name(b, "title");
-			json_builder_add_string_value(b,
-				(cc != NULL && cc->title != NULL) ? cc->title : "");
+			add_text(b, cc != NULL ? cc->title : NULL);
 			json_builder_set_member_name(b, "by_rule");
 			json_builder_add_boolean_value(b,
 				cc != NULL && self->confine_by_rule);
@@ -726,17 +836,16 @@ gowl_compositor_ipc_command(
 				GowlTrayItem *it = g_ptr_array_index(items, i);
 
 				json_builder_begin_object(b);
+				/* All four come from the item's own
+				 * D-Bus properties. */
 				json_builder_set_member_name(b, "key");
-				json_builder_add_string_value(b, it->key);
+				add_text(b, it->key);
 				json_builder_set_member_name(b, "id");
-				json_builder_add_string_value(b,
-					it->id != NULL ? it->id : "");
+				add_text(b, it->id);
 				json_builder_set_member_name(b, "title");
-				json_builder_add_string_value(b,
-					it->title != NULL ? it->title : "");
+				add_text(b, it->title);
 				json_builder_set_member_name(b, "status");
-				json_builder_add_string_value(b,
-					it->status != NULL ? it->status : "");
+				add_text(b, it->status);
 				json_builder_end_object(b);
 			}
 			json_builder_end_array(b);
@@ -835,12 +944,18 @@ gowl_compositor_ipc_command(
 		return g_strdup("OK");
 	}
 	if (g_strcmp0(word, "unlock") == 0) {
-		/* The administrative override: no password.  It is reachable
-		 * only through a socket in the user's own runtime directory,
-		 * which is to say only from inside the session that is already
-		 * unlocked enough to run this. */
-		gowl_compositor_unlock_session(self);
-		return g_strdup("OK");
+		/* There is no unlock from the socket.  It used to open the
+		 * session with no password -- and any process of the user's
+		 * can reach the socket, including one left running by
+		 * whoever walked away from the machine and anything started
+		 * since, which is exactly who a lock screen is locked
+		 * against.  The session opens through the lock program
+		 * (PAM) or `loginctl unlock-session' (polkit).  Nothing in
+		 * gowl or cmacs used this (cmacs's `gowl-unlock' calls the
+		 * compositor directly). */
+		return g_strdup("ERROR the socket cannot unlock the session; "
+		                "unlock through the lock screen, or "
+		                "`loginctl unlock-session'");
 	}
 	if (g_strcmp0(word, "reload") == 0
 	    || g_strcmp0(word, "reload_config") == 0

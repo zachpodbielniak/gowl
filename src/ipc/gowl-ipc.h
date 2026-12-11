@@ -74,6 +74,45 @@ G_BEGIN_DECLS
  */
 #define GOWL_IPC_MAX_PENDING (16 * 1024 * 1024)
 
+/**
+ * GOWL_IPC_MAX_BATCH:
+ *
+ * The most requests one JSON-RPC batch may hold.  A longer batch is
+ * refused whole, before any of it runs.  A batch's replies are built
+ * inside one event-loop callback, so without a bound a short line of
+ * cheap requests asking for large answers (`rpc.discover' is ~25 KiB)
+ * grew the compositor by gigabytes before the first byte went out.
+ */
+#define GOWL_IPC_MAX_BATCH (256)
+
+/**
+ * GOWL_IPC_MAX_FILTERS:
+ *
+ * The most event-name patterns one connection may subscribe with.
+ * Every pattern is matched against every event, so the filter list is
+ * paid for on every frame; this keeps that cost fixed.
+ */
+#define GOWL_IPC_MAX_FILTERS (64)
+
+/**
+ * GOWL_IPC_MAX_CLIENTS:
+ *
+ * The most connections the socket holds at once.  A connection past
+ * this is sent one error line and closed.
+ */
+#define GOWL_IPC_MAX_CLIENTS (128)
+
+/**
+ * GOWL_IPC_ACCEPT_BACKOFF_MS:
+ *
+ * How long the socket stops accepting after accept() fails for want of
+ * file descriptors (EMFILE, ENFILE) or memory.  The pending connection
+ * stays queued, so the listening fd stays readable: without the pause
+ * the event loop would call accept() again at once, forever, at 100%
+ * CPU.
+ */
+#define GOWL_IPC_ACCEPT_BACKOFF_MS (250)
+
 #define GOWL_TYPE_IPC (gowl_ipc_get_type())
 
 G_DECLARE_FINAL_TYPE(GowlIpc, gowl_ipc, GOWL, IPC, GObject)

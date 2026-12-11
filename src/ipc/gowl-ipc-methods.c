@@ -61,6 +61,25 @@
 #include <math.h>
 #include <sys/types.h>
 
+/* Defined in gowl-ipc-core.c and shared by both dialects; declared here
+ * rather than in a header because every header under src/ipc is
+ * installed as public API, and these are not. */
+gboolean gowl_compositor_ipc_refuse_locked (GowlCompositor *self,
+                                            GError        **error);
+gboolean gowl_compositor_ipc_mode_declared (GowlCompositor *self,
+                                            const gchar    *mode);
+
+/*
+ * The largest coordinate magnitude and window size a request may ask
+ * for.  32767 is what X11 can express (a CARD16 size, an INT16
+ * position), so no real window is larger -- and it leaves every sum the
+ * core makes of a position and a size (applybounds' x + width, a
+ * centre's (area - width) / 2) far inside a gint.  Asking for 2^31 px
+ * used to overflow in that arithmetic and abort the compositor in
+ * wlr_render_pass_add_rect(): one line to the socket took the desktop.
+ */
+#define GOWL_IPC_MAX_EXTENT (32767)
+
 /* How far up the process tree "mine" looks for the caller. */
 #define GOWL_IPC_PPID_DEPTH (64)
 
@@ -363,14 +382,33 @@ refuse_embedded(GowlClient *c, GError **error)
 	return TRUE;
 }
 
+/* The shared check (gowl-ipc-core.c), so the dialects agree. */
 static gboolean
 refuse_locked(GowlCompositor *self, GError **error)
 {
-	if (!gowl_compositor_is_locked(self))
-		return FALSE;
-	g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
-	                    "the session is locked");
-	return TRUE;
+	return gowl_compositor_ipc_refuse_locked(self, error);
+}
+
+/*
+ * Adds a string a client chose -- a title, an app id, a command line --
+ * repaired to valid UTF-8.  json-glib writes strings out byte for byte,
+ * so one Latin-1 X11 title made `windows.list' invalid JSON, and the
+ * same title in a `window.changed' event broke the stream of every JSON
+ * subscriber.  The transport repairs whole lines too; this is where the
+ * bytes come in, so the structured value is right as well.
+ */
+static void
+add_text(JsonBuilder *b, const gchar *s)
+{
+	g_autofree gchar *valid = NULL;
+
+	if (s == NULL)
+		s = "";
+	if (!g_utf8_validate(s, -1, NULL)) {
+		valid = g_utf8_make_valid(s, -1);
+		s = valid;
+	}
+	json_builder_add_string_value(b, s);
 }
 
 /*
@@ -426,9 +464,9 @@ add_window(GowlCompositor *self, JsonBuilder *b, GowlClient *c,
 	json_builder_set_member_name(b, "id");
 	json_builder_add_int_value(b, c->id);
 	json_builder_set_member_name(b, "app_id");
-	json_builder_add_string_value(b, c->app_id != NULL ? c->app_id : "");
+	add_text(b, c->app_id);
 	json_builder_set_member_name(b, "title");
-	json_builder_add_string_value(b, c->title != NULL ? c->title : "");
+	add_text(b, c->title);
 	json_builder_set_member_name(b, "pid");
 	json_builder_add_int_value(b, pid);
 	json_builder_set_member_name(b, "monitor");
@@ -543,12 +581,13 @@ add_monitor(GowlCompositor *self, JsonBuilder *b, GowlMonitor *m)
 	json_builder_begin_object(b);
 	json_builder_set_member_name(b, "name");
 	json_builder_add_string_value(b, mon_name(m));
+	/* From the display's EDID: bytes a monitor chose. */
 	json_builder_set_member_name(b, "make");
-	json_builder_add_string_value(b, o != NULL && o->make != NULL ? o->make : "");
+	add_text(b, o != NULL ? o->make : NULL);
 	json_builder_set_member_name(b, "model");
-	json_builder_add_string_value(b, o != NULL && o->model != NULL ? o->model : "");
+	add_text(b, o != NULL ? o->model : NULL);
 	json_builder_set_member_name(b, "serial");
-	json_builder_add_string_value(b, o != NULL && o->serial != NULL ? o->serial : "");
+	add_text(b, o != NULL ? o->serial : NULL);
 	json_builder_set_member_name(b, "focused");
 	json_builder_add_boolean_value(b, m == self->selmon);
 	json_builder_set_member_name(b, "enabled");
@@ -640,11 +679,97 @@ string_node(const gchar *s)
 {
 	JsonNode *n = json_node_new(JSON_NODE_VALUE);
 
+	if (s != NULL && !g_utf8_validate(s, -1, NULL)) {
+		g_autofree gchar *valid = g_utf8_make_valid(s, -1);
+
+		json_node_set_string(n, valid);
+		return n;
+	}
 	json_node_set_string(n, s != NULL ? s : "");
 	return n;
 }
 
 /* ── Geometry arithmetic ─────────────────────────────────────────── */
+
+/*
+ * The box every output together covers, in layout coordinates: what a
+ * position is clamped around.  0,0 0x0 with no outputs.
+ */
+static struct wlr_box
+layout_bounds(GowlCompositor *self)
+{
+	struct wlr_box b = { 0, 0, 0, 0 };
+	gint64 x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+	gboolean any = FALSE;
+	GList *l;
+
+	for (l = self->monitors; l != NULL; l = l->next) {
+		const struct wlr_box *mb = &((GowlMonitor *)l->data)->m;
+
+		if (!any || mb->x < x1)
+			x1 = mb->x;
+		if (!any || mb->y < y1)
+			y1 = mb->y;
+		if (!any || (gint64)mb->x + mb->width > x2)
+			x2 = (gint64)mb->x + mb->width;
+		if (!any || (gint64)mb->y + mb->height > y2)
+			y2 = (gint64)mb->y + mb->height;
+		any = TRUE;
+	}
+	/* Outputs come from the backend at sane positions; clamp anyway,
+	 * so nothing below can overflow whatever they say. */
+	b.x = (gint)CLAMP(x1, -GOWL_IPC_MAX_EXTENT, GOWL_IPC_MAX_EXTENT);
+	b.y = (gint)CLAMP(y1, -GOWL_IPC_MAX_EXTENT, GOWL_IPC_MAX_EXTENT);
+	b.width = (gint)CLAMP(x2 - b.x, 0, 2 * GOWL_IPC_MAX_EXTENT);
+	b.height = (gint)CLAMP(y2 - b.y, 0, 2 * GOWL_IPC_MAX_EXTENT);
+	return b;
+}
+
+/*
+ * Turns a requested rectangle, in doubles so nothing has overflowed yet,
+ * into one the core can do arithmetic with: sizes 1..GOWL_IPC_MAX_EXTENT,
+ * and the corner no further than GOWL_IPC_MAX_EXTENT outside the box
+ * the outputs cover.  So |x| and |x + width| stay within a few times
+ * 32767 whatever was asked -- a window can still be put mostly off
+ * screen, which a program sliding one away wants, but not 2^31 px off.
+ *
+ * A size below 1 is an error, not a clamp: 0x0 is a mistake the caller
+ * should hear about.  NaN fails the same test.
+ */
+static gboolean
+clamp_box(GowlCompositor *self, gdouble x, gdouble y, gdouble w, gdouble h,
+          struct wlr_box *out, GError **error)
+{
+	struct wlr_box lb = layout_bounds(self);
+
+	if (!(w >= 0.5) || !(h >= 0.5) || isnan(x) || isnan(y)) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
+		            "a window needs a size of at least 1x1, not %.0fx%.0f",
+		            isnan(w) ? 0.0 : w, isnan(h) ? 0.0 : h);
+		return FALSE;
+	}
+	w = CLAMP(w, 1.0, (gdouble)GOWL_IPC_MAX_EXTENT);
+	h = CLAMP(h, 1.0, (gdouble)GOWL_IPC_MAX_EXTENT);
+	x = CLAMP(x, (gdouble)lb.x - GOWL_IPC_MAX_EXTENT,
+	          (gdouble)lb.x + lb.width + GOWL_IPC_MAX_EXTENT);
+	y = CLAMP(y, (gdouble)lb.y - GOWL_IPC_MAX_EXTENT,
+	          (gdouble)lb.y + lb.height + GOWL_IPC_MAX_EXTENT);
+	out->x = (gint)lround(x);
+	out->y = (gint)lround(y);
+	out->width = (gint)lround(w);
+	out->height = (gint)lround(h);
+	return TRUE;
+}
+
+/* A stage size from a request: 0 (the default) up to the largest window
+ * anything may be, so the stage's headless output cannot be asked for
+ * 2^31 px. */
+static gint
+stage_extent(JsonObject *p, const gchar *key)
+{
+	return (gint)CLAMP(json_object_get_int_member_with_default(p, key, 0),
+	                   0, GOWL_IPC_MAX_EXTENT);
+}
 
 /*
  * Turns a requested rectangle into layout coordinates.
@@ -661,9 +786,9 @@ string_node(const gchar *s)
  * Members not given keep @cur's value.
  */
 static gboolean
-resolve_box(JsonObject *spec, GowlMonitor *m, const struct wlr_box *cur,
-            const gchar *relative_to, const gchar *units,
-            struct wlr_box *out, GError **error)
+resolve_box(GowlCompositor *self, JsonObject *spec, GowlMonitor *m,
+            const struct wlr_box *cur, const gchar *relative_to,
+            const gchar *units, struct wlr_box *out, GError **error)
 {
 	const struct wlr_box *ref;
 	struct wlr_box zero = { 0, 0, 0, 0 };
@@ -733,17 +858,9 @@ resolve_box(JsonObject *spec, GowlMonitor *m, const struct wlr_box *cur,
 		h *= ref->height;
 	}
 
-	out->x = ref->x + (gint)lround(x);
-	out->y = ref->y + (gint)lround(y);
-	out->width = (gint)lround(w);
-	out->height = (gint)lround(h);
-	if (out->width < 1 || out->height < 1) {
-		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
-		            "a window needs a size of at least 1x1, not %dx%d",
-		            out->width, out->height);
-		return FALSE;
-	}
-	return TRUE;
+	/* Still doubles: 1e300 or a width of 2^31 has not been turned
+	 * into an int yet, which is where it used to wrap. */
+	return clamp_box(self, ref->x + x, ref->y + y, w, h, out, error);
 }
 
 /*
@@ -828,7 +945,7 @@ m_gowl_command(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	json_builder_set_member_name(b, "ok");
 	json_builder_add_boolean_value(b, ok);
 	json_builder_set_member_name(b, "reply");
-	json_builder_add_string_value(b, reply);
+	add_text(b, reply);
 	/* A query's reply is JSON already; hand it over parsed, so the
 	 * caller does not decode a string inside a string. */
 	if (reply[0] == '{' || reply[0] == '[' || g_strcmp0(reply, "null") == 0) {
@@ -901,7 +1018,7 @@ m_gowl_state(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	json_builder_set_member_name(b, "locked");
 	json_builder_add_boolean_value(b, gowl_compositor_is_locked(self));
 	json_builder_set_member_name(b, "keymode");
-	json_builder_add_string_value(b, gowl_compositor_get_key_mode(self));
+	add_text(b, gowl_compositor_get_key_mode(self));
 	json_builder_set_member_name(b, "keyboard_layout");
 	json_builder_begin_object(b);
 	json_builder_set_member_name(b, "name");
@@ -1061,7 +1178,10 @@ m_window_close(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	if (self == NULL)
 		return NULL;
 	c = param_window(self, p, "id", FALSE, error);
-	if (c == NULL)
+	/* An embedded window is part of an Emacs buffer: closing it is
+	 * cmacs's to do (killing the buffer), or the buffer is left
+	 * showing a window that is gone. */
+	if (c == NULL || refuse_embedded(c, error))
 		return NULL;
 	gowl_client_close(c);
 	return ok_node();
@@ -1088,7 +1208,7 @@ m_window_set_geometry(GowlIpc *ipc, const GowlIpcCaller *caller,
 	c = param_window(self, p, "id", TRUE, error);
 	if (c == NULL || refuse_embedded(c, error))
 		return NULL;
-	if (!resolve_box(p, c->mon, &c->geom,
+	if (!resolve_box(self, p, c->mon, &c->geom,
 	                 str_member(p, "relative_to", "layout"),
 	                 str_member(p, "units", "px"), &box, error))
 		return NULL;
@@ -1104,6 +1224,7 @@ m_window_move_by(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	g_autoptr(GowlCompositor) self = comp_get(data, error);
 	GowlClient *c;
 	struct wlr_box box;
+	gdouble x, y, w, h;
 
 	(void)ipc;
 	if (self == NULL)
@@ -1111,17 +1232,20 @@ m_window_move_by(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	c = param_window(self, p, "id", TRUE, error);
 	if (c == NULL || refuse_embedded(c, error))
 		return NULL;
-	box = c->geom;
-	box.x += (gint)param_int(p, "dx", 0);
-	box.y += (gint)param_int(p, "dy", 0);
-	box.width += (gint)param_int(p, "dwidth", 0);
-	box.height += (gint)param_int(p, "dheight", 0);
-	if (box.width < 1 || box.height < 1) {
+	/* Summed as doubles: a gint64 delta added to a gint wrapped,
+	 * and dx = 2^31 - 1 came back as a large negative position. */
+	x = (gdouble)c->geom.x + (gdouble)param_int(p, "dx", 0);
+	y = (gdouble)c->geom.y + (gdouble)param_int(p, "dy", 0);
+	w = (gdouble)c->geom.width + (gdouble)param_int(p, "dwidth", 0);
+	h = (gdouble)c->geom.height + (gdouble)param_int(p, "dheight", 0);
+	if (w < 1.0 || h < 1.0) {
 		g_set_error_literal(error, GOWL_IPC_ERROR,
 		                    GOWL_IPC_ERROR_INVALID_PARAMS,
 		                    "that would leave the window smaller than 1x1");
 		return NULL;
 	}
+	if (!clamp_box(self, x, y, w, h, &box, error))
+		return NULL;
 	place_window(self, c, &box);
 	return window_node(self, c, caller);
 }
@@ -1134,6 +1258,7 @@ m_window_center(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	g_autoptr(GowlCompositor) self = comp_get(data, error);
 	GowlClient *c;
 	struct wlr_box box;
+	gdouble w, h;
 
 	(void)ipc;
 	if (self == NULL)
@@ -1146,16 +1271,24 @@ m_window_center(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		                    "the window is on no output");
 		return NULL;
 	}
-	box.width = (gint)param_int(p, "width", c->geom.width);
-	box.height = (gint)param_int(p, "height", c->geom.height);
-	if (box.width < 1 || box.height < 1) {
+	/* The size is clamped first and the corner worked out from the
+	 * clamped size, so a huge width still centres (as far off both
+	 * edges as the clamp allows) instead of wrapping. */
+	w = (gdouble)param_int(p, "width", c->geom.width);
+	h = (gdouble)param_int(p, "height", c->geom.height);
+	if (w < 1.0 || h < 1.0) {
 		g_set_error_literal(error, GOWL_IPC_ERROR,
 		                    GOWL_IPC_ERROR_INVALID_PARAMS,
 		                    "a window needs a size of at least 1x1");
 		return NULL;
 	}
-	box.x = c->mon->w.x + (c->mon->w.width - box.width) / 2;
-	box.y = c->mon->w.y + (c->mon->w.height - box.height) / 2;
+	w = MIN(w, (gdouble)GOWL_IPC_MAX_EXTENT);
+	h = MIN(h, (gdouble)GOWL_IPC_MAX_EXTENT);
+	if (!clamp_box(self,
+	               c->mon->w.x + floor((c->mon->w.width - w) / 2.0),
+	               c->mon->w.y + floor((c->mon->w.height - h) / 2.0),
+	               w, h, &box, error))
+		return NULL;
 	place_window(self, c, &box);
 	return window_node(self, c, caller);
 }
@@ -1321,7 +1454,9 @@ m_window_set_opacity(GowlIpc *ipc, const GowlIpcCaller *caller,
 	if (self == NULL)
 		return NULL;
 	c = param_window(self, p, "id", TRUE, error);
-	if (c == NULL)
+	/* An embedded window is drawn as part of an Emacs buffer, whose
+	 * look is cmacs's to set. */
+	if (c == NULL || refuse_embedded(c, error))
 		return NULL;
 	v = param_double(p, "opacity", 1.0);
 	if (v < 0.0 || v > 1.0) {
@@ -1562,12 +1697,14 @@ m_window_process(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	json_builder_add_int_value(b, info->pid);
 	json_builder_set_member_name(b, "ppid");
 	json_builder_add_int_value(b, ppid);
+	/* Straight out of /proc: a command line and a directory name are
+	 * any bytes at all. */
 	json_builder_set_member_name(b, "comm");
-	json_builder_add_string_value(b, info->comm != NULL ? info->comm : "");
+	add_text(b, info->comm);
 	json_builder_set_member_name(b, "cmdline");
-	json_builder_add_string_value(b, info->cmdline != NULL ? info->cmdline : "");
+	add_text(b, info->cmdline);
 	json_builder_set_member_name(b, "cwd");
-	json_builder_add_string_value(b, info->cwd != NULL ? info->cwd : "");
+	add_text(b, info->cwd);
 	json_builder_end_object(b);
 	gowl_process_info_free(info);
 	return builder_finish(b);
@@ -1770,8 +1907,7 @@ m_window_stage(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	if (c == NULL)
 		return NULL;
 	if (!gowl_compositor_stage_client(self, c,
-	        (gint)json_object_get_int_member_with_default(p, "width", 0),
-	        (gint)json_object_get_int_member_with_default(p, "height", 0),
+	        stage_extent(p, "width"), stage_extent(p, "height"),
 	        &local)) {
 		g_set_error_literal(error, GOWL_IPC_ERROR,
 		                    GOWL_IPC_ERROR_INVALID_PARAMS, local->message);
@@ -1836,8 +1972,7 @@ m_window_stage_resize(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	if (c == NULL)
 		return NULL;
 	gowl_compositor_resize_staged(self, c,
-		(gint)json_object_get_int_member(p, "width"),
-		(gint)json_object_get_int_member(p, "height"));
+		stage_extent(p, "width"), stage_extent(p, "height"));
 	return staged_node(self, c);
 }
 
@@ -1905,8 +2040,12 @@ pointer_step(JsonObject *step, GArray *out, GError **error)
 			}
 		}
 	} else if (g_strcmp0(type, "scroll") == 0) {
-		gdouble dx = json_object_get_double_member_with_default(step, "dx", 0.0);
-		gdouble dy = json_object_get_double_member_with_default(step, "dy", 0.0);
+		/* Notches; a thousand is more than any wheel turns, and
+		 * keeps dy * 120 inside the gint32 it is stored in. */
+		gdouble dx = CLAMP(json_object_get_double_member_with_default(
+		                       step, "dx", 0.0), -1000.0, 1000.0);
+		gdouble dy = CLAMP(json_object_get_double_member_with_default(
+		                       step, "dy", 0.0), -1000.0, 1000.0);
 
 		ev.kind = GOWL_STAGE_POINTER_AXIS;
 		if (dy != 0.0) {
@@ -2126,30 +2265,46 @@ m_layout_set_nmaster(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	return layout_of(self, m);
 }
 
-/* Resolves a JSON array of window ids, every one, or none. */
+/*
+ * Resolves a JSON array of window ids, every one, or none.
+ *
+ * Bounded by the windows there are: more ids than windows is an error
+ * before any is looked up, and a repeated id counts once.  The list is
+ * built by prepending and reversed once -- g_list_append() walks the
+ * whole list every time, and 60 000 copies of one id (480 KB, well
+ * inside a line) froze the compositor for 25 seconds.
+ */
 static GList *
 ids_to_clients(GowlCompositor *self, JsonArray *ids, GError **error)
 {
+	g_autoptr(GHashTable) seen = NULL;
 	GList *out = NULL;
-	guint i;
+	guint i, n = json_array_get_length(ids);
+	guint windows = g_list_length(self->clients);
 
-	for (i = 0; i < json_array_get_length(ids); i++) {
-		JsonNode *n = json_array_get_element(ids, i);
+	if (n > windows) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
+		            "%u ids for %u windows", n, windows);
+		return NULL;
+	}
+	seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+	for (i = 0; i < n; i++) {
+		JsonNode *node = json_array_get_element(ids, i);
 		GowlClient *c;
 
-		if (!JSON_NODE_HOLDS_VALUE(n)
-		    || json_node_get_value_type(n) != G_TYPE_INT64) {
+		if (!JSON_NODE_HOLDS_VALUE(node)
+		    || json_node_get_value_type(node) != G_TYPE_INT64) {
 			g_set_error(error, GOWL_IPC_ERROR,
 			            GOWL_IPC_ERROR_INVALID_PARAMS,
 			            "element %u is not a window id", i);
 			g_list_free(out);
 			return NULL;
 		}
-		c = client_find(self, (guint)json_node_get_int(n));
+		c = client_find(self, (guint)json_node_get_int(node));
 		if (c == NULL) {
 			g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
 			            "no window %" G_GINT64_FORMAT,
-			            json_node_get_int(n));
+			            json_node_get_int(node));
 			g_list_free(out);
 			return NULL;
 		}
@@ -2157,9 +2312,11 @@ ids_to_clients(GowlCompositor *self, JsonArray *ids, GError **error)
 			g_list_free(out);
 			return NULL;
 		}
-		out = g_list_append(out, c);
+		if (!g_hash_table_add(seen, c))
+			continue;
+		out = g_list_prepend(out, c);
 	}
-	return out;
+	return g_list_reverse(out);
 }
 
 /*
@@ -2322,7 +2479,8 @@ m_layout_apply(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		} else {
 			m = default_mon != NULL ? default_mon : c->mon;
 		}
-		if (!resolve_box(e, m, &c->geom, relative_to, units, &box, error)) {
+		if (!resolve_box(self, e, m, &c->geom, relative_to, units, &box,
+		                 error)) {
 			g_prefix_error(error, "windows[%u]: ", i);
 			goto fail;
 		}
@@ -2484,8 +2642,10 @@ m_monitor_configure(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	}
 	if (json_object_has_member(p, "x") || json_object_has_member(p, "y")) {
 		if (!gowl_monitor_set_position(m,
-		        (gint)param_int(p, "x", m->m.x),
-		        (gint)param_int(p, "y", m->m.y))) {
+		        (gint)CLAMP(param_int(p, "x", m->m.x),
+		                    -GOWL_IPC_MAX_EXTENT, GOWL_IPC_MAX_EXTENT),
+		        (gint)CLAMP(param_int(p, "y", m->m.y),
+		                    -GOWL_IPC_MAX_EXTENT, GOWL_IPC_MAX_EXTENT))) {
 			g_set_error_literal(error, GOWL_IPC_ERROR,
 			                    GOWL_IPC_ERROR_REFUSED,
 			                    "the output refused the position");
@@ -2757,10 +2917,20 @@ m_keymode_set(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 {
 	g_autoptr(GowlCompositor) self = comp_get(data, error);
 
+	const gchar *mode = json_object_get_string_member(p, "mode");
+
 	(void)ipc; (void)caller;
 	if (self == NULL)
 		return NULL;
-	gowl_compositor_set_key_mode(self, json_object_get_string_member(p, "mode"));
+	/* A mode no bind declares leaves no key bound, not even one to
+	 * get back out; see gowl_compositor_ipc_mode_declared(). */
+	if (!gowl_compositor_ipc_mode_declared(self, mode)) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
+		            "no keybind is in mode '%s' (keybinds.list shows "
+		            "the modes in use)", mode);
+		return NULL;
+	}
+	gowl_compositor_set_key_mode(self, mode);
 	return string_node(gowl_compositor_get_key_mode(self));
 }
 
@@ -2793,7 +2963,9 @@ m_key_dispatch(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	guint mods, sym;
 
 	(void)ipc; (void)caller;
-	if (self == NULL)
+	/* A keybind can spawn, close, move or type: behind the lock
+	 * screen, nothing of the sort. */
+	if (self == NULL || refuse_locked(self, error))
 		return NULL;
 	if (!gowl_keybind_parse(key, &mods, &sym)) {
 		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_INVALID_PARAMS,
@@ -2815,7 +2987,9 @@ m_action_run(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	GowlKeybindEntry kb;
 
 	(void)ipc; (void)caller;
-	if (self == NULL)
+	/* An action is what a keybind runs (spawn among them): refused
+	 * while locked like key.dispatch. */
+	if (self == NULL || refuse_locked(self, error))
 		return NULL;
 	norm = g_strdup(json_object_get_string_member(p, "name"));
 	g_strdelimit(norm, "_", '-');
@@ -2961,8 +3135,7 @@ m_spawn(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	/* Staged: no tag, no monitor, no float box -- the stage is all. */
 	if (json_object_get_boolean_member_with_default(p, "stage", FALSE)) {
 		gowl_compositor_stage_pid(self, (pid_t)pid,
-			(gint)json_object_get_int_member_with_default(p, "width", 0),
-			(gint)json_object_get_int_member_with_default(p, "height", 0));
+			stage_extent(p, "width"), stage_extent(p, "height"));
 		o = json_object_new();
 		json_object_set_int_member(o, "pid", pid);
 		json_object_set_boolean_member(o, "staged", TRUE);
@@ -2991,7 +3164,8 @@ m_spawn(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 			cur.x = at->w.x + (at->w.width - cur.width) / 2;
 			cur.y = at->w.y + (at->w.height - cur.height) / 2;
 		}
-		if (!resolve_box(p, at, &cur, str_member(p, "relative_to", "area"),
+		if (!resolve_box(self, p, at, &cur,
+		                 str_member(p, "relative_to", "area"),
 		                 str_member(p, "units", "px"), &box, error))
 			return NULL;
 		gowl_compositor_prefloat_pid_with_hint(self, (pid_t)pid,

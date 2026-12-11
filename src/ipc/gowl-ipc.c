@@ -22,7 +22,7 @@
  * src/ipc/gowl-ipc-core.c answers the text commands and
  * src/ipc/gowl-ipc-methods.c the JSON-RPC methods.
  *
- * Three rules this file keeps, each the fix for a way the socket used to
+ * Four rules this file keeps, each the fix for a way the socket used to
  * be able to hurt the compositor it runs inside:
  *
  *   1. NOTHING BLOCKS.  Output is queued per connection and drained when
@@ -40,7 +40,21 @@
  *
  *   3. NOTHING GROWS WITHOUT BOUND.  A request line is capped at
  *      GOWL_IPC_MAX_LINE, and a connection's unread output at
- *      GOWL_IPC_MAX_PENDING, past which it is dropped.
+ *      GOWL_IPC_MAX_PENDING, past which it is dropped.  So are the
+ *      things a line can ask for: a batch at GOWL_IPC_MAX_BATCH
+ *      requests and its reply at GOWL_IPC_MAX_PENDING as it is built,
+ *      a connection's event filters at GOWL_IPC_MAX_FILTERS, and the
+ *      connections themselves at GOWL_IPC_MAX_CLIENTS.  An accept()
+ *      that fails for want of descriptors pauses the listener instead
+ *      of being retried in a tight loop.
+ *
+ *   4. WHAT GOES OUT IS VALID UTF-8.  Window titles (an X11 client's
+ *      are often Latin-1), process command lines and anything else a
+ *      client controls reach the JSON builders as raw bytes, and
+ *      json-glib writes them out verbatim -- one bad byte made a whole
+ *      event line unparseable and broke every JSON subscriber's
+ *      stream.  The builders repair the strings they are given, and
+ *      client_send_line() repairs whatever still gets past them.
  */
 
 #ifndef _GNU_SOURCE
@@ -148,6 +162,13 @@ struct _GowlIpc {
 
 	/* How many of our callbacks are on the stack; see reap_dead(). */
 	guint                    depth;
+
+	/* Re-arms the listener after an accept() that ran out of file
+	 * descriptors; see on_listen_readable().  A wl_event_loop timer,
+	 * never a GLib source: GLib's default context is not this
+	 * thread's (under cmacs it is Emacs's). */
+	struct wl_event_source  *accept_backoff;
+	gboolean                 accept_paused;
 
 	/* What answers a text line; see gowl_ipc_set_command_handler() */
 	GowlIpcCommandFunc       command_func;
@@ -307,8 +328,19 @@ client_flush(GowlIpcClient *client)
 static void
 client_send_line(GowlIpcClient *client, const gchar *text)
 {
+	g_autofree gchar *repaired = NULL;
+
 	if (client->dead)
 		return;
+
+	/* The last line of defence for rule 4 (see the top of the file):
+	 * json-glib escapes byte by byte, so an invalid sequence is always
+	 * inside a string, and replacing it with U+FFFD cannot change the
+	 * line's structure.  Valid lines -- nearly all -- cost one scan. */
+	if (!g_utf8_validate(text, -1, NULL)) {
+		repaired = g_utf8_make_valid(text, -1);
+		text = repaired;
+	}
 
 	g_string_append(client->outq, text);
 	g_string_append_c(client->outq, '\n');
@@ -764,6 +796,79 @@ rpc_one(GowlIpc *self, GowlIpcClient *client, JsonNode *req)
 }
 
 /*
+ * A batch: its requests in order, its replies as one JSON array.
+ *
+ * Two bounds, because a batch is the one place a short line turns into
+ * a long run of work and a large reply.  More than GOWL_IPC_MAX_BATCH
+ * requests is refused before any of them runs.  And the reply is
+ * serialized response by response as it is built, so it is measured as
+ * it grows: once it passes GOWL_IPC_MAX_PENDING -- the most a
+ * connection could queue anyway -- the batch stops there, what was
+ * built is thrown away, and the caller is told which requests ran.  The
+ * old code collected every response as a JsonNode and serialized the
+ * lot at the end: 6000 `rpc.discover's in a 198 KB line took 1.8 GB and
+ * two seconds of the compositor's thread before failing at the cap.
+ */
+static void
+process_rpc_batch(GowlIpc *self, GowlIpcClient *client, JsonArray *batch)
+{
+	g_autoptr(GString) out = NULL;
+	JsonNode *resp;
+	guint i, n = json_array_get_length(batch);
+	guint answered = 0;
+
+	if (n == 0 || n > GOWL_IPC_MAX_BATCH) {
+		g_autofree gchar *msg = n == 0
+			? g_strdup("an empty batch")
+			: g_strdup_printf("a batch holds at most %d requests, "
+			                  "not %u; nothing in it was run",
+			                  GOWL_IPC_MAX_BATCH, n);
+
+		resp = make_error_response(NULL, GOWL_IPC_ERROR_INVALID_REQUEST,
+		                           msg, NULL);
+		client_send_json(client, resp);
+		json_node_unref(resp);
+		return;
+	}
+
+	out = g_string_new("[");
+	for (i = 0; i < n && !client->dead; i++) {
+		g_autofree gchar *text = NULL;
+
+		resp = rpc_one(self, client, json_array_get_element(batch, i));
+		if (resp == NULL)
+			continue;
+		text = json_to_string(resp, FALSE);
+		json_node_unref(resp);
+		if (out->len + strlen(text) + 2 > GOWL_IPC_MAX_PENDING) {
+			g_autofree gchar *msg = g_strdup_printf(
+				"the batch's reply passed %d bytes at request %u "
+				"of %u; requests before it ran, it and the rest "
+				"did not, and their replies were dropped",
+				GOWL_IPC_MAX_PENDING, i + 1, n);
+
+			g_message("gowl-ipc: client fd=%d (pid %d): batch reply "
+			          "over %d bytes, stopped at request %u of %u",
+			          client->fd, client->caller.pid,
+			          GOWL_IPC_MAX_PENDING, i + 1, n);
+			resp = make_error_response(NULL,
+				GOWL_IPC_ERROR_INVALID_REQUEST, msg, NULL);
+			client_send_json(client, resp);
+			json_node_unref(resp);
+			return;
+		}
+		if (answered++ > 0)
+			g_string_append_c(out, ',');
+		g_string_append(out, text);
+	}
+	/* A batch of notifications only is answered with nothing. */
+	if (answered > 0) {
+		g_string_append_c(out, ']');
+		client_send_line(client, out->str);
+	}
+}
+
+/*
  * One JSON-RPC line: a request, or a batch of them.  A batch's
  * requests run in order inside this one callback, so no frame is drawn
  * between them -- a batch that moves six windows lands as one picture.
@@ -786,35 +891,7 @@ process_rpc_line(GowlIpc *self, GowlIpcClient *client, const gchar *line)
 	root = json_parser_get_root(parser);
 
 	if (JSON_NODE_HOLDS_ARRAY(root)) {
-		JsonArray *batch = json_node_get_array(root);
-		JsonArray *out;
-		JsonNode *out_node;
-		guint i, n = json_array_get_length(batch);
-
-		if (n == 0) {
-			resp = make_error_response(NULL,
-				GOWL_IPC_ERROR_INVALID_REQUEST,
-				"an empty batch", NULL);
-			client_send_json(client, resp);
-			json_node_unref(resp);
-			return;
-		}
-		out = json_array_new();
-		for (i = 0; i < n && !client->dead; i++) {
-			resp = rpc_one(self, client,
-			               json_array_get_element(batch, i));
-			if (resp != NULL)
-				json_array_add_element(out, resp);
-		}
-		/* A batch of notifications only is answered with nothing. */
-		if (json_array_get_length(out) > 0) {
-			out_node = json_node_new(JSON_NODE_ARRAY);
-			json_node_take_array(out_node, out);
-			client_send_json(client, out_node);
-			json_node_unref(out_node);
-		} else {
-			json_array_unref(out);
-		}
+		process_rpc_batch(self, client, json_node_get_array(root));
 		return;
 	}
 
@@ -864,6 +941,28 @@ reply_line_too_long(GowlIpcClient *client)
 	}
 }
 
+/* A line holding a NUL byte is answered, like an over-long one, in the
+ * dialect it seems to be in; @line is the part before the NUL. */
+static void
+reply_nul_byte(GowlIpcClient *client, const gchar *line)
+{
+	const gchar *p = line;
+
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '{' || *p == '[' || *p == '\0') {
+		/* A line that is nothing before its NUL is answered in
+		 * JSON: a program sent it, and a program parses the reply. */
+		JsonNode *resp = make_error_response(NULL, GOWL_IPC_ERROR_PARSE,
+			"the request contains a NUL byte", NULL);
+
+		client_send_json(client, resp);
+		json_node_unref(resp);
+	} else {
+		client_send_line(client, "ERROR the line contains a NUL byte");
+	}
+}
+
 /* Splits whatever complete lines the input buffer holds and runs them. */
 static void
 client_drain_lines(GowlIpc *self, GowlIpcClient *client)
@@ -874,6 +973,9 @@ client_drain_lines(GowlIpc *self, GowlIpcClient *client)
 	       && (nl = memchr(client->inbuf->str, '\n',
 	                       client->inbuf->len)) != NULL) {
 		gsize len = (gsize)(nl - client->inbuf->str);
+		/* Asked of the buffer, not the copy: g_strndup() stops at
+		 * the first NUL, so the copy cannot tell. */
+		gboolean has_nul = memchr(client->inbuf->str, '\0', len) != NULL;
 		g_autofree gchar *line = g_strndup(client->inbuf->str, len);
 
 		g_string_erase(client->inbuf, 0, (gssize)len + 1);
@@ -884,6 +986,17 @@ client_drain_lines(GowlIpc *self, GowlIpcClient *client)
 		}
 		if (len > 0 && line[len - 1] == '\r')
 			line[len - 1] = '\0';
+		/* A NUL inside the line cuts it short everywhere it is read
+		 * as a C string: a line starting with one was taken for a
+		 * blank line and answered with nothing, leaving its caller
+		 * waiting for a reply forever, and one later on silently ran
+		 * only the part before it.  Neither dialect has a use for a
+		 * NUL, so the line is refused -- in its own dialect, judged
+		 * by what precedes the NUL. */
+		if (has_nul) {
+			reply_nul_byte(client, line);
+			continue;
+		}
 		process_line(self, client, line);
 	}
 
@@ -1016,6 +1129,35 @@ peer_credentials(int fd, gint *pid, guint *uid)
 #endif
 }
 
+/* The accept back-off's end: listen again. */
+static int
+on_accept_backoff(void *data)
+{
+	GowlIpc *self = (GowlIpc *)data;
+
+	self->accept_paused = FALSE;
+	if (self->listen_source != NULL)
+		wl_event_source_fd_update(self->listen_source, WL_EVENT_READABLE);
+	return 0;
+}
+
+/* Stops watching the listening socket for GOWL_IPC_ACCEPT_BACKOFF_MS. */
+static void
+pause_accepting(GowlIpc *self)
+{
+	if (self->listen_source == NULL)
+		return;
+	if (self->accept_backoff == NULL)
+		self->accept_backoff = wl_event_loop_add_timer(
+			self->event_loop, on_accept_backoff, self);
+	if (self->accept_backoff == NULL)
+		return;
+	self->accept_paused = TRUE;
+	wl_event_source_fd_update(self->listen_source, 0);
+	wl_event_source_timer_update(self->accept_backoff,
+	                             GOWL_IPC_ACCEPT_BACKOFF_MS);
+}
+
 /**
  * on_listen_readable:
  * @fd: the listening socket fd
@@ -1037,8 +1179,49 @@ on_listen_readable(int fd, uint32_t mask, void *data)
 
 	client_fd = accept(fd, NULL, NULL);
 	if (client_fd < 0) {
-		if (errno != EAGAIN && errno != EWOULDBLOCK)
+		if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS
+		    || errno == ENOMEM) {
+			/* The connection stays in the backlog, so the fd stays
+			 * readable and the loop would call us straight back:
+			 * 100% CPU for as long as descriptors are short.  Stop
+			 * listening for a moment instead; the backlog keeps
+			 * whoever is waiting. */
+			if (!self->accept_paused) {
+				/* A message: the shortage is the system's, and
+				 * this is handling it. */
+				g_message("gowl-ipc: accept failed: %s; not "
+				          "accepting for %d ms",
+				          g_strerror(errno),
+				          GOWL_IPC_ACCEPT_BACKOFF_MS);
+				pause_accepting(self);
+			}
+		} else if (errno != EAGAIN && errno != EWOULDBLOCK
+		           && errno != EINTR && errno != ECONNABORTED) {
 			g_warning("gowl-ipc: accept failed: %s", g_strerror(errno));
+		}
+		return 0;
+	}
+
+	/* Every connection costs a descriptor, buffers and a turn in
+	 * every event fan-out.  Past the cap the newcomer is told why in
+	 * one line -- JSON-RPC, which a person can read too -- and closed.
+	 * The send is non-blocking and best effort: an empty socket buffer
+	 * always takes one short line. */
+	if (gowl_ipc_get_client_count(self) >= GOWL_IPC_MAX_CLIENTS) {
+		g_autofree gchar *refusal = g_strdup_printf(
+			"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{"
+			"\"code\":%d,\"message\":\"too many connections (%d); "
+			"try again later\"}}\n",
+			GOWL_IPC_ERROR_REFUSED, GOWL_IPC_MAX_CLIENTS);
+		ssize_t sent;
+
+		set_nonblocking(client_fd);
+		sent = send(client_fd, refusal, strlen(refusal),
+		            MSG_NOSIGNAL | MSG_DONTWAIT);
+		(void)sent;
+		close(client_fd);
+		g_debug("gowl-ipc: refused a connection: %d already open",
+		        GOWL_IPC_MAX_CLIENTS);
 		return 0;
 	}
 
@@ -1296,6 +1479,12 @@ gowl_ipc_stop(GowlIpc *self)
 		return;
 
 	self->running = FALSE;
+
+	if (self->accept_backoff != NULL) {
+		wl_event_source_remove(self->accept_backoff);
+		self->accept_backoff = NULL;
+	}
+	self->accept_paused = FALSE;
 
 	/* Remove the listener event source */
 	if (self->listen_source != NULL) {
@@ -1596,6 +1785,15 @@ gowl_ipc_push_event(GowlIpc *self, const gchar *format, ...)
 	va_start(ap, format);
 	body = g_strdup_vprintf(format, ap);
 	va_end(ap);
+	/* Events carry titles and other client-chosen text.  Repaired
+	 * here, once, before the formatter parses the line, so the text
+	 * line, the structured form and its `text' member all agree. */
+	if (!g_utf8_validate(body, -1, NULL)) {
+		gchar *valid = g_utf8_make_valid(body, -1);
+
+		g_free(body);
+		body = valid;
+	}
 
 	self->depth++;
 
@@ -1849,6 +2047,30 @@ m_events_subscribe(GowlIpc *self, const GowlIpcCaller *caller,
 			                    GOWL_IPC_ERROR_INVALID_PARAMS,
 			                    "events.subscribe: 'events' is a list "
 			                    "of name patterns");
+			return NULL;
+		}
+	}
+	/* Every pattern is matched against every event the compositor
+	 * pushes, on its own thread, every frame; 900 000 of them made one
+	 * gowl_ipc_wants_event() take 21 ms.  Counted as the list will be
+	 * afterwards ("*" would clear it, so it costs nothing). */
+	if (events != NULL
+	    && (add ? client->filters->len : 0) + json_array_get_length(events)
+	       > GOWL_IPC_MAX_FILTERS) {
+		gboolean star = FALSE;
+
+		for (i = 0; i < json_array_get_length(events) && !star; i++)
+			star = g_strcmp0(json_array_get_string_element(events, i),
+			                 "*") == 0;
+		if (!star) {
+			g_set_error(error, GOWL_IPC_ERROR,
+			            GOWL_IPC_ERROR_INVALID_PARAMS,
+			            "events.subscribe: at most %d patterns per "
+			            "connection (this would make %u); use a glob "
+			            "such as \"window.*\"",
+			            GOWL_IPC_MAX_FILTERS,
+			            (add ? client->filters->len : 0)
+			            + json_array_get_length(events));
 			return NULL;
 		}
 	}

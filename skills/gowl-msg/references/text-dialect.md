@@ -22,7 +22,7 @@ gowl-msg -s                     # text events: "EVENT focus 12", "EVENT mode res
 | `backdrop [STYLE\|next\|prev]` | OK STYLE |
 | `tag-transition [NAME\|next\|prev\|random\|none\|list]` | OK NAME, or the loaded transitions as JSON |
 | `hints [-show\|-hide]`, `hints-select LABEL`, `hints-list` | window hints |
-| `lock`, `unlock`, `locked` | |
+| `lock`, `locked` | `unlock` is always `ERROR`: the socket cannot open a locked session (lock program/PAM or `loginctl unlock-session` can). While locked, `focus`, `view`, `dispatch`, `action` and `tray activate\|menu\|secondary` answer `ERROR the session is locked` |
 | `reload`, `ping`, `version`, `help`, `subscribe` | |
 | `menu [ROUTE]`, `menu-path`, `menu-open ROUTE`, `menu-close`, `menu-refresh`, `menu-list [ROUTE]` | the Super+space card |
 | `screenshot-ocr`, `screenshot-color`, `screenshot-area`, ... | screenshot module |

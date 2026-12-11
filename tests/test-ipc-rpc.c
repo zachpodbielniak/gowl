@@ -503,6 +503,19 @@ test_embedded_is_refused(void)
 	r = call(&f, "window.set_geometry", p);
 	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
 	g_clear_pointer(&r, json_object_unref);
+	/* Nor closed, nor made translucent: the window is part of an
+	 * Emacs buffer, and both are cmacs's to do. */
+	g_clear_pointer(&p, g_free);
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", window_id(&f, 0));
+	r = call(&f, "window.close", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"opacity\":0.5}",
+	                    window_id(&f, 0));
+	r = call(&f, "window.set_opacity", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
+	g_clear_pointer(&r, json_object_unref);
 	/* Queries still see it, marked. */
 	g_clear_pointer(&p, g_free);
 	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", window_id(&f, 0));
@@ -700,6 +713,326 @@ test_in_process_call(void)
 	fx_down(&f);
 }
 
+/* ── Bounds ─────────────────────────────────────────────────────── */
+
+/* Asserts @c's box is one the core can do arithmetic on. */
+static void
+assert_sane_box(GowlClient *c)
+{
+	g_assert_cmpint(c->geom.width, >=, 1);
+	g_assert_cmpint(c->geom.width, <=, 32767 + 2 * c->bw);
+	g_assert_cmpint(c->geom.height, >=, 1);
+	g_assert_cmpint(c->geom.height, <=, 32767 + 2 * c->bw);
+	g_assert_cmpint(ABS(c->geom.x), <=, 4 * 32767);
+	g_assert_cmpint(ABS(c->geom.y), <=, 4 * 32767);
+}
+
+/*
+ * Geometry from a request is clamped before it reaches the core: sizes
+ * to 1..32767, the corner to within 32767 of the outputs.  A width of
+ * 2^31 - 1 overflowed in the core's position-plus-size arithmetic and
+ * aborted the compositor in wlr_render_pass_add_rect() -- one line to
+ * the socket took the whole desktop down.
+ */
+static void
+test_geometry_is_clamped(void)
+{
+	static const gchar *const specs[] = {
+		"\"x\":2147483000,\"y\":0,\"width\":2000000000,\"height\":100",
+		"\"x\":0,\"y\":0,\"width\":1e300,\"height\":1e300",
+		"\"x\":-2147483000,\"y\":-2147483000,\"width\":2147483647,"
+		"\"height\":2147483647",
+		NULL
+	};
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	g_autofree gchar *p = NULL;
+	GowlClient *c;
+	guint i;
+
+	if (!fx_up(&f))
+		return;
+	c = f.rig.win[0];
+	for (i = 0; specs[i] != NULL; i++) {
+		p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",%s}",
+		                    window_id(&f, 0), specs[i]);
+		r = call(&f, "window.set_geometry", p);
+		result_of(r);
+		assert_sane_box(c);
+		g_clear_pointer(&r, json_object_unref);
+		g_clear_pointer(&p, g_free);
+		pump(&f.rig, 30);
+	}
+
+	/* Deltas summed past G_MAXINT: no wrap to a negative size. */
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"dx\":2147483647,"
+	                    "\"dy\":-2147483647,\"dwidth\":2147483647,"
+	                    "\"dheight\":2147483647}", window_id(&f, 0));
+	r = call(&f, "window.move_by", p);
+	result_of(r);
+	assert_sane_box(c);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"width\":2147483647,"
+	                    "\"height\":2147483647}", window_id(&f, 0));
+	r = call(&f, "window.center", p);
+	result_of(r);
+	assert_sane_box(c);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+
+	/* Too small is still an error, not a clamp. */
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"width\":0}",
+	                    window_id(&f, 0));
+	r = call(&f, "window.set_geometry", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_INVALID_PARAMS);
+	g_clear_pointer(&r, json_object_unref);
+
+	/* And frames are drawn with it where it is. */
+	pump(&f.rig, 100);
+	fx_down(&f);
+}
+
+/*
+ * A batch is bounded twice: by its length, refused whole before any of
+ * it runs, and by its reply, stopped where it passes the output cap.
+ * A 198 KB line of `rpc.discover's used to grow the compositor by
+ * 1.8 GB before it was dropped.
+ */
+static void
+test_batch_is_bounded(void)
+{
+	Fx f;
+	GString *req;
+	JsonNode *n;
+	JsonObject *err;
+	g_autoptr(JsonObject) r = NULL;
+	g_autofree gchar *desc = g_strnfill(4000, 'd');
+	GowlMonitor *m;
+	guint i;
+
+	if (!fx_up(&f))
+		return;
+	m = f.rig.compositor->selmon;
+
+	/* One too many: an error, and not one of them ran. */
+	req = g_string_new("[");
+	for (i = 0; i <= GOWL_IPC_MAX_BATCH; i++)
+		g_string_append_printf(req, "%s{\"id\":%u,\"method\":"
+		                       "\"tags.view\",\"params\":{\"tag\":2}}",
+		                       i > 0 ? "," : "", i);
+	g_string_append_c(req, ']');
+	send_raw(&f, req->str);
+	g_string_free(req, TRUE);
+	n = read_json(&f);
+	err = json_object_get_object_member(json_node_get_object(n), "error");
+	g_assert_cmpint(json_object_get_int_member(err, "code"), ==,
+	                GOWL_IPC_ERROR_INVALID_REQUEST);
+	json_node_unref(n);
+	g_assert_cmpuint(m->tagset[m->seltags], ==, 1);
+
+	/* A reply that would pass GOWL_IPC_MAX_PENDING: ~400 KB a
+	 * keybinds.list, 45 of them.  One error instead, and the
+	 * connection is still there. */
+	for (i = 0; i < 100; i++)
+		gowl_config_add_keybind_full(f.rig.config, GOWL_KEY_MOD_LOGO,
+		                             XKB_KEY_F1 + i % 12,
+		                             GOWL_ACTION_TAG_VIEW, "1", desc);
+	req = g_string_new("[");
+	for (i = 0; i < 45; i++)
+		g_string_append_printf(req, "%s{\"id\":%u,\"method\":"
+		                       "\"keybinds.list\"}", i > 0 ? "," : "", i);
+	g_string_append_c(req, ']');
+	send_raw(&f, req->str);
+	g_string_free(req, TRUE);
+	n = read_json(&f);
+	g_assert_true(JSON_NODE_HOLDS_OBJECT(n));
+	err = json_object_get_object_member(json_node_get_object(n), "error");
+	g_assert_nonnull(err);
+	g_assert_nonnull(strstr(json_object_get_string_member(err, "message"),
+	                        "passed"));
+	json_node_unref(n);
+	r = call(&f, "rpc.ping", NULL);
+	g_assert_cmpstr(json_node_get_string(result_of(r)), ==, "pong");
+	fx_down(&f);
+}
+
+/*
+ * layout.order takes at most as many ids as there are windows, and a
+ * repeat counts once.  60 000 copies of one id froze the compositor
+ * for 25 s in a g_list_append() loop.
+ */
+static void
+test_layout_order_is_bounded(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	g_autofree gchar *p = NULL;
+	GString *ids;
+	gint64 t0;
+	guint i;
+
+	if (!fx_up(&f))
+		return;
+
+	ids = g_string_new("{\"ids\":[");
+	for (i = 0; i < 60000; i++)
+		g_string_append_printf(ids, "%s%" G_GINT64_FORMAT, i > 0 ? "," : "",
+		                       window_id(&f, 0));
+	g_string_append(ids, "]}");
+	t0 = g_get_monotonic_time();
+	r = call(&f, "layout.order", ids->str);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_INVALID_PARAMS);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 2 * G_USEC_PER_SEC);
+	g_string_free(ids, TRUE);
+	g_clear_pointer(&r, json_object_unref);
+
+	/* A repeat within the window count is one entry. */
+	p = g_strdup_printf("{\"ids\":[%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT
+	                    "]}", window_id(&f, 1), window_id(&f, 1));
+	r = call(&f, "layout.order", p);
+	result_of(r);
+	fx_down(&f);
+}
+
+/* At most GOWL_IPC_MAX_FILTERS patterns per connection. */
+static void
+test_filters_are_bounded(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	GString *pats;
+	guint i;
+
+	if (!fx_up(&f))
+		return;
+	pats = g_string_new("{\"events\":[");
+	for (i = 0; i < GOWL_IPC_MAX_FILTERS; i++)
+		g_string_append_printf(pats, "%s\"zz%u\"", i > 0 ? "," : "", i);
+	g_string_append(pats, "]}");
+	r = call(&f, "events.subscribe", pats->str);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+		json_node_get_object(result_of(r)), "events")), ==,
+		GOWL_IPC_MAX_FILTERS);
+	g_clear_pointer(&r, json_object_unref);
+	g_string_free(pats, TRUE);
+
+	/* One more, added: refused, and the list is as it was. */
+	r = call(&f, "events.subscribe", "{\"add\":true,\"events\":[\"x\"]}");
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_INVALID_PARAMS);
+	g_clear_pointer(&r, json_object_unref);
+	/* "*" always fits: it replaces the list with none. */
+	r = call(&f, "events.subscribe", "{\"add\":true,\"events\":[\"*\"]}");
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+		json_node_get_object(result_of(r)), "events")), ==, 0);
+	fx_down(&f);
+}
+
+/*
+ * Every line out is valid UTF-8.  A window title is whatever bytes the
+ * client sent -- an X11 one is often Latin-1 -- and json-glib copies
+ * them into the output verbatim: one such title made windows.list
+ * unparseable and broke every JSON subscriber's event stream.
+ */
+static void
+test_output_is_valid_utf8(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	g_autoptr(JsonObject) ev = NULL;
+	JsonArray *a;
+	JsonObject *res;
+	GowlClient *c;
+	guint i;
+	gboolean seen = FALSE;
+
+	if (!fx_up(&f))
+		return;
+	c = f.rig.win[0];
+	g_free(c->title);
+	c->title = g_strdup("caf\xe9 \xff\xfe");
+
+	r = call(&f, "events.subscribe", "{\"events\":[\"window.title\"]}");
+	result_of(r);
+	g_clear_pointer(&r, json_object_unref);
+
+	/* read_json() reads lines as UTF-8 and fails on anything else. */
+	r = call(&f, "windows.list", NULL);
+	a = json_node_get_array(result_of(r));
+	for (i = 0; i < json_array_get_length(a); i++) {
+		JsonObject *w = json_array_get_object_element(a, i);
+
+		if (json_object_get_int_member(w, "id") == window_id(&f, 0)) {
+			g_assert_true(g_str_has_prefix(
+				json_object_get_string_member(w, "title"), "caf"));
+			seen = TRUE;
+		}
+	}
+	g_assert_true(seen);
+	g_clear_pointer(&r, json_object_unref);
+
+	/* The text dialect's JSON, carried inside gowl.command. */
+	r = call(&f, "gowl.command", "{\"line\":\"clients\"}");
+	res = json_node_get_object(result_of(r));
+	g_assert_true(json_object_has_member(res, "json"));
+	g_clear_pointer(&r, json_object_unref);
+
+	/* And an event carrying it. */
+	gowl_ipc_push_event(f.ipc, "EVENT title %s", c->title);
+	ev = await_event(&f, "window.title");
+	g_assert_true(g_utf8_validate(json_object_get_string_member(ev, "text"),
+	                              -1, NULL));
+	fx_down(&f);
+}
+
+/*
+ * While locked, nothing that acts reaches the screen -- key.dispatch and
+ * action.run included, which run what a keybind runs (spawn among it) --
+ * and nothing unlocks: gowl.command's `unlock' is refused like the text
+ * command.  A mode no bind declares is refused too.
+ */
+static void
+test_locked_and_modes(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	JsonObject *res;
+
+	if (!fx_up(&f))
+		return;
+	gowl_compositor_set_locked(f.rig.compositor, TRUE);
+
+	r = call(&f, "key.dispatch", "{\"key\":\"Super+Return\"}");
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
+	g_clear_pointer(&r, json_object_unref);
+	r = call(&f, "action.run", "{\"name\":\"spawn\",\"arg\":\"true\"}");
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
+	g_clear_pointer(&r, json_object_unref);
+	r = call(&f, "gowl.command", "{\"line\":\"view 2\"}");
+	res = json_node_get_object(result_of(r));
+	g_assert_false(json_object_get_boolean_member(res, "ok"));
+	g_clear_pointer(&r, json_object_unref);
+	r = call(&f, "gowl.command", "{\"line\":\"unlock\"}");
+	res = json_node_get_object(result_of(r));
+	g_assert_false(json_object_get_boolean_member(res, "ok"));
+	g_clear_pointer(&r, json_object_unref);
+	g_assert_true(gowl_compositor_is_locked(f.rig.compositor));
+	r = call(&f, "session.locked", NULL);
+	g_assert_true(json_node_get_boolean(result_of(r)));
+	g_clear_pointer(&r, json_object_unref);
+	gowl_compositor_set_locked(f.rig.compositor, FALSE);
+
+	r = call(&f, "keymode.set", "{\"mode\":\"resise\"}");
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_NOT_FOUND);
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f.rig.compositor), ==,
+	                "default");
+	g_clear_pointer(&r, json_object_unref);
+	r = call(&f, "keymode.set", "{\"mode\":\"default\"}");
+	g_assert_cmpstr(json_node_get_string(result_of(r)), ==, "default");
+	fx_down(&f);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -719,6 +1052,16 @@ main(int argc, char *argv[])
 	g_test_add_func("/ipc-rpc/stalled-reader-is-dropped",
 	                test_stalled_reader_is_dropped);
 	g_test_add_func("/ipc-rpc/in-process-call", test_in_process_call);
+	g_test_add_func("/ipc-rpc/geometry-is-clamped",
+	                test_geometry_is_clamped);
+	g_test_add_func("/ipc-rpc/batch-is-bounded", test_batch_is_bounded);
+	g_test_add_func("/ipc-rpc/layout-order-is-bounded",
+	                test_layout_order_is_bounded);
+	g_test_add_func("/ipc-rpc/filters-are-bounded",
+	                test_filters_are_bounded);
+	g_test_add_func("/ipc-rpc/output-is-valid-utf8",
+	                test_output_is_valid_utf8);
+	g_test_add_func("/ipc-rpc/locked-and-modes", test_locked_and_modes);
 
 	return g_test_run();
 }

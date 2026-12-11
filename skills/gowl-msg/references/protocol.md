@@ -48,7 +48,7 @@ Optional `id` absent means the focused window; optional `monitor` absent means t
 | Code | Meaning | What to do |
 |---|---|---|
 | -32700 | not JSON | fix the serializer; `id` is null |
-| -32600 | not a request (no method, bad id, empty batch, line too long) | fix the request |
+| -32600 | not a request (no method, bad id, empty or over-long batch, batch reply too big, line too long) | fix the request |
 | -32601 | no such method | `rpc.discover`; a module may not be loaded |
 | -32602 | bad parameter | the message names it |
 | -32603 | compositor fault | retry later |
@@ -68,6 +68,11 @@ Optional `id` absent means the focused window; optional `monitor` absent means t
 - Requests run in order inside **one** event-loop callback: no frame is drawn between them, so a batch that moves several windows shows one picture.
 - The reply is one line: an array of responses in request order, notifications left out. All-notifications: no reply. `[]`: `-32600`.
 - One failure does not stop the rest. For all-or-nothing placement use `layout.apply`, which checks every entry before moving any.
+- At most 256 requests (more: `-32600`, nothing runs). A reply that would pass 16 MiB stops the batch there: one `-32600` error naming the request it stopped at; the requests before it DID run.
+
+## Limits
+
+Sizes from a request are clamped to 1..32767 px, positions to within 32767 px of the outputs. At most 64 event patterns per connection (`-32602`), 128 connections (the 129th gets one `-32002` line and is closed), and `layout.order` takes no more ids than there are windows. Every line out is valid UTF-8 (bad bytes in titles, command lines etc. become U+FFFD). A line with a NUL byte gets a parse error.
 
 ## Ordering and connections
 

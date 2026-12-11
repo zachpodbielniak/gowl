@@ -20,8 +20,10 @@
 #    works from a keybind on any tag rather than only from an editor
 #    command that needs the editor focused;
 #  - the compositor reports the state, so a bar or a script can ask;
-#  - the administrative `unlock' opens it again, which is the only way
-#    out of a headless test (there is no password to type).
+#  - `gowl-msg unlock' does NOT open it.  It used to, with no password,
+#    for any process of the user's -- whoever the lock screen is locked
+#    against.  The test ends locked and the trap takes the compositor
+#    down.
 #
 # Skips rather than fails where the pieces are not built: this drives
 # three programs, and a machine missing one has not broken anything.
@@ -134,18 +136,21 @@ if [ "$(ask locked)" != "locked" ]; then
 	exit 1
 fi
 
-# The administrative override is the only way out without a password.
-ask unlock >/dev/null
-i=0
-while [ $i -lt 50 ]; do
-	[ "$(ask locked)" = "unlocked" ] && break
-	i=$((i + 1))
-	sleep 0.1
-done
-if [ "$(ask locked)" != "unlocked" ]; then
-	echo "FAIL: gowl-msg unlock did not open the session"
+# The socket is no way out: `unlock' is refused, and the session stays
+# sealed.  The way out is the lock program (PAM) or logind.
+reply=$(ask unlock || true)
+case "$reply" in
+ERROR*) ;;
+*)
+	echo "FAIL: gowl-msg unlock answered '$reply', not an error"
+	exit 1
+	;;
+esac
+sleep 0.2
+if [ "$(ask locked)" != "locked" ]; then
+	echo "FAIL: gowl-msg unlock opened the session without a password"
 	exit 1
 fi
 
-echo "lock PASSED (locks, survives its client being killed, unlocks)"
+echo "lock PASSED (locks, survives its client being killed, the socket cannot unlock)"
 exit 0

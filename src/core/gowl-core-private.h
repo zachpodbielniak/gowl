@@ -586,6 +586,11 @@ struct _GowlCompositor {
 	struct wl_listener request_set_psel;
 	struct wl_listener request_start_drag;
 	struct wl_listener start_drag;
+	/* The drag in progress ending.  Enter is not sent during a drag,
+	 * so the surface under the pointer when it ends has to be entered
+	 * again; until something moved the pointer, the drag's source kept
+	 * the pointer focus.  Added at start_drag, removed when it fires. */
+	struct wl_listener drag_destroy;
 	struct wl_listener request_set_cursor_shape;
 
 	/* cursor listeners */
@@ -617,6 +622,27 @@ struct _GowlCompositor {
 	gdouble   grab_x, grab_y;
 	struct wlr_box grab_geobox;
 	guint32   resize_edges;
+	/*
+	 * Buttons held down, as the compositor saw them (after the
+	 * InputCapture diversion, which sends a click to another machine
+	 * and never here).  Not the seat's count: the seat only counts the
+	 * presses a client was given, and a Super+drag or a click on the
+	 * bar never reaches one.  A grab -- implicit (PRESSED) or a move or
+	 * resize -- ends when the LAST of these comes up, so a second
+	 * button pressed in the middle of a drag neither ends nor abandons
+	 * it.
+	 */
+	guint32   held_buttons[16];
+	guint     held_count;
+	/*
+	 * The implicit grab: where the surface that took the press was, in
+	 * layout coordinates, when it was pressed.  While a button holds a
+	 * press a client was given, motion keeps going to that surface at
+	 * cursor - press_origin, wherever the cursor is, the way every X
+	 * server and every other compositor does it; see
+	 * pointer_implicit_grab().
+	 */
+	gdouble   press_origin_x, press_origin_y;
 	/*
 	 * Interactive resize pacing.  The pointer reports up to a thousand
 	 * times a second and a client can lay itself out perhaps sixty, so

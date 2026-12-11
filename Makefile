@@ -923,6 +923,12 @@ $(OUTDIR)/test-interactive-resize: $(OBJDIR)/tests/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-interactive-resize.o: xdg-shell-client-protocol.h
 $(OUTDIR)/test-interactive-resize: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-interactive-resize.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+# The pointer's grabs (implicit, move/resize, a window's own move
+# request, a drop) with real xdg clients that hold a wl_pointer.
+$(OUTDIR)/test-pointer-grab: $(OBJDIR)/tests/xdg-shell-protocol.o
+$(OBJDIR)/tests/test-pointer-grab.o: xdg-shell-client-protocol.h
+$(OUTDIR)/test-pointer-grab: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-pointer-grab.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 $(OUTDIR)/test-stage: $(OBJDIR)/tests/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h
 $(OUTDIR)/test-stage: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)

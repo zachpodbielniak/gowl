@@ -1074,6 +1074,23 @@ A window that starts its own move or resize -- a GTK header bar (=xdg_toplevel.m
 
 Now =seat_release_held_button()= forwards the release whenever the seat holds that button -- at the end of a move/resize grab, and when the bar consumes a release whose press went to a window. A Super+drag's press never reached a client, so nothing is sent for it. The grab end then runs =gowl_compositor_motionnotify(self, 0)= so the window learns where the pointer is now: the grab sent it no motion, and it otherwise held the pointer at the spot the drag began until the next real motion. =tests/test-x11-windows.c= (=/x11/a-window-that-moved-itself-takes-clicks-where-it-went=) presses inside a real X11 window, moves it, and checks that it saw the release, that the seat holds nothing, and that a click at the new place reaches it at the right window-local spot.
 
+The release that ends a grab need not be the button that started it (press left on a title bar, press right, let go of left, then right), so the grab end releases every button the seat still holds (=seat_release_all_held_buttons()=), and a release a module takes -- the menu closing on a click, a screenshot selection ending -- goes through =seat_release_held_button()= too.
+
+**** A grab ends with the last button
+
+The compositor keeps its own list of buttons down (=held_buttons=, after the InputCapture diversion, which sends a click to another machine and never here). It is not the seat's count: the seat only counts presses a client was given, and a Super+drag or a click on the bar never reaches one. Both grabs end when the LAST of these comes up:
+
+- *The implicit grab* (=GOWL_CURSOR_MODE_PRESSED=). A press a window took keeps the pointer in that window until it is let go -- dwl's =CurPressed=, which gowl set and never read. =pointer_implicit_grab()= runs in =gowl_compositor_motionnotify()= ahead of the bar and in place of the hit test, while the seat holds a press, no drag-and-drop runs and the session is not locked; the surface-local position is the cursor minus where the surface was when it was pressed (=press_origin_x/y=, noted by =pointer_note_press_origin()=), so it keeps counting past the window's edge. No sloppy focus is applied on the way. Without it a text selection, a scrollbar or a slider dragged across a window edge moved the pointer focus, and with sloppy focus the keyboard, to whatever was underneath, and the window the drag began in never saw its release. When the grab ends over another window, that window is entered at once.
+- *A move or resize* (=MOVE=, =RESIZE=). A second button pressed in the middle used to set =PRESSED= over the top of the grab, which abandoned it without ending it: no monitor for the window, no release effect, no last size, the grabbing cursor left up and =grabbed_client= left pointing at the window. Now every press during the grab is the grab's and goes nowhere, and the last release ends it whole (=end_interactive()=), ahead of the modules and the bar -- a window dragged onto the bar and let go there used to stay grabbed.
+
+A compositor pointer confinement stands aside only for a move or resize (=pointer_confine_resolve()= / =pointer_confine_enforce()=). It used to test "not =NORMAL=", which is also every held button, so a confined game leaked the cursor out of its window while the trigger was down.
+
+A window's own move or resize request (=xdg_toplevel.move= / =.resize=, =_NET_WM_MOVERESIZE=) is honoured only for a press that is still down (=client_may_start_grab()=): for xdg-shell it must be the press its serial names (=wlr_seat_validate_pointer_grab_serial()=), given to that window; X11 carries no serial wlroots passes on, so a held button is the test there. A request after the button was already up -- a fast header-bar click -- started a grab nothing would end, and the window stuck to the pointer until the next click. A staged window never gets one, on either path.
+
+A drag-and-drop sends no enter while it runs, so =on_start_drag()= listens for the drag's end and re-runs =gowl_compositor_motionnotify()= (as dwl does); a drop on another window used to leave the pointer focus on the window the drag came from until the pointer moved.
+
+=tests/test-pointer-grab.c= drives two real xdg-shell windows that hold a =wl_pointer=: the implicit grab, a grab that needs every button up, a second button during a move, a confinement with a button down, a window's own move with no press, a stale serial and the real one, and a drop.
+
 **** Minimized windows
 
 =gowl_compositor_minimize_client()= puts a window on no tag (=tags = 0=),

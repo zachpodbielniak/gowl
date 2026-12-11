@@ -508,6 +508,7 @@ remove_compositor_listeners(GowlCompositor *self)
 	listener_remove(&self->request_set_psel);
 	listener_remove(&self->request_start_drag);
 	listener_remove(&self->start_drag);
+	listener_remove(&self->drag_destroy);
 	listener_remove(&self->kb_key);
 	listener_remove(&self->kb_modifiers);
 
@@ -12615,6 +12616,59 @@ on_key_repeat(void *data)
  * Cursor callbacks
  * ----------------------------------------------------------- */
 
+/*
+ * pointer_implicit_grab:
+ * @self: the compositor
+ * @surface: (out): the surface holding the grab
+ * @sx: (out): the cursor in that surface's coordinates
+ * @sy: (out): the cursor in that surface's coordinates
+ *
+ * The implicit grab: a button that pressed into a surface keeps the
+ * pointer there until the last button comes up.  Every X server and
+ * every other compositor does this, and dwl has it (CurPressed); gowl
+ * set PRESSED and then never read it.  So a drag that crossed a window
+ * edge -- a text selection, a scrollbar, a slider, a paint stroke --
+ * moved the pointer focus, and with sloppy focus the keyboard too, to
+ * whatever was underneath, and the window the drag began in never saw
+ * its release.
+ *
+ * Only while the seat holds a press a client was given: a click the
+ * bar or a pointer bind took never reached a surface and has nothing to
+ * keep.  Not during a drag-and-drop, which moves the pointer between
+ * surfaces on purpose, and not while locked, when nothing but the lock
+ * surface may have the pointer at all.
+ *
+ * The coordinates come from where the surface was when it was pressed
+ * (press_origin_x/y, noted by pointer_note_press_origin()), so they
+ * keep counting past the surface's edge, which is what the client is
+ * waiting to see.
+ *
+ * Returns: %TRUE when the grab holds and the outputs are filled in.
+ */
+static gboolean
+pointer_implicit_grab(
+	GowlCompositor      *self,
+	struct wlr_surface **surface,
+	gdouble             *sx,
+	gdouble             *sy
+){
+	struct wlr_surface *held;
+
+	if (self->cursor_mode != GOWL_CURSOR_MODE_PRESSED || self->locked)
+		return FALSE;
+	if (self->wlr_seat->drag != NULL
+	    || self->wlr_seat->pointer_state.button_count == 0)
+		return FALSE;
+	held = self->wlr_seat->pointer_state.focused_surface;
+	if (held == NULL)
+		return FALSE;
+
+	*surface = held;
+	*sx = self->wlr_cursor->x - self->press_origin_x;
+	*sy = self->wlr_cursor->y - self->press_origin_y;
+	return TRUE;
+}
+
 /**
  * gowl_compositor_motionnotify:
  * @self: the #GowlCompositor
@@ -12630,6 +12684,7 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 	gdouble sx, sy;
 	GowlClient *c;
 	struct wlr_surface *surface;
+	gboolean grabbed;
 
 	sx = sy = 0;
 	c = NULL;
@@ -12658,7 +12713,11 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 	 * screenshot module's selection never appeared -- it was waiting
 	 * for motion and button events that could not reach it.
 	 */
-	if (self->module_mgr != NULL
+	/* Not while locked: a module that owned the pointer when the lock
+	 * came up would keep it, and the pointer focus below -- which is
+	 * what takes it off the windows behind the lock -- would never
+	 * run. */
+	if (self->module_mgr != NULL && !self->locked
 	    && gowl_module_manager_dispatch_motion(self->module_mgr,
 	                                           self->wlr_cursor->x,
 	                                           self->wlr_cursor->y))
@@ -12767,13 +12826,19 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 		}
 	}
 
+	/* A press a window took keeps the pointer in that window until it
+	 * is let go: ahead of the bar, so a selection dragged up past the
+	 * top of a window is still the window's, and in place of the hit
+	 * test, so nothing underneath is entered or focused on the way. */
+	grabbed = pointer_implicit_grab(self, &surface, &sx, &sy);
+
 	/* CMACS: offer the motion to the bar before anything under the
 	 * cursor sees it.  The bar draws its widgets and dropdowns into
 	 * scene buffers, not client surfaces, so xytonode below cannot
 	 * find them -- without this hook a bar dropdown would be visible
 	 * but unhoverable, and the pointer would keep driving whatever
 	 * window is behind it. */
-	if (self->module_mgr != NULL && !self->locked) {
+	if (!grabbed && self->module_mgr != NULL && !self->locked) {
 		GowlMonitor *bm;
 
 		bm = xytomon(self, self->wlr_cursor->x, self->wlr_cursor->y);
@@ -12803,8 +12868,9 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 	}
 
 	/* Find surface under cursor */
-	xytonode(self, self->wlr_cursor->x, self->wlr_cursor->y,
-	         &surface, &c, &sx, &sy);
+	if (!grabbed)
+		xytonode(self, self->wlr_cursor->x, self->wlr_cursor->y,
+		         &surface, &c, &sx, &sy);
 
 	/* Update selmon based on cursor position */
 	if (time_msec) {
@@ -12827,8 +12893,10 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 		 * said it was, so what is under it is a different question
 		 * than it was a moment ago.  Focusing on the stale answer
 		 * enters the wrong surface at the wrong coordinates. */
-		xytonode(self, self->wlr_cursor->x, self->wlr_cursor->y,
-		         &surface, &c, &sx, &sy);
+		if (!grabbed
+		    || !pointer_implicit_grab(self, &surface, &sx, &sy))
+			xytonode(self, self->wlr_cursor->x,
+			         self->wlr_cursor->y, &surface, &c, &sx, &sy);
 	}
 
 	pointerfocus(self, c, surface, sx, sy, time_msec);
@@ -13448,7 +13516,8 @@ pointer_confine_resolve(GowlCompositor *self, gdouble *x, gdouble *y)
 	gdouble scale;
 
 	if (self->confine_client == NULL
-	    || self->cursor_mode != GOWL_CURSOR_MODE_NORMAL)
+	    || self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)
 		return;
 	if (!pointer_confine_box_of(self, self->confine_client, &box, &scale))
 		return;
@@ -13481,7 +13550,11 @@ pointer_confine_enforce(GowlCompositor *self)
 	/* The client's own constraint is in charge while it holds one. */
 	if (self->active_constraint != NULL)
 		return;
-	if (self->cursor_mode != GOWL_CURSOR_MODE_NORMAL)
+	/* A move or resize only.  Testing for "not NORMAL" also let go of
+	 * the pointer for every held button (PRESSED), so a confined game
+	 * leaked the cursor out of its window while the trigger was down. */
+	if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)
 		return;
 	if (self->input_capture != NULL
 	    && gowl_input_capture_is_active(self->input_capture))
@@ -14123,6 +14196,174 @@ seat_release_held_button(
 }
 
 /*
+ * seat_release_all_held_buttons:
+ * @self: the compositor
+ * @time_msec: the timestamp to release them with (0 for now)
+ *
+ * Hands the focused client the release of every press the seat still
+ * holds for it.  The end of a grab, where every button is up: the
+ * release that ends a move need not be the button that started it --
+ * press left on a title bar, press right, let go of left, then right --
+ * and the window holding left's press must still see left come up.
+ * Bounded, because a button two devices pressed comes up twice.
+ */
+static void
+seat_release_all_held_buttons(
+	GowlCompositor *self,
+	guint32         time_msec
+){
+	gint guard;
+
+	if (time_msec == 0) {
+		struct timespec now;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		time_msec = (guint32)(now.tv_sec * 1000
+		                      + now.tv_nsec / 1000000);
+	}
+	for (guard = 0;
+	     guard < 32 && self->wlr_seat->pointer_state.button_count > 0;
+	     guard++)
+		wlr_seat_pointer_notify_button(
+			self->wlr_seat, time_msec,
+			self->wlr_seat->pointer_state.buttons[0].button,
+			WL_POINTER_BUTTON_STATE_RELEASED);
+}
+
+/*
+ * held_button_add / held_button_remove:
+ *
+ * The compositor's own record of which buttons are down (see
+ * held_buttons in gowl-core-private.h).  A release of a button never
+ * seen pressed -- its press went to another machine through
+ * InputCapture -- is not in the list and changes nothing.
+ */
+static void
+held_button_add(
+	GowlCompositor *self,
+	guint32         button
+){
+	guint i;
+
+	for (i = 0; i < self->held_count; i++)
+		if (self->held_buttons[i] == button)
+			return;
+	if (self->held_count < G_N_ELEMENTS(self->held_buttons))
+		self->held_buttons[self->held_count++] = button;
+}
+
+static gboolean
+held_button_remove(
+	GowlCompositor *self,
+	guint32         button
+){
+	guint i;
+
+	for (i = 0; i < self->held_count; i++) {
+		if (self->held_buttons[i] != button)
+			continue;
+		self->held_buttons[i] =
+			self->held_buttons[--self->held_count];
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * pointer_note_press_origin:
+ * @self: the compositor
+ *
+ * Where the surface that is about to take the first press is, in layout
+ * coordinates, for pointer_implicit_grab().  Measured from the hit test
+ * when it agrees with the seat (it does, unless something under the
+ * cursor changed since the last motion), else from the seat's own idea
+ * of where in the surface the pointer is.
+ */
+static void
+pointer_note_press_origin(GowlCompositor *self)
+{
+	struct wlr_surface *surface = NULL;
+	gdouble nx = 0, ny = 0;
+
+	xytonode(self, self->wlr_cursor->x, self->wlr_cursor->y,
+	         &surface, NULL, &nx, &ny);
+	if (surface == NULL
+	    || surface != self->wlr_seat->pointer_state.focused_surface) {
+		nx = self->wlr_seat->pointer_state.sx;
+		ny = self->wlr_seat->pointer_state.sy;
+	}
+	self->press_origin_x = self->wlr_cursor->x - nx;
+	self->press_origin_y = self->wlr_cursor->y - ny;
+}
+
+/*
+ * end_interactive:
+ * @self: the compositor
+ * @time_msec: the release's timestamp (0 for now)
+ *
+ * Ends a move or resize grab: the last size goes out whatever the
+ * pacing held back, the window lands on the monitor under the cursor,
+ * the client is handed back the release of any press it was given (see
+ * seat_release_held_button()), and whatever is under the cursor now is
+ * entered.  Called by the last button coming up, and by the lock, which
+ * must not leave a window following the pointer behind it.  A no-op
+ * when no grab is running.
+ */
+static void
+end_interactive(
+	GowlCompositor *self,
+	guint32         time_msec
+){
+	gboolean was_resize;
+
+	if (self->cursor_mode != GOWL_CURSOR_MODE_MOVE
+	    && self->cursor_mode != GOWL_CURSOR_MODE_RESIZE)
+		return;
+	was_resize = self->cursor_mode == GOWL_CURSOR_MODE_RESIZE;
+
+	/* Where the pointer let go is where the window ends,
+	 * whatever the pacing was still holding back. */
+	if (was_resize)
+		resize_flush(self, TRUE);
+	self->resize_has_pending = FALSE;
+
+	wlr_cursor_set_xcursor(self->wlr_cursor,
+	                       self->xcursor_mgr, "default");
+	self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
+
+	/* Drop the window on its new monitor */
+	if (self->grabbed_client != NULL) {
+		GowlMonitor *m;
+		GowlClient  *gc = self->grabbed_client;
+
+		m = xytomon(self, self->wlr_cursor->x,
+		            self->wlr_cursor->y);
+		self->selmon = m;
+		setmon(self, gc, m, 0);
+		gowl_effects_client_event(self, gc, GOWL_SCENE_EFFECT_RELEASE,
+		                       &self->grab_geobox, FALSE);
+		self->grabbed_client = NULL;
+		/* While the resize ran, every frame was reported
+		 * unsettled, so decorations stretched what they had
+		 * rather than redrawing at each motion event (a
+		 * window-sized redraw per event is a laggy resize).
+		 * Now that it has ended, draw the frame once more,
+		 * settled, at the size it came to. */
+		if (was_resize && gc->scene != NULL
+		    && gc->frame.width > 0 && gc->frame.height > 0)
+			gowl_compositor_apply_frame_geometry(self, gc,
+				gc->frame.width, gc->frame.height);
+	}
+	/* The press of a move the window started itself was
+	 * the window's; so is its release.  Then re-enter
+	 * whatever is under the cursor now: the grab sent no
+	 * motion, so the window still holds the pointer at
+	 * the place the drag began, not the one it ended. */
+	seat_release_all_held_buttons(self, time_msec);
+	gowl_compositor_motionnotify(self, 0);
+}
+
+/*
  * The whole pointer-button decision, shared by the real pointer and by
  * injected input.
  *
@@ -14151,6 +14392,7 @@ compositor_handle_button(
 	gboolean        synthetic
 ){
 	GowlClient *c;
+	gboolean    grab_ended;
 
 	if (self->idle_mgr != NULL)
 		gowl_idle_manager_note_activity(self->idle_mgr);
@@ -14191,6 +14433,40 @@ compositor_handle_button(
 		return;
 	}
 
+	/* Which buttons are down, for the grabs below: they end with the
+	 * last one, not with whichever comes up first. */
+	if (state == WL_POINTER_BUTTON_STATE_PRESSED)
+		held_button_add(self, button);
+	else
+		held_button_remove(self, button);
+
+	/*
+	 * A move or resize owns the pointer until every button is up.  A
+	 * second button pressed in the middle used to set PRESSED over the
+	 * top of it, which abandoned the grab without ending it: no monitor
+	 * for the window, no release effect, no last size, the grabbing
+	 * cursor left up and grabbed_client left pointing at the window.
+	 * Now the extra press is the grab's and goes nowhere, and the grab
+	 * ends -- all of it -- when the last button comes up.  Ahead of the
+	 * modules and the bar, which used to be able to take the release
+	 * that should have ended it (a window dragged onto the bar and let
+	 * go there stayed grabbed).
+	 */
+	if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE) {
+		if (state == WL_POINTER_BUTTON_STATE_RELEASED
+		    && self->held_count == 0)
+			end_interactive(self, time_msec);
+		return;
+	}
+
+	/* The implicit grab ends with the last button too. */
+	grab_ended = state == WL_POINTER_BUTTON_STATE_RELEASED
+	             && self->held_count == 0
+	             && self->cursor_mode == GOWL_CURSOR_MODE_PRESSED;
+	if (grab_ended)
+		self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
+
 	/*
 	 * Modules first, for the same reason as motion above: a module
 	 * running an interactive gesture must see the click that ends it
@@ -14206,8 +14482,17 @@ compositor_handle_button(
 		mmods = mkbd != NULL ? wlr_keyboard_get_modifiers(mkbd) : 0;
 		if (gowl_module_manager_dispatch_button(self->module_mgr,
 		                                        button, state == WL_POINTER_BUTTON_STATE_PRESSED ? 1 : 0,
-		                                        mmods))
+		                                        mmods)) {
+			/* A release the module took -- the menu closing
+			 * on a click, a screenshot selection ending -- may
+			 * still end a press a window was given; the seat
+			 * would otherwise hold that button for good, and
+			 * drop every later click on it as a repeat. */
+			if (state == WL_POINTER_BUTTON_STATE_RELEASED)
+				seat_release_held_button(self, button,
+				                         time_msec);
 			return;
+		}
 	}
 
 	switch (state) {
@@ -14329,8 +14614,6 @@ compositor_handle_button(
 					    (gint)(self->wlr_cursor->x - gx),
 					    (gint)(self->wlr_cursor->y - gy),
 					    button, FALSE, 0)) {
-					self->cursor_mode =
-						GOWL_CURSOR_MODE_NORMAL;
 					/* A press a window took and
 					 * the bar's release must still
 					 * end in that window. */
@@ -14340,59 +14623,14 @@ compositor_handle_button(
 				}
 			}
 		}
-
-		/* End interactive move/resize on button release */
-		if (!self->locked &&
-		    self->cursor_mode != GOWL_CURSOR_MODE_NORMAL &&
-		    self->cursor_mode != GOWL_CURSOR_MODE_PRESSED) {
-			gboolean was_resize =
-				self->cursor_mode == GOWL_CURSOR_MODE_RESIZE;
-
-			/* Where the pointer let go is where the window ends,
-			 * whatever the pacing was still holding back. */
-			if (was_resize)
-				resize_flush(self, TRUE);
-			self->resize_has_pending = FALSE;
-
-			wlr_cursor_set_xcursor(self->wlr_cursor,
-			                       self->xcursor_mgr, "default");
-			self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
-
-			/* Drop the window on its new monitor */
-			if (self->grabbed_client != NULL) {
-				GowlMonitor *m;
-				GowlClient  *gc = self->grabbed_client;
-
-				m = xytomon(self, self->wlr_cursor->x,
-				            self->wlr_cursor->y);
-				self->selmon = m;
-				setmon(self, gc, m, 0);
-				gowl_effects_client_event(self, gc, GOWL_SCENE_EFFECT_RELEASE,
-				                       &self->grab_geobox, FALSE);
-				self->grabbed_client = NULL;
-				/* While the resize ran, every frame was reported
-				 * unsettled, so decorations stretched what they had
-				 * rather than redrawing at each motion event (a
-				 * window-sized redraw per event is a laggy resize).
-				 * Now that it has ended, draw the frame once more,
-				 * settled, at the size it came to. */
-				if (was_resize && gc->scene != NULL
-				    && gc->frame.width > 0 && gc->frame.height > 0)
-					gowl_compositor_apply_frame_geometry(self, gc,
-						gc->frame.width, gc->frame.height);
-			}
-			/* The press of a move the window started itself was
-			 * the window's; so is its release.  Then re-enter
-			 * whatever is under the cursor now: the grab sent no
-			 * motion, so the window still holds the pointer at
-			 * the place the drag began, not the one it ended. */
-			seat_release_held_button(self, button, time_msec);
-			gowl_compositor_motionnotify(self, 0);
-			return;
-		}
-		self->cursor_mode = GOWL_CURSOR_MODE_NORMAL;
 		break;
 	}
+
+	/* The first press into a surface is the one the implicit grab
+	 * holds it by. */
+	if (state == WL_POINTER_BUTTON_STATE_PRESSED
+	    && self->wlr_seat->pointer_state.button_count == 0)
+		pointer_note_press_origin(self);
 
 	/* Forward button event to the focused client */
 	wlr_seat_pointer_notify_button(self->wlr_seat,
@@ -14434,6 +14672,18 @@ compositor_handle_button(
 			gowl_module_manager_button_forwarded(self->module_mgr,
 			                                     &ob);
 		}
+	}
+
+	/* A drag that ended over another window: the grab kept the
+	 * pointer in the window the press went to, so enter the one under
+	 * the cursor now rather than waiting for the next motion. */
+	if (grab_ended) {
+		struct wlr_surface *under = NULL;
+
+		xytonode(self, self->wlr_cursor->x, self->wlr_cursor->y,
+		         &under, NULL, NULL, NULL);
+		if (under != self->wlr_seat->pointer_state.focused_surface)
+			gowl_compositor_motionnotify(self, 0);
 	}
 }
 /**
@@ -14771,6 +15021,29 @@ on_request_start_drag(struct wl_listener *listener, void *data)
 		wlr_data_source_destroy(event->drag->source);
 }
 
+/*
+ * on_drag_destroy:
+ *
+ * A drag-and-drop ended (dropped or cancelled).  wlroots sends no
+ * enter while a drag runs, so the pointer focus is still the drag's
+ * source -- and a drop onto another window left it there until the
+ * pointer next moved: the window under the cursor did not know the
+ * pointer was in it, and a click straight after the drop went to the
+ * window the drag came from.  dwl re-runs motionnotify here; so does
+ * this.  wlroots ends the drag's grab before it emits destroy, so the
+ * enter goes through the seat's own grab.
+ */
+static void
+on_drag_destroy(struct wl_listener *listener, void *data)
+{
+	GowlCompositor *self;
+
+	(void)data;
+	self = wl_container_of(listener, self, drag_destroy);
+	listener_remove(&self->drag_destroy);
+	gowl_compositor_motionnotify(self, 0);
+}
+
 static void
 on_start_drag(struct wl_listener *listener, void *data)
 {
@@ -14783,6 +15056,11 @@ on_start_drag(struct wl_listener *listener, void *data)
 	/* If the drag has an icon, place it in the drag_icon layer */
 	if (drag->icon != NULL)
 		wlr_scene_drag_icon_create(self->drag_icon, drag->icon);
+
+	/* One drag at a time per seat; a listener still linked would be
+	 * on a drag that is already gone. */
+	listener_remove(&self->drag_destroy);
+	LISTEN(&drag->events.destroy, &self->drag_destroy, on_drag_destroy);
 }
 
 /* -----------------------------------------------------------
@@ -14919,6 +15197,49 @@ resize_flush(
 }
 
 /*
+ * client_may_start_grab:
+ * @self: the compositor
+ * @c: the window asking to be moved or resized
+ * @serial: the serial of the press the request names, or 0 with
+ *   @check_serial %FALSE (X11, whose _NET_WM_MOVERESIZE carries none
+ *   wlroots passes on)
+ * @check_serial: whether @serial means anything
+ *
+ * Whether a window's own move/resize request is answering a press that
+ * is still down.  Every toolkit asks on the press of its title bar or
+ * edge; honouring a request that comes after the button is already up
+ * -- a fast click, a stale serial, or a client that simply asks --
+ * started a grab nothing would ever end, and the window stuck to the
+ * pointer until the next click.  So the seat must hold a button, and
+ * for xdg-shell it must be the press the serial names
+ * (wlr_seat_validate_pointer_grab_serial()), given to this window.
+ *
+ * A staged window never: its drag would grab the person's real pointer.
+ */
+static gboolean
+client_may_start_grab(
+	GowlCompositor *self,
+	GowlClient     *c,
+	guint32         serial,
+	gboolean        check_serial
+){
+	struct wlr_surface *focused;
+
+	if (self == NULL || c == NULL || c->isstaged)
+		return FALSE;
+	if (self->wlr_seat->pointer_state.button_count == 0)
+		return FALSE;
+	if (!check_serial)
+		return TRUE;
+	if (!wlr_seat_validate_pointer_grab_serial(self->wlr_seat, NULL,
+	                                           serial))
+		return FALSE;
+	focused = self->wlr_seat->pointer_state.focused_surface;
+	return focused != NULL
+	       && wlr_surface_get_root_surface(focused) == client_surface(c);
+}
+
+/*
  * on_client_request_move:
  *
  * A client asked to be moved (a drag on its CSD title bar / a
@@ -14929,12 +15250,12 @@ static void
 on_client_request_move(struct wl_listener *listener, void *data)
 {
 	GowlClient *c;
+	struct wlr_xdg_toplevel_move_event *event;
 
 	c = wl_container_of(listener, c, request_move);
-	(void)data;
+	event = (struct wlr_xdg_toplevel_move_event *)data;
 
-	/* A staged window's drag would grab the person's real pointer. */
-	if (c->compositor != NULL && !c->isstaged)
+	if (client_may_start_grab(c->compositor, c, event->serial, TRUE))
 		begin_interactive(c->compositor, c, GOWL_CURSOR_MODE_MOVE, 0);
 }
 
@@ -14956,7 +15277,7 @@ on_client_request_resize(struct wl_listener *listener, void *data)
 	c = wl_container_of(listener, c, request_resize);
 	event = (struct wlr_xdg_toplevel_resize_event *)data;
 
-	if (c->compositor != NULL && !c->isstaged)
+	if (client_may_start_grab(c->compositor, c, event->serial, TRUE))
 		begin_interactive(c->compositor, c,
 		                  GOWL_CURSOR_MODE_RESIZE, event->edges);
 }
@@ -16036,7 +16357,11 @@ on_xwayland_request_move(struct wl_listener *listener, void *data)
 	c = wl_container_of(listener, c, request_move);
 	(void)data;
 
-	if (c->compositor != NULL && c->scene != NULL)
+	/* X11 has no serial to check (see client_may_start_grab()), but a
+	 * button must still be down, and a staged window may not have the
+	 * real pointer. */
+	if (c->compositor != NULL && c->scene != NULL
+	    && client_may_start_grab(c->compositor, c, 0, FALSE))
 		begin_interactive(c->compositor, c, GOWL_CURSOR_MODE_MOVE, 0);
 }
 
@@ -16056,7 +16381,8 @@ on_xwayland_request_resize(struct wl_listener *listener, void *data)
 	c = wl_container_of(listener, c, request_resize);
 	event = (struct wlr_xwayland_resize_event *)data;
 
-	if (c->compositor != NULL && c->scene != NULL)
+	if (c->compositor != NULL && c->scene != NULL
+	    && client_may_start_grab(c->compositor, c, 0, FALSE))
 		begin_interactive(c->compositor, c,
 		                  GOWL_CURSOR_MODE_RESIZE, event->edges);
 }

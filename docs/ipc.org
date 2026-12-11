@@ -49,7 +49,7 @@ Under =cmacs --gowl= the socket is opened when =cmacs-gowl-mode= starts, and =cm
 | =tags [OUTPUT]=               | ={"active", "occupied", "urgent"}= bitmasks for an output (the focused one by default) |
 | =layouts=                     | JSON array of layout names                        |
 | =layout [NAME]=               | The focused output's layout; with NAME, selects it |
-| =mode [NAME]=                 | The key mode in force; with NAME, enters it (=default= leaves). A NAME no keybind's =mode:= declares is =ERROR no keybind is in mode ...=: entering it left no key bound, not even one to leave by |
+| =mode [NAME]=                 | The key mode in force; with NAME, enters it (=default= leaves). A NAME no keybind's =mode:= declares, and no module declares (the hotkey module's =modes:=, see =gowl_compositor_declare_key_modes()=), is =ERROR no keybind is in mode ...=: entering it left no key bound, not even one to leave by |
 | =keybinds=                    | JSON array: key, action, arg, desc, mode           |
 | =keyboard-layout [next\vert{}prev\vert{}N]= | ={"name", "index"}=; with an argument, switches first |
 | =focus ID=                    | Activates a window by id, under =focus-on-activate= |
@@ -458,7 +458,7 @@ The monitor object:
 | =keyboard.get_layout= |                                                | ={name, index}= |
 | =keyboard.set_layout= | =layout= (="next"=, ="prev"= or an index)       | ={name, index}= |
 | =keymode.get=         |                                                | the mode's name |
-| =keymode.set=         | =mode= (="default"= leaves); =not found= for a mode no keybind declares | the mode now in force |
+| =keymode.set=         | =mode= (="default"= leaves); =not found= for a mode no keybind or module declares | the mode now in force |
 | =keybinds.list=       |                                                | =[{key, action, arg, desc, mode}]= |
 | =key.dispatch=        | =key= (="Super+Return"=)                        | =true= if something was bound to it; =refused= while locked |
 | =action.run=          | =name= (an action nick, ="tag-view"=), =arg?=    | =true= if it did something; =refused= while locked |

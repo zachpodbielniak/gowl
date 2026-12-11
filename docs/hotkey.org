@@ -511,7 +511,7 @@ A hotkey on the key beats a remap of it (=^a= fires; =a= alone is remapped).  A 
 :CUSTOM_ID: hotkey-modes
 :END:
 
-A mode is a set of hotkeys (and remaps) in force only while it is entered.  Modes are the compositor's key modes, shared with configured keybinds' =mode:=, so a mode can be entered from either and the bar shows it.
+A mode is a set of hotkeys (and remaps) in force only while it is entered.  Modes are the compositor's key modes, shared with configured keybinds' =mode:=, so a mode can be entered from either and the bar shows it.  The module declares its modes to the compositor (=gowl_compositor_declare_key_modes()=: every =modes:= entry and every mode a hotkey is bound in), so the IPC's =mode NAME= and =keymode.set= enter them too; they are withdrawn when the module is switched off.
 
 #+begin_src yaml
 hotkey:

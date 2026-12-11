@@ -110,31 +110,24 @@ gowl_compositor_ipc_refuse_locked(GowlCompositor *self, GError **error)
  * @mode: a key mode name
  *
  * Whether entering @mode leaves any key bound.  `default' always does;
- * any other mode exists only as the `mode:' of a keybind.  Entering one
+ * any other mode exists only as the `mode:' of a keybind or a mode a
+ * module declared (gowl_compositor_declare_key_modes()).  Entering one
  * no bind declares -- a typo, `mode resise' -- silently disabled every
  * default-mode bind, with no bind to leave it by: the keyboard reached
  * applications and nothing else until a script put it back.
  *
  * Shared with gowl-ipc-methods.c like gowl_compositor_ipc_refuse_locked().
  *
- * Returns: %TRUE when @mode is `default' (or empty) or some keybind
- *   declares it
+ * Returns: %TRUE when @mode is `default' (or empty), or some keybind
+ *   or module declares it
  */
 gboolean
 gowl_compositor_ipc_mode_declared(GowlCompositor *self, const gchar *mode)
 {
-	GArray *kbs;
-	guint i;
-
-	if (mode == NULL || *mode == '\0' || g_strcmp0(mode, "default") == 0)
-		return TRUE;
-	kbs = self->config != NULL ? gowl_config_get_keybinds(self->config)
-	                           : NULL;
-	for (i = 0; kbs != NULL && i < kbs->len; i++)
-		if (g_strcmp0(g_array_index(kbs, GowlKeybindEntry, i).mode,
-		              mode) == 0)
-			return TRUE;
-	return FALSE;
+	/* Keybinds' modes and those a module declared (the hotkey
+	 * module's `modes:'), which the docs promise can be entered from
+	 * either side and which this used to refuse. */
+	return gowl_compositor_key_mode_is_declared(self, mode);
 }
 
 /*

@@ -671,6 +671,51 @@ test_long_press(
 	g_assert_false(pressed_in(b, 0, KEY_ESC));
 }
 
+/*
+ * A mode only the hotkey module has can be entered over the IPC, as
+ * docs/hotkey.org promises ("a mode can be entered from either").  The
+ * socket's `mode NAME' refuses a mode nothing declares, and knew only
+ * the keybinds' modes; the module now declares its own, and withdraws
+ * them when it is switched off.
+ */
+static void
+test_modes_enterable_over_ipc(
+	Bench         *b,
+	gconstpointer  data
+){
+	g_autofree gchar *reply = NULL;
+
+	(void)data;
+	BENCH_UP(b);
+	add(b, "modes:\n"
+	       "  resize:\n"
+	       "    hotkeys: [{key: Esc, do: {mode: default}}]\n"
+	       "hotkeys:\n"
+	       "  - {key: \"#F9\", mode: nudge, do: {custom: nudged}}\n");
+	reply = gowl_compositor_ipc_command(b->r.compositor, "mode resize");
+	g_assert_cmpstr(reply, ==, "resize");
+	g_clear_pointer(&reply, g_free);
+	/* A mode a hotkey is bound in counts too. */
+	reply = gowl_compositor_ipc_command(b->r.compositor, "mode nudge");
+	g_assert_cmpstr(reply, ==, "nudge");
+	g_clear_pointer(&reply, g_free);
+	reply = gowl_compositor_ipc_command(b->r.compositor, "mode resise");
+	g_assert_true(g_str_has_prefix(reply, "ERROR"));
+	g_clear_pointer(&reply, g_free);
+	gowl_compositor_set_key_mode(b->r.compositor, "default");
+
+	{
+		GowlModule *hk = gowl_module_manager_find_module(b->r.modules,
+		                                                 "hotkey");
+
+		g_assert_nonnull(hk);
+		gowl_module_deactivate(hk);
+		g_assert_false(gowl_compositor_key_mode_is_declared(
+			b->r.compositor, "resize"));
+		gowl_module_activate(hk);
+	}
+}
+
 static void
 test_modes(
 	Bench         *b,
@@ -1494,6 +1539,7 @@ main(
 	T("context", test_context);
 	T("long-press", test_long_press);
 	T("modes", test_modes);
+	T("modes-enterable-over-ipc", test_modes_enterable_over_ipc);
 	T("suspend-key", test_suspend_key);
 	T("shell-and-run", test_shell_and_run);
 	T("functions", test_functions);

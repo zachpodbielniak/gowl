@@ -475,6 +475,8 @@ install_hotstrings(GowlModuleHotkey *self)
 	self->hotstrings_installed = TRUE;
 }
 
+static void hk_declare_modes(GowlModuleHotkey *self);
+
 /*
  * Every source into a fresh set, in order -- the config's `hotkey:'
  * sections, what code added through libgowl (a C config, a script,
@@ -548,6 +550,45 @@ hk_reload(GowlModuleHotkey *self)
 	       self->set->timers->len, self->set->hooks->len);
 	if (self->started)
 		hk_scripts_sync(self);
+	hk_declare_modes(self);
+}
+
+/*
+ * hk_declare_modes:
+ *
+ * Tells the compositor which key modes this configuration has -- its
+ * `modes:', and any mode a hotkey is bound in -- so the IPC's
+ * `mode NAME' / keymode.set can enter them (it refuses a mode nothing
+ * declares, and only knew the keybinds' ones).  Again after every
+ * reload; withdrawn when the module is switched off.
+ */
+static void
+hk_declare_modes(GowlModuleHotkey *self)
+{
+	g_autoptr(GPtrArray) names = NULL;
+	GHashTableIter it;
+	gpointer k;
+	guint i;
+
+	if (self->compositor == NULL)
+		return;
+	names = g_ptr_array_new();
+	if (self->set != NULL && self->active) {
+		g_hash_table_iter_init(&it, self->set->modes);
+		while (g_hash_table_iter_next(&it, &k, NULL))
+			g_ptr_array_add(names, k);
+		for (i = 0; i < self->set->hotkeys->len; i++) {
+			HkHotkey *hk = g_ptr_array_index(self->set->hotkeys, i);
+
+			if (hk->mode != NULL && g_strcmp0(hk->mode, "*") != 0
+			    && !g_ptr_array_find_with_equal_func(names, hk->mode,
+			                                         g_str_equal, NULL))
+				g_ptr_array_add(names, hk->mode);
+		}
+	}
+	g_ptr_array_add(names, NULL);
+	gowl_compositor_declare_key_modes(self->compositor, "hotkey",
+	                                  (const gchar * const *)names->pdata);
 }
 
 /* libgowl's registries moved (a C config, a script, cmacs added
@@ -2591,6 +2632,9 @@ hk_deactivate(GowlModule *mod)
 	hk_scripts_unload(self);
 	hk_runner_finish(self);
 	self->active = FALSE;
+	if (self->compositor != NULL)
+		gowl_compositor_declare_key_modes(self->compositor, "hotkey",
+		                                  NULL);
 }
 
 static const gchar *
@@ -2694,6 +2738,7 @@ hk_on_startup(
 	sync_config(self);
 	if (self->set == NULL)
 		hk_reload(self);
+	hk_declare_modes(self);
 	timers_restart(self);
 	hk_scripts_sync(self);
 	methods_install(self);

@@ -2277,6 +2277,11 @@ gboolean gowl_compositor_dispatch_key (GowlCompositor *self, guint mods,
                                        gboolean while_locked);
 void         gowl_compositor_set_key_mode (GowlCompositor *self, const gchar *mode);
 const gchar *gowl_compositor_get_key_mode (GowlCompositor *self);
+void         gowl_compositor_declare_key_modes (GowlCompositor      *self,
+                                                const gchar         *owner,
+                                                const gchar * const *modes);
+gboolean     gowl_compositor_key_mode_is_declared (GowlCompositor *self,
+                                                   const gchar    *mode);
 void         gowl_compositor_apply_keymap (GowlCompositor *self);
 /**
  * gowl_compositor_apply_input_config:

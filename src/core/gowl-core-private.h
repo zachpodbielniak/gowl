@@ -413,6 +413,10 @@ struct _GowlCompositor {
 	 * mode is only consulted while its mode is in force; a key not
 	 * bound in the mode goes to the client as usual. */
 	gchar                        *key_mode;
+	/* Key modes declared by something other than a keybind's `mode:'
+	 * (the hotkey module's `modes:'): owner -> GStrv.  See
+	 * gowl_compositor_declare_key_modes(). */
+	GHashTable                   *declared_modes;
 
 	/* The keyboard layout group last seen, so a switch made by an xkb
 	 * option (grp:alt_shift_toggle) is announced like one made by the

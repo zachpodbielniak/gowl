@@ -715,6 +715,7 @@ gowl_compositor_finalize(GObject *object)
 	 * still read.  A config the compositor was given is its owner's to
 	 * release, after this. */
 	g_clear_object(&self->owned_config);
+	g_clear_pointer(&self->declared_modes, g_hash_table_unref);
 
 	G_OBJECT_CLASS(gowl_compositor_parent_class)->finalize(object);
 }
@@ -10862,6 +10863,85 @@ gowl_compositor_get_key_mode(GowlCompositor *self)
 	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), "default");
 
 	return self->key_mode != NULL ? self->key_mode : "default";
+}
+
+/**
+ * gowl_compositor_declare_key_modes:
+ * @self: a #GowlCompositor
+ * @owner: who declares them (a module's name); its earlier
+ *   declaration is replaced
+ * @modes: (array zero-terminated=1) (nullable): the mode names, or
+ *   %NULL to withdraw everything @owner declared
+ *
+ * Declares key modes that no configured keybind names.  A key mode is
+ * the compositor's, shared by keybinds (`mode:') and by the hotkey
+ * module (`hotkey: modes:'), so it can be entered from either; but the
+ * IPC refuses to enter a mode nothing declares (a typo used to disable
+ * every default-mode bind), and it only knew the keybinds' -- so a mode
+ * only the hotkey module had was refused over the socket.  A module
+ * that has modes of its own declares them here, again whenever they
+ * change, and withdraws them when it goes.
+ */
+void
+gowl_compositor_declare_key_modes(
+	GowlCompositor      *self,
+	const gchar         *owner,
+	const gchar * const *modes
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	g_return_if_fail(owner != NULL);
+
+	if (modes == NULL || modes[0] == NULL) {
+		if (self->declared_modes != NULL)
+			g_hash_table_remove(self->declared_modes, owner);
+		return;
+	}
+	if (self->declared_modes == NULL)
+		self->declared_modes = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free,
+			(GDestroyNotify)g_strfreev);
+	g_hash_table_insert(self->declared_modes, g_strdup(owner),
+	                    g_strdupv((gchar **)modes));
+}
+
+/**
+ * gowl_compositor_key_mode_is_declared:
+ * @self: a #GowlCompositor
+ * @mode: a key mode name
+ *
+ * Whether entering @mode leaves something bound: it is `default' (or
+ * empty), a configured keybind's `mode:', or declared by a module
+ * (gowl_compositor_declare_key_modes()).
+ *
+ * Returns: %TRUE when @mode is known
+ */
+gboolean
+gowl_compositor_key_mode_is_declared(
+	GowlCompositor *self,
+	const gchar    *mode
+){
+	GHashTableIter it;
+	gpointer v;
+	GArray *kbs;
+	guint i;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+
+	if (mode == NULL || *mode == '\0' || g_strcmp0(mode, "default") == 0)
+		return TRUE;
+	kbs = self->config != NULL ? gowl_config_get_keybinds(self->config)
+	                           : NULL;
+	for (i = 0; kbs != NULL && i < kbs->len; i++)
+		if (g_strcmp0(g_array_index(kbs, GowlKeybindEntry, i).mode,
+		              mode) == 0)
+			return TRUE;
+	if (self->declared_modes == NULL)
+		return FALSE;
+	g_hash_table_iter_init(&it, self->declared_modes);
+	while (g_hash_table_iter_next(&it, NULL, &v))
+		if (g_strv_contains((const gchar * const *)v, mode))
+			return TRUE;
+	return FALSE;
 }
 
 /**

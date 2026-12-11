@@ -163,6 +163,7 @@ LIB_SRCS := \
 	src/core/gowl-logind.c \
 	src/core/gowl-edid.c \
 	src/core/gowl-output-power.c \
+	src/core/gowl-security-context.c \
 	src/core/gowl-shortcuts-inhibit.c \
 	src/core/gowl-foreign-toplevel.c \
 	src/core/gowl-text-input.c \
@@ -939,6 +940,21 @@ $(OBJDIR)/tests/tablet-unstable-v2-protocol.o: tablet-unstable-v2-protocol.c tab
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 $(OBJDIR)/tests/test-pointer-grab.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+# A sandboxed client (wp_security_context_v1, as Flatpak makes one)
+# against the global filter.
+$(OUTDIR)/test-security-context: $(OBJDIR)/tests/security-context-v1-protocol.o
+$(OBJDIR)/tests/test-security-context.o: security-context-v1-client-protocol.h
+$(OUTDIR)/test-security-context: TEST_LDFLAGS += $(OBJDIR)/tests/security-context-v1-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-security-context.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+security-context-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/staging/security-context/security-context-v1.xml $@
+security-context-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		$(WAYLAND_PROTOCOLS_DIR)/staging/security-context/security-context-v1.xml $@
+$(OBJDIR)/tests/security-context-v1-protocol.o: security-context-v1-protocol.c security-context-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 $(OUTDIR)/test-stage: $(OBJDIR)/tests/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h
 $(OUTDIR)/test-stage: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)

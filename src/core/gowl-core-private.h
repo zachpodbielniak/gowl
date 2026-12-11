@@ -527,6 +527,11 @@ struct _GowlCompositor {
 	struct wl_listener new_session_lock;
 	struct wl_listener request_activate;
 
+	/* wp_security_context_v1: tells a sandboxed client (Flatpak) from
+	 * the desktop's own, for the global filter in
+	 * gowl-security-context.c.  Owned by the display. */
+	struct wlr_security_context_manager_v1 *security_context_mgr;
+
 #ifdef GOWL_HAVE_XWAYLAND
 	struct wlr_xwayland *xwayland;
 	struct wl_listener   new_xwayland_surface;
@@ -1419,6 +1424,13 @@ GowlClient *focustop_public                (GowlCompositor *self, GowlMonitor *m
 void     gowl_idle_manager_attach          (GowlIdleManager *self, GowlCompositor *comp);
 void     gowl_idle_manager_detach          (GowlIdleManager *self);
 void     gowl_idle_manager_check_inhibitors(GowlIdleManager *self);
+
+/* wp_security_context_v1 and the global filter that keeps sandboxed
+ * clients off the privileged globals: gowl-security-context.c */
+void     gowl_security_context_init                   (GowlCompositor         *self);
+gboolean gowl_security_context_interface_is_privileged (const gchar           *interface_name);
+gboolean gowl_security_context_client_is_sandboxed     (GowlCompositor         *self,
+                                                        const struct wl_client *client);
 
 /* wlr-output-power-management and the dpms path: gowl-output-power.c */
 void     gowl_output_power_init            (GowlCompositor *self);

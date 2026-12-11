@@ -5370,6 +5370,9 @@ gowl_compositor_start(
 	 * (xdg-foreign), a video player declaring what it shows
 	 * (content-type). */
 	gowl_output_power_init(self);
+	/* What a sandboxed client may bind: every privileged global above
+	 * and below is filtered by name, so the order does not matter. */
+	gowl_security_context_init(self);
 	gowl_shortcuts_inhibit_init(self);
 	gowl_foreign_toplevel_init(self);
 	gowl_text_input_init(self);

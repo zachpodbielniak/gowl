@@ -68,15 +68,41 @@ gowl_layer_takes_keyboard(
 	if (!mapped)
 		return FALSE;
 
-	/* 0 = none.  Both 1 (exclusive) and 2 (on-demand) ask for the
-	 * keyboard, matching dwl's `!current.keyboard_interactive'
-	 * test -- a surface that asks on-demand still needs the grab
-	 * held for as long as it is up. */
-	if (keyboard_interactive == 0)
+	/* Only 1 (exclusive) holds the keyboard.  2 (on-demand) means
+	 * "focusable when the user picks it": dwl's
+	 * `!current.keyboard_interactive' test gave it the same grab, and
+	 * a panel or dock that declares on_demand then kept the keyboard
+	 * for as long as it was up -- no window could be focused again.
+	 * See gowl_layer_focus_on_demand() for what it gets instead. */
+	if (keyboard_interactive != 1)
 		return FALSE;
 
 	/* Background and bottom layers are wallpapers and docks; they
 	 * never take the keyboard from a window. */
+	return layer >= GOWL_LAYER_KEYBOARD_MIN;
+}
+
+gboolean
+gowl_layer_focus_on_demand(
+	gboolean session_locked,
+	gboolean mapped,
+	guint32  keyboard_interactive,
+	gint     layer,
+	gboolean clicked
+){
+	if (session_locked || !mapped)
+		return FALSE;
+	if (keyboard_interactive != 2)
+		return FALSE;
+
+	/* A click is the user picking it, on any layer.  Mapping is not,
+	 * but a TOP or OVERLAY surface that maps asking for the keyboard
+	 * on demand is nearly always a drawer or launcher just opened by
+	 * the user, and opening deaf until clicked would be worse (sway
+	 * focuses it on map too).  It holds no grab either way: the next
+	 * focus change takes the keyboard back. */
+	if (clicked)
+		return TRUE;
 	return layer >= GOWL_LAYER_KEYBOARD_MIN;
 }
 

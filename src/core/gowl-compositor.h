@@ -758,6 +758,9 @@ const gchar *gowl_compositor_tag_transition_pick       (GowlCompositor *self,
 gboolean     gowl_compositor_tag_transition_is         (GowlCompositor *self,
                                                         GowlMonitor    *monitor,
                                                         const gchar    *name);
+void         gowl_compositor_tag_transition_claim      (GowlCompositor *self,
+                                                        GowlMonitor    *monitor,
+                                                        guint32         tagset);
 
 /**
  * gowl_compositor_cycle_backdrop_style:
@@ -1920,6 +1923,37 @@ void       gowl_compositor_move_client        (GowlCompositor *self,
                                                guint32         tags);
 
 /**
+ * gowl_compositor_set_output_enabled:
+ * @self: a #GowlCompositor
+ * @m: an output
+ * @enabled: on or off
+ *
+ * Switches an output on or off together with the layout bookkeeping:
+ * off leaves the output layout and hands the output's windows and the
+ * selection to one still usable, on joins the layout again and takes
+ * in windows that are on no output.  gowl_monitor_set_enabled() alone
+ * only commits, which leaves a dark output holding windows and focus,
+ * or a lit one outside the layout -- use this one.
+ *
+ * Returns: %TRUE when the output took the change
+ */
+gboolean   gowl_compositor_set_output_enabled (GowlCompositor *self,
+                                               GowlMonitor    *m,
+                                               gboolean        enabled);
+
+/**
+ * gowl_monitor_is_usable:
+ * @m: (nullable): a #GowlMonitor
+ *
+ * Whether windows, focus and the selection may be sent to @m: still
+ * plugged in, in the output layout, and lit or only blanked (DPMS).  A
+ * lid-closed panel or an output switched off is not.
+ *
+ * Returns: %TRUE if @m can take windows and focus
+ */
+gboolean   gowl_monitor_is_usable             (GowlMonitor    *m);
+
+/**
  * gowl_compositor_reorder_clients:
  * @self: a #GowlCompositor
  * @order: (element-type GowlClient): clients in the wanted order
@@ -2509,6 +2543,66 @@ void gowl_compositor_inject_key (GowlCompositor *self,
                                  gboolean        pressed);
 
 /**
+ * gowl_compositor_note_remote_presence:
+ * @self: a #GowlCompositor
+ *
+ * Says a person is at the machine: resets idle (ext-idle-notify, the
+ * dpms timer, powered-off outputs) and, while unlocked, the lock
+ * modules' auto-lock.  The gowl_compositor_inject_*() calls do NOT do
+ * this on their own -- input a program injects (an agent's desktop
+ * tools, broadcast, a macro, a hotkey's Send) is not presence, and must
+ * not keep an unattended session from locking.  A source whose
+ * injected input is a person at another keyboard (the RemoteDesktop
+ * portal, a software KVM) calls this before each event.
+ */
+void gowl_compositor_note_remote_presence (GowlCompositor *self);
+
+/**
+ * gowl_compositor_launch_environ:
+ * @self: a #GowlCompositor
+ * @envp: (transfer full) (array zero-terminated=1): an environment
+ *
+ * Adds a fresh xdg-activation token gowl minted (XDG_ACTIVATION_TOKEN,
+ * DESKTOP_STARTUP_ID) to @envp for a program started on the person's
+ * behalf, so starting an already-running single-instance program
+ * brings its window up rather than only marking it urgent.  Compositor
+ * thread, or the embedder's lock held.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the environment
+ */
+gchar **gowl_compositor_launch_environ (GowlCompositor *self,
+                                        gchar         **envp);
+
+/**
+ * gowl_compositor_spawn_command_line:
+ * @self: a #GowlCompositor
+ * @command: a command line, split as by the shell
+ * @error: (nullable): return location for a #GError
+ *
+ * g_spawn_command_line_async() with an activation token from
+ * gowl_compositor_launch_environ().
+ *
+ * Returns: %TRUE if the program was started
+ */
+gboolean gowl_compositor_spawn_command_line (GowlCompositor *self,
+                                             const gchar    *command,
+                                             GError        **error);
+
+/**
+ * gowl_compositor_get_current_keycode:
+ * @self: a #GowlCompositor
+ * @keycode: (out) (optional): the evdev keycode (not offset by 8)
+ *
+ * The physical key being decided right now, for a module key handler
+ * (which is given only the keysym) that must match a release to its
+ * press: see gowl-key-claims.h.
+ *
+ * Returns: %TRUE inside a key's decision
+ */
+gboolean gowl_compositor_get_current_keycode (GowlCompositor *self,
+                                              guint          *keycode);
+
+/**
  * GowlInjectHeld:
  *
  * What one injecting source -- an inject object of the input-capture
@@ -2795,6 +2889,29 @@ void gowl_compositor_apply_frame_geometry (GowlCompositor *self,
                                             GowlClient     *client,
                                             gint            width,
                                             gint            height);
+
+/**
+ * gowl_compositor_set_keyboard_modal:
+ * @self: a #GowlCompositor
+ * @owner: the overlay, as an identity (a module instance)
+ * @modal: %TRUE while @owner is up and takes the keyboard
+ *
+ * Declares a modal overlay open or closed.  While any owner is modal a
+ * focused window's keyboard-shortcuts inhibitor is set aside, so the
+ * keys reach the overlay's key handler instead of the window behind it.
+ * Idempotent per owner.
+ */
+void gowl_compositor_set_keyboard_modal (GowlCompositor *self,
+                                         gpointer        owner,
+                                         gboolean        modal);
+
+/**
+ * gowl_compositor_get_keyboard_modal:
+ * @self: a #GowlCompositor
+ *
+ * Returns: %TRUE while a modal overlay holds the keyboard
+ */
+gboolean gowl_compositor_get_keyboard_modal (GowlCompositor *self);
 
 void gowl_compositor_cancel_prefloat_hint(GowlCompositor *self, pid_t pid);
 GowlMonitor *gowl_compositor_get_selected_monitor(GowlCompositor *self);

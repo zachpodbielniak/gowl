@@ -349,6 +349,7 @@ gowl_layout_apply(GowlCompositor *self, GowlMonitor *monitor)
 	GowlLayoutEntry *e;
 	const gchar *previous;
 	gboolean changed;
+	g_autofree gchar *name = NULL;
 
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 	g_return_if_fail(monitor != NULL);
@@ -363,6 +364,10 @@ gowl_layout_apply(GowlCompositor *self, GowlMonitor *monitor)
 	previous = g_object_get_data(G_OBJECT(monitor), "gowl-presented-layout");
 	changed = previous != NULL && g_strcmp0(previous, e->name) != 0;
 	g_object_set_data_full(G_OBJECT(monitor), "gowl-presented-layout", g_strdup(e->name), g_free);
+	/* A copy for the signal below: the entry may not outlive its own
+	 * arrange -- a layout that unregisters itself (an Elisp layout can
+	 * call gowl-unregister-layout) frees it in the call. */
+	name = g_strdup(e->name);
 
 	/* The symbol comes from the layout that is about to run, rather
 	 * than being hardcoded.  That one line is why every surface
@@ -385,7 +390,7 @@ gowl_layout_apply(GowlCompositor *self, GowlMonitor *monitor)
 	}
 	if (changed) {
 		g_signal_emit_by_name(monitor, "layout-changed");
-		g_signal_emit_by_name(self, "layout-changed", monitor, e->name);
+		g_signal_emit_by_name(self, "layout-changed", monitor, name);
 	}
 
 }

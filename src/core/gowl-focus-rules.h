@@ -158,7 +158,9 @@ GowlCloseRoute gowl_close_route_for(gboolean has_xwayland_surface,
  * @mapped: %TRUE when the layer surface is currently mapped
  * @keyboard_interactive: the surface's committed
  *   `keyboard_interactive` value (0 = none, 1 = exclusive,
- *   2 = on-demand); any non-zero value asks for the keyboard
+ *   2 = on-demand); only exclusive holds the keyboard -- an on-demand
+ *   surface is given it without a grab, see
+ *   gowl_layer_focus_on_demand()
  * @layer: the surface's committed zwlr layer (0 = background,
  *   1 = bottom, 2 = top, 3 = overlay)
  *
@@ -174,6 +176,29 @@ gboolean gowl_layer_takes_keyboard(gboolean session_locked,
                                    gboolean mapped,
                                    guint32  keyboard_interactive,
                                    gint     layer);
+
+/**
+ * gowl_layer_focus_on_demand:
+ * @session_locked: %TRUE while a session-lock client owns the outputs
+ * @mapped: %TRUE when the layer surface is currently mapped
+ * @keyboard_interactive: the surface's committed `keyboard_interactive`
+ * @layer: the surface's committed zwlr layer
+ * @clicked: %TRUE when the user just pressed a button on the surface,
+ *   %FALSE when it has just mapped
+ *
+ * Decide whether an on-demand (2) layer surface is given keyboard
+ * focus now -- without a grab, so the next focus change takes it
+ * away again.  Always on a click; on map only at
+ * %GOWL_LAYER_KEYBOARD_MIN or above.  Never while locked, never for
+ * any other `keyboard_interactive` value.
+ *
+ * Returns: %TRUE to give the surface the keyboard.
+ */
+gboolean gowl_layer_focus_on_demand(gboolean session_locked,
+                                    gboolean mapped,
+                                    guint32  keyboard_interactive,
+                                    gint     layer,
+                                    gboolean clicked);
 
 /**
  * gowl_focus_decide:

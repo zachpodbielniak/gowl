@@ -48,6 +48,9 @@
 #include <drm_fourcc.h>
 #include <png.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 /* ========================================================================== */
 /* PNG encoding                                                               */
@@ -339,8 +342,16 @@ pixels_to_image_result(
  * @stride: row stride in bytes
  * @path: destination file path
  *
- * Encodes pixels to PNG and writes to @path via g_file_set_contents().
- * Returns an McpToolResult -- either success JSON (path, bytes) or error.
+ * Encodes pixels to PNG and writes it to a NEW file at @path.
+ *
+ * These tools advertise themselves read-only (that is what lets them
+ * through the lock gate), and g_file_set_contents() replaced whatever
+ * @path named: a caller of a "read-only" tool could overwrite any
+ * file the compositor could, ~/.bashrc included, with a PNG, and a
+ * symlink at @path was followed.  So the file is created with
+ * O_CREAT | O_EXCL | O_NOFOLLOW (an existing file or link is refused,
+ * nothing is ever replaced), O_NONBLOCK (a FIFO cannot wedge the
+ * compositor thread), mode 0600 (it is a picture of the screen).
  *
  * Returns: (transfer full): a new #McpToolResult
  */
@@ -355,10 +366,17 @@ save_png_to_file(
 	McpToolResult *result;
 	guint8 *png_data;
 	gsize png_len;
-	GError *error;
+	gsize done;
+	gint fd;
 
 	png_data = NULL;
 	png_len = 0;
+
+	if (path == NULL || *path == '\0') {
+		result = mcp_tool_result_new(TRUE);
+		mcp_tool_result_add_text(result, "path is empty");
+		return result;
+	}
 
 	if (!encode_rgba_to_png(pixels, width, height, stride,
 	                        &png_data, &png_len))
@@ -369,31 +387,64 @@ save_png_to_file(
 		return result;
 	}
 
-	error = NULL;
-	if (!g_file_set_contents(path, (const gchar *)png_data,
-	                         (gssize)png_len, &error))
-	{
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+	                | O_NONBLOCK | O_CLOEXEC, 0600);
+	if (fd < 0) {
 		g_autofree gchar *msg = NULL;
+		gint saved = errno;
 
-		msg = g_strdup_printf("Failed to write %s: %s",
-			path, error->message);
-		g_error_free(error);
+		msg = g_strdup_printf("Failed to write %s: %s", path,
+			saved == EEXIST
+			? "it already exists (screenshots never replace a file)"
+			: g_strerror(saved));
 		g_free(png_data);
 
 		result = mcp_tool_result_new(TRUE);
 		mcp_tool_result_add_text(result, msg);
 		return result;
 	}
+	for (done = 0; done < png_len; ) {
+		gssize n = write(fd, png_data + done, png_len - done);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			g_autofree gchar *msg = NULL;
+
+			msg = g_strdup_printf("Failed to write %s: %s", path,
+				n < 0 ? g_strerror(errno) : "short write");
+			close(fd);
+			unlink(path);
+			g_free(png_data);
+			result = mcp_tool_result_new(TRUE);
+			mcp_tool_result_add_text(result, msg);
+			return result;
+		}
+		done += (gsize)n;
+	}
+	close(fd);
 
 	g_free(png_data);
 
-	/* Return JSON metadata */
+	/* Return JSON metadata; the path is the caller's text, so it is
+	 * built with json-glib rather than spliced into a string. */
 	{
+		g_autoptr(JsonBuilder) b = json_builder_new();
+		g_autoptr(JsonGenerator) gen = json_generator_new();
+		g_autoptr(JsonNode) root = NULL;
 		g_autofree gchar *json = NULL;
 
-		json = g_strdup_printf(
-			"{\"success\": true, \"path\": \"%s\", \"bytes\": %"
-			G_GSIZE_FORMAT "}", path, png_len);
+		json_builder_begin_object(b);
+		json_builder_set_member_name(b, "success");
+		json_builder_add_boolean_value(b, TRUE);
+		json_builder_set_member_name(b, "path");
+		json_builder_add_string_value(b, path);
+		json_builder_set_member_name(b, "bytes");
+		json_builder_add_int_value(b, (gint64)png_len);
+		json_builder_end_object(b);
+		root = json_builder_get_root(b);
+		json_generator_set_root(gen, root);
+		json = json_generator_to_data(gen, NULL);
 
 		result = mcp_tool_result_new(FALSE);
 		mcp_tool_result_add_text(result, json);
@@ -489,9 +540,28 @@ tool_screenshot_client(
 		return r;
 	}
 
+	/* Read-only is about the session, not about what it shows: this
+	 * reads the window's own buffer, not what is on screen, so the
+	 * lock gate (which lets read-only tools through) does not stop it
+	 * reading the window the lock screen hides.  It is refused here,
+	 * on the compositor thread, as the socket's window.screenshot and
+	 * cmacs's gowl-screenshot-client are. */
+	if (gowl_compositor_is_locked(module->compositor)) {
+		McpToolResult *r;
+
+		r = mcp_tool_result_new(TRUE);
+		mcp_tool_result_add_text(r, "the session is locked");
+		return r;
+	}
+
 	id = (guint)json_object_get_int_member(arguments, "id");
 	client = find_client_by_id(module->compositor, id);
-	if (client == NULL) {
+	/* A staged window is on no screen and belongs to whoever staged
+	 * it; this server has no notion of an owner, so it does not hand
+	 * one out (gowl-stage.c: an agent drives only windows it owns).
+	 * Answered as not found, so the id of a staged window is not
+	 * confirmed either. */
+	if (client == NULL || client->isstaged) {
 		McpToolResult *r;
 
 		r = mcp_tool_result_new(TRUE);
@@ -940,7 +1010,8 @@ gowl_mcp_register_screenshot_tools(
 		json_builder_add_string_value(b, "string");
 		json_builder_set_member_name(b, "description");
 		json_builder_add_string_value(b,
-			"File path to write the PNG to. "
+			"New file to write the PNG to (created 0600; an "
+			"existing file or symlink is refused). "
 			"If omitted, returns base64 image.");
 		json_builder_end_object(b);
 
@@ -995,7 +1066,8 @@ gowl_mcp_register_screenshot_tools(
 		json_builder_add_string_value(b, "string");
 		json_builder_set_member_name(b, "description");
 		json_builder_add_string_value(b,
-			"File path to write the PNG to. "
+			"New file to write the PNG to (created 0600; an "
+			"existing file or symlink is refused). "
 			"If omitted, returns base64 image.");
 		json_builder_end_object(b);
 
@@ -1084,7 +1156,8 @@ gowl_mcp_register_screenshot_tools(
 		json_builder_add_string_value(b, "string");
 		json_builder_set_member_name(b, "description");
 		json_builder_add_string_value(b,
-			"File path to write the PNG to. "
+			"New file to write the PNG to (created 0600; an "
+			"existing file or symlink is refused). "
 			"If omitted, returns base64 image.");
 		json_builder_end_object(b);
 

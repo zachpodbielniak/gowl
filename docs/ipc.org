@@ -4,6 +4,8 @@
 
 gowl listens on =$XDG_RUNTIME_DIR/gowl.sock= (a Unix stream socket, created by =main()= and, under =cmacs --gowl=, by cmacs). The path is exported to the session as =GOWL_SOCKET=, and every client should look there first: cmacs can put the socket elsewhere (=cmacs-gowl-ipc= set to a path).
 
+The server never takes over a socket another server is listening on: before binding it probes the path with a connect, removes it only when nobody answers (a crashed server's leftover), and otherwise fails to start with "another server is listening" -- so a nested or test =gowl= started from a terminal inside the session never steals the session's =gowl.sock= (and deletes it on exit). Standalone =gowl= then listens on a socket of its own instead, =$XDG_RUNTIME_DIR/gowl-<WAYLAND_DISPLAY>.sock=, and exports THAT as =GOWL_SOCKET=: the =GOWL_SOCKET= it inherited from the session is the outer gowl's, and unset, clients fall back to the default path -- the outer one too -- so its autostart, its bar plugins and any =gowl-msg= run inside it drove the outer desktop. If even its own socket cannot be made, =GOWL_SOCKET= still names that path, where nothing listens, and clients fail to connect rather than reach the wrong session (=tests/test-nested-ipc.sh=). On stop it removes the path only while it is still the file it bound (same device and inode). The listening socket and every accepted connection are close-on-exec, so programs started from the session (under =cmacs --gowl=, every Emacs subprocess) inherit none of them.
+
 One connection speaks two dialects, told apart line by line by the first non-blank byte:
 
 | Dialect      | A line starting with                | For                                    | Reply                                             |
@@ -377,14 +379,14 @@ The window object:
  "parent":null, "mine":true}
 #+end_src
 
-=tags= is the window's tags, the ones it returns to while =minimized=. =pinned= is =sticky= *and* floating (the state that actually shows it on every tag). =parent= is the window this one is a dialog of (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=), or null. =mine= is whether the window's process is the caller or descends from it. =embedded= windows live inside Emacs buffers under =cmacs --gowl=; =overlay= windows belong to the scratchpad or dropdown; =staged= windows run on no screen (see [[file:stage.org][Staged windows]]) and are also =embedded=, so =windows.list= leaves them out unless =embedded= is true -- =stage.list= lists them.
+=tags= is the window's tags, the ones it returns to while =minimized=; =window.set_tags= on a swallowed terminal changes only the tags it returns to. =pinned= is =sticky= *and* floating, and not minimized, swallowed or fullscreen (the state that actually shows it on every tag; a pinned window going fullscreen stays on the tag it was viewed on). =parent= is the window this one is a dialog of (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=), or null. =mine= is whether the window's process is the caller or descends from it. =embedded= windows live inside Emacs buffers under =cmacs --gowl=; =overlay= windows belong to the scratchpad or dropdown; =staged= windows run on no screen (see [[file:stage.org][Staged windows]]) and are also =embedded=, so =windows.list= leaves them out unless =embedded= is true -- =stage.list= lists them.
 
 | Method                   | Parameters                                                               | Result          |
 |--------------------------+--------------------------------------------------------------------------+-----------------|
 | =windows.list=           | =app_id?= (exact), =title?= (contains), =pid?=, =descendants_of?= (a pid), =mine?=, =monitor?=, =tags?=/=tag?=, =visible?=, =floating?=, =embedded?= (default true) | =[window]=      |
 | =window.get=             | =id?=                                                                    | window          |
 | =window.focused=         |                                                                          | window or null  |
-| =window.focus=           | =id=                                                                     | window: switches to its tag and output, restores it if minimized, focuses it -- whatever =focus-on-activate= says (that policy is for programs asking for themselves). =refused= for a window embedded in an Emacs buffer, a staged one (present it first) and a hidden scratchpad/dropdown window |
+| =window.focus=           | =id=                                                                     | window: switches to its tag and output, restores it if minimized, focuses it -- whatever =focus-on-activate= says (that policy is for programs asking for themselves). =refused= for a window embedded in an Emacs buffer, a staged one (present it first), a hidden scratchpad/dropdown window, and a terminal swallowed by a program it started (the error names that program's window, which is the one to focus) |
 | =window.close=           | =id=                                                                     | ={ok}=: asks it to close, as the close key does; =refused= for a window embedded in an Emacs buffer (killing the buffer is cmacs's) |
 | =window.set_geometry=    | =id?=, =x?=, =y?=, =width?=, =height?=, =relative_to?=, =units?=          | window          |
 | =window.move_by=         | =id?=, =dx?=, =dy?=, =dwidth?=, =dheight?=                                | window          |
@@ -446,7 +448,7 @@ The monitor object:
 |----------------------+-------------------------------------------------------------------------+--------|
 | =monitors.list=      |                                                                         | =[monitor]= |
 | =monitor.get=        | =monitor?=                                                              | monitor |
-| =monitor.focus=      | =monitor?=, =warp?= (move the pointer there)                            | monitor |
+| =monitor.focus=      | =monitor?=, =warp?= (move the pointer there); refused for an output that is off or out of the layout | monitor |
 | =monitor.configure=  | =monitor?=, =enabled?=, =scale?= (0.25 -- 8), =transform?= (0 -- 7), =x?=, =y?=, =power?=, =hdr?= | monitor: each change applied in turn, the first refusal stops there and says which |
 | =monitor.screenshot= | =monitor?=, =path= (absolute)                                           | ={path, width, height}= |
 | =tags.get=           | =monitor?=                                                              | ={monitor, active, previous, occupied, urgent}= |
@@ -483,7 +485,7 @@ The monitor object:
 | =session.locked= |            | =true= or =false= |
 | =outputs.power=  | =value?= (toggle) | whether the outputs are now on |
 
-=spawn= starts the program from the compositor and registers where its first window goes -- tags, output, floating geometry -- keyed by the pid it started, because a window is matched to a pid when it maps. A program that hands its window to an already-running instance (a browser's remote, most flatpaks, =emacsclient=) maps it under another pid and the placement does not apply; subscribe to =window.added= and place it then. Without a placement the window goes where any new window goes.
+=spawn= starts the program from the compositor and registers where its first window goes -- tags, output, floating geometry -- keyed by the pid it started, because a window is matched to a pid when it maps. A program that hands its window to an already-running instance (a browser's remote, most flatpaks, =emacsclient=) maps it under another pid and the placement does not apply; subscribe to =window.added= and place it then. Without a placement the window goes where any new window goes. The child gets an xdg-activation token gowl minted (=XDG_ACTIVATION_TOKEN= and =DESKTOP_STARTUP_ID=, replacing inherited ones; =env= can still override or unset them), so such a program's already-running window is brought up rather than only marked urgent.
 
 Methods that act on the screen -- focus, typing, keys (=key.dispatch=), actions (=action.run=), spawning, screenshots, viewing tags, the pointer -- answer =refused= while the session is locked; =gowl.command= gets the text dialect's refusals ([[#locked-session][While the session is locked]]), and its =unlock= is refused like the text command's.
 

@@ -20,15 +20,160 @@ fail() {
 # 1. Every plugin entry point the bar calls runs under the fault guard.
 #
 # Bar plugins are in-process, so an unguarded call into one is a
-# potential logout.  These are the surfaces a plugin exposes; each must
-# have a guarded call site in the module.  The panel text and canvas
-# hooks joined them with the ENTRY and CANVAS panel items.
+# potential logout.  This used to list seven bodies, and so never
+# noticed that measure, draw, signature, configure, activate,
+# deactivate, interval, scroll and the panel open/close notices ran
+# bare -- measure and draw being the plugin code run most often of all.
+# Now: every body must have a guarded call site, AND no call into a
+# plugin may appear anywhere in the module except inside a bar_*_body
+# (or the poll_async trampoline, which only ever runs from inside
+# bar_work_body).
+bar=modules/bar/gowl-module-bar.c
+flat=$(tr '\n\t' '  ' < "$bar")
 for what in bar_poll_body bar_work_body bar_click_body \
             bar_build_panel_body bar_panel_action_body \
-            bar_panel_text_body bar_panel_canvas_body; do
-	grep -q "gowl_bar_guard_call($what" modules/bar/gowl-module-bar.c ||
+            bar_panel_text_body bar_panel_canvas_body bar_panel_key_body \
+            bar_measure_body bar_draw_body bar_signature_body \
+            bar_configure_body bar_activate_body bar_deactivate_body \
+            bar_interval_body bar_scroll_body \
+            bar_panel_opened_body bar_panel_closed_body; do
+	echo "$flat" | grep -qE "(gowl_bar_guard_call|bar_guarded|bar_guard_run)\([^;]*\b$what\b" ||
 		fail "the bar module no longer runs $what under the fault guard"
 done
+unguarded=$(awk '
+	/^[a-z_][a-z0-9_]*\(/ { fn = $0; sub(/\(.*/, "", fn) }
+	/^[ \t]*(\*|\/\*)/ { next }
+	/gowl_bar_plugin_(poll|poll_async|measure|draw|signature|configure|activate|deactivate|get_interval|on_click|on_scroll|build_panel|panel_action|panel_opened|panel_closed|panel_key|panel_text|panel_canvas)\(/ {
+		if (fn !~ /^bar_[a-z0-9_]*_body$/ && fn != "bar_poll_async_trampoline")
+			print FILENAME ":" NR ": " fn
+	}' "$bar")
+if [ -n "$unguarded" ]; then
+	echo "$unguarded" >&2
+	fail "a call into plugin code outside a guarded bar_*_body"
+fi
+
+# 1b. A plugin that faulted is taken off the bar, and never called again.
+#
+# The guard only unwinds; quarantine only records the name.  Until the
+# item went, it was polled, drawn and clicked again -- and a fault that
+# unwound out of a plugin holding its own mutex left the next call
+# blocked on it, on the thread that runs the desktop.
+grep -q "^bar_plugin_fault(" "$bar" ||
+	fail "the bar no longer has a single fault path (bar_plugin_fault)"
+awk '/^bar_guarded\(/,/^}/' "$bar" | grep -q "bar_plugin_faulted" ||
+	fail "bar_guarded() calls into a plugin that already faulted"
+awk '/^bar_tick\(/,/^}/' "$bar" | grep -q "bar_drop_faulted" ||
+	fail "the tick no longer drops faulted plugins from the bar"
+awk '/^bar_work_run\(/,/^}/' "$bar" | grep -q "bar_plugin_mark_faulted" ||
+	fail "a worker fault no longer marks the plugin"
+awk '/^bar_guard_run\(/,/^}/' "$bar" | grep -q "gowl_bar_guard_call" ||
+	fail "bar_guard_run() no longer runs its body under the fault guard"
+
+# 1c. A faulted plugin is leaked, never finalized.  Finalizing runs its
+# vt->destroy, and a destroy that g_mutex_clear()s a mutex the fault
+# left held aborts the process -- the drop at the next tick made that
+# the normal path.  Every mark goes through bar_plugin_mark_faulted(),
+# which takes the reference that is never given back, and the faulted
+# work's own destroy is skipped.
+awk '/^bar_plugin_mark_faulted\(/,/^}/' "$bar" | grep -q "g_object_ref" ||
+	fail "a faulted plugin is no longer leaked (its destroy would run)"
+if grep -n "faulted, 1)" "$bar" | grep -v "compare_and_exchange" >/dev/null; then
+	grep -n "faulted, 1)" "$bar" >&2
+	fail "a plugin is marked faulted outside bar_plugin_mark_faulted()"
+fi
+awk '/^bar_work_run\(/,/^}/' "$bar" | grep -q "!faulted && work->destroy" ||
+	fail "a faulted work's destroy runs plugin code again"
+
+# 1d. Nested guards blame the code that was running.  A call into one
+# plugin made from inside another's guarded call unwinds to the OUTER
+# guard; the innermost plugin on the guard stack is the one blamed.
+awk '/^bar_guarded\(/,/^}/' "$bar" | grep -q "culprit" ||
+	fail "bar_guarded() no longer blames the innermost plugin"
+if grep -n "gowl_bar_registry_quarantine(" "$bar" |
+	grep -vE "bar_plugin_fault|bar_drop_faulted" >/dev/null; then
+	q=$(awk '
+		/^[a-z_][a-z0-9_]*\(/ { fn = $0; sub(/\(.*/, "", fn) }
+		/gowl_bar_registry_quarantine\(/ {
+			if (fn != "bar_plugin_fault" && fn != "bar_drop_faulted")
+				print NR ": " fn
+		}' "$bar")
+	if [ -n "$q" ]; then
+		echo "$q" >&2
+		fail "a fault is quarantined without being dropped; use bar_plugin_fault()"
+	fi
+fi
+
+# 1c. The in-flight flag lives on what the work holds.
+#
+# A queued poll holds the PLUGIN, not the item; a flag inside BarItem
+# was cleared into freed memory when the bar was reconfigured mid-poll.
+if grep -n "&item->async_inflight\|item->async_inflight" "$bar" >&2; then
+	fail "the async in-flight flag points into a BarItem again"
+fi
+
+# 1d. What a worker may ask of the host is handed to the compositor
+# thread.
+#
+# Shipped plugins call request_panel_refresh, refresh_panel and notify
+# from poll_async and queued work.  The open panel's dirty signature and
+# the toast stack belong to the compositor thread; touched from a
+# worker, they were a double free and a use-after-free.
+awk '/^bar_work_run\(/,/^}/' "$bar" | grep -q "bar_on_worker = TRUE" ||
+	fail "bar_work_run() no longer says it is on a worker"
+for fn in host_notify bar_note_panel_refresh; do
+	awk "/^$fn\\(/,/^}/" "$bar" | grep -q "bar_on_worker" ||
+		fail "$fn() acts on a worker thread instead of using the inbox"
+done
+for fn in host_request_panel_refresh bar_on_plugin_panel_changed; do
+	awk "/^$fn\\(/,/^}/" "$bar" | grep -q "bar_note_panel_refresh" ||
+		fail "$fn() touches the panel state directly again"
+done
+awk '/^bar_tick\(/,/^}/' "$bar" | grep -q "bar_drain_inbox" ||
+	fail "the tick no longer drains what workers queued"
+
+# And the shipped plugins keep to what IS safe from a worker: nothing
+# in a poll_async or a *_work function reaches the compositor, the bar's
+# own settings, or the panel machinery.
+for f in modules/bar/bar-plugins-*.c; do
+	bad=$(awk '
+		/^[a-z_][a-z0-9_]*\(/ { fn = $0; sub(/\(.*/, "", fn) }
+		/^}/ { fn = "" }
+		/^[ \t]*(\*|\/\*)/ { next }
+		fn ~ /(_poll_async|_work)$/ && /gowl_compositor_|gowl_bar_plugin_set_bar_setting|gowl_bar_host_(open|close)_panel|gowl_bar_plugin_build_panel|bar_plugin_monitor\(/ {
+			print FILENAME ":" NR ": " fn
+		}' "$f")
+	if [ -n "$bad" ]; then
+		echo "$bad" >&2
+		fail "$f: a worker-thread function calls compositor-thread-only API"
+	fi
+done
+
+# 1e. An output that goes takes its bar, panel, tip and toasts with it.
+#
+# The bar never heard about an unplug: a panel left open on the gone
+# screen rendered against a freed GowlMonitor, and the gone screen's bar
+# stayed in the scene for good.
+grep -q '"monitor-removed"' "$bar" ||
+	fail "the bar no longer listens for monitor-removed"
+awk '/^bar_redraw_all\(/,/^}/' "$bar" | grep -q "bar_sweep_gone_surfaces" ||
+	fail "bar_redraw_all() no longer drops surfaces of outputs that went"
+
+# 1f. The tray lets go of its subscriptions when it stops.
+#
+# The session bus connection is shared and outlives the tray; a
+# subscription left on it queued every later signal from a tray app on
+# a context nobody turns again.
+awk '/^bus_thread\(/,/^}/' src/tray/gowl-tray.c | grep -q "tray_unsubscribe_all" ||
+	fail "the tray's bus thread no longer unsubscribes its items on stop"
+
+# 1g. A notification's text is never announced on the IPC socket.
+#
+# gowl_compositor_run_command() pushes `EVENT command <line>' to every
+# subscriber -- for a notification, its body.
+if grep -n "gowl_compositor_run_command[[:space:]]*(self" modules/notifyd/gowl-module-notifyd.c >&2 ||
+   grep -nE "^[^*/]*gowl_compositor_run_command\(" modules/notifyd/gowl-module-notifyd.c >&2; then
+	fail "notifyd sends notification text through run_command, which announces it"
+fi
 
 # 2. Unloading a plugin must not unmap its code.
 #

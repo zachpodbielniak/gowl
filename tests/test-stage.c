@@ -26,7 +26,9 @@
 #include <glib/gstdio.h>
 #include <linux/input-event-codes.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
@@ -928,15 +930,11 @@ test_stage_pid_every(void)
 	rig_down(&r);
 }
 
-/* A forgotten entry stages nothing; nor does one whose program's last
- * staged window has gone. */
+/* A forgotten entry stages nothing. */
 static void
 test_stage_pid_forget(void)
 {
 	Rig r;
-	Client second;
-	GThread *second_thread = NULL;
-	GowlClient *w2;
 
 	if (!rig_start(&r)) {
 		g_test_skip("no headless compositor");
@@ -952,14 +950,78 @@ test_stage_pid_forget(void)
 		return;
 	}
 	g_assert_false(gowl_compositor_client_is_staged(r.compositor, r.win));
+	rig_down(&r);
+}
 
-	/* Staged, then the window goes: the entry goes with it. */
+/* The program's only staged window unmaps and the program carries on
+ * (a splash giving way to the main window, a toplevel hidden and shown
+ * again): its next window is staged too.  The entry used to go with
+ * the last window, so that next window mapped on the person's screen
+ * with the keyboard. */
+static void
+test_stage_pid_every_outlives_windows(void)
+{
+	Rig r;
+	Client second, third;
+	GThread *second_thread = NULL, *third_thread = NULL;
+	GowlClient *w2, *w3;
+
+	if (!rig_start(&r)) {
+		g_test_skip("no headless compositor");
+		rig_down(&r);
+		return;
+	}
+	if (!rig_connect(&r)) {
+		g_test_skip("no client");
+		rig_down(&r);
+		return;
+	}
 	gowl_compositor_stage_pid_full(r.compositor, getpid(), 0, 0, TRUE);
 	w2 = extra_connect(&r, &second, &second_thread, "stage-me-2");
 	g_assert_nonnull(w2);
 	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w2));
 	extra_down(&r, &second, second_thread);
-	g_assert_false(gowl_compositor_forget_stage_pid(r.compositor, getpid()));
+
+	/* The process is alive: the next window is staged, not shown. */
+	w3 = extra_connect(&r, &third, &third_thread, "stage-me-3");
+	g_assert_nonnull(w3);
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w3));
+	g_assert_cmpuint(w3->tags, ==, 0);
+	g_assert_true(r.compositor->wlr_seat->keyboard_state.focused_surface
+	              != gowl_client_get_wlr_surface(w3));
+	extra_down(&r, &third, third_thread);
+
+	/* Still there until it is taken back. */
+	g_assert_true(gowl_compositor_forget_stage_pid(r.compositor, getpid()));
+	rig_down(&r);
+}
+
+/* An every-window entry ends when its process exits, so a process that
+ * later reuses the pid is not staged by it. */
+static void
+test_stage_pid_every_ends_with_process(void)
+{
+	Rig r;
+	pid_t child;
+	gint status = 0;
+
+	if (!rig_start(&r)) {
+		g_test_skip("no headless compositor");
+		rig_down(&r);
+		return;
+	}
+	child = fork();
+	g_assert_cmpint(child, >=, 0);
+	if (child == 0) {
+		pause();
+		_exit(0);
+	}
+	gowl_compositor_stage_pid_full(r.compositor, child, 0, 0, TRUE);
+	pump(&r, 20);
+	kill(child, SIGKILL);
+	g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+	pump(&r, 100);
+	g_assert_false(gowl_compositor_forget_stage_pid(r.compositor, child));
 	rig_down(&r);
 }
 
@@ -1285,6 +1347,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/stage/present", test_present);
 	g_test_add_func("/stage/pid-on-map", test_stage_pid_on_map);
 	g_test_add_func("/stage/pid-every", test_stage_pid_every);
+	g_test_add_func("/stage/pid-every-outlives-windows",
+	                test_stage_pid_every_outlives_windows);
+	g_test_add_func("/stage/pid-every-ends-with-process",
+	                test_stage_pid_every_ends_with_process);
 	g_test_add_func("/stage/pid-forget", test_stage_pid_forget);
 	g_test_add_func("/stage/popup-stays-on-stage",
 	                test_staged_popup_stays_on_stage);

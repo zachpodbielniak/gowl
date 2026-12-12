@@ -32,6 +32,7 @@
 #include "core/gowl-compositor.h"
 #include "core/gowl-client.h"
 #include "core/gowl-monitor.h"
+#include "core/gowl-core-private.h"
 
 /**
  * GowlModuleWindowrules:
@@ -130,16 +131,59 @@ G_DEFINE_TYPE_WITH_CODE(GowlModuleWindowrules, gowl_module_windowrules,
 	G_IMPLEMENT_INTERFACE(GOWL_TYPE_KEYBIND_HANDLER,
 		wr_keybind_init))
 
+/*
+ * WrClientState:
+ * @title_handler: the client's "set-title" handler; connected once per
+ *   window, however many times it maps (a window hidden to a tray and
+ *   shown again maps every time, and used to gain a handler each time)
+ * @module: the module instance @title_handler was connected for.  The
+ *   state lives on the CLIENT and outlives a module reload; the handler
+ *   is connected against the MODULE and does not -- GLib disconnects it
+ *   when the old instance goes, leaving a stale id here.  The new
+ *   instance checks both (wr_attach_client()) and connects again,
+ *   where a bare "id != 0" test used to make every existing window
+ *   lose its title rules for good after one reload.
+ * The signature of the rule that last matched (wr_rule_signature(),
+ *   %NULL for none) is kept beside it, under #WR_MATCHED_KEY with
+ *   g_free() as its destructor, so nothing on the client ever calls
+ *   back into this module to be freed.  Not an index: a config
+ *   reload that inserts or reorders rules made the edge detection
+ *   compare unrelated rules, and not a pointer: the reloaded entries
+ *   may land at the addresses of the freed ones.
+ * @flags_set: the rule flags that rule turned on, and so takes away
+ *   again when it stops matching
+ *
+ * Per-window bookkeeping, kept on the client as object data.  Rules are
+ * edge-triggered after the map: a title change does something only when
+ * it changes WHICH rule matches, so the user's own changes (tiling a
+ * window a rule floated, leaving a fullscreen a rule set) stand until
+ * then.
+ */
+typedef struct {
+	gulong    title_handler;
+	gpointer  module;
+	guint     flags_set;
+} WrClientState;
+
+#define WR_STATE_KEY   "gowl-windowrules-state"
+#define WR_MATCHED_KEY "gowl-windowrules-matched"
+
 /* Forward declarations */
-static void wr_apply_rules_to_client(GowlModuleWindowrules *self,
-                                      GowlClient            *c,
-                                      gboolean               initial);
+static gint wr_find_rule(GowlModuleWindowrules *self,
+                         GowlClient            *c,
+                         gboolean               initial);
+static guint wr_apply_rule(GowlModuleWindowrules *self,
+                           GowlClient            *c,
+                           GowlRuleEntry         *rule,
+                           gboolean               initial);
 static void wr_on_client_pre_map(GowlCompositor *compositor,
                                   GowlClient     *c,
                                   gpointer        user_data);
 static void wr_on_client_set_title(GowlClient  *c,
                                     const gchar *title,
                                     gpointer     user_data);
+static void wr_attach_client(GowlModuleWindowrules *self,
+                             GowlClient            *c);
 
 /* --- Helpers --- */
 
@@ -423,38 +467,44 @@ wr_configure(GowlModule *mod, gpointer config)
 
 /* --- Rule application --- */
 
+/* The config's rule array, or %NULL when there is nothing to match. */
+static GPtrArray *
+wr_rules(GowlModuleWindowrules *self)
+{
+	GowlConfig *cfg;
+	GPtrArray  *rules;
+
+	if (self->compositor == NULL)
+		return NULL;
+	cfg = gowl_compositor_get_config(self->compositor);
+	if (cfg == NULL)
+		return NULL;
+	rules = gowl_config_get_rules(cfg);
+	return (rules != NULL && rules->len > 0) ? rules : NULL;
+}
+
 /**
- * wr_apply_rules_to_client:
+ * wr_find_rule:
  * @self: the module
  * @c: the client to evaluate
+ * @initial: whether the window is mapping (initial-title rules count)
  *
- * Iterates the config's rule array and applies the first rule
- * whose patterns match the client's app_id and title.  This is
- * invoked both from the pre-map signal handler and from the
- * per-client set-title signal handler (post-map re-evaluation).
+ * Returns: the index of the first rule whose matchers all hold for @c
+ *   as it is now, or -1
  */
-static void
-wr_apply_rules_to_client(
+static gint
+wr_find_rule(
 	GowlModuleWindowrules *self,
 	GowlClient            *c,
 	gboolean               initial
 ){
-	GowlConfig  *cfg;
 	GPtrArray   *rules;
 	const gchar *app_id;
 	const gchar *title;
 	guint        i;
 
-	if (self->compositor == NULL || c == NULL)
-		return;
-
-	cfg = gowl_compositor_get_config(self->compositor);
-	if (cfg == NULL)
-		return;
-
-	rules = gowl_config_get_rules(cfg);
-	if (rules == NULL || rules->len == 0)
-		return;
+	if (c == NULL || (rules = wr_rules(self)) == NULL)
+		return -1;
 
 	app_id = gowl_client_get_app_id(c);
 	title  = gowl_client_get_title(c);
@@ -509,104 +559,244 @@ wr_apply_rules_to_client(
 		        (gint)rule->floating,
 		        (guint)rule->tags,
 		        rule->monitor);
-
-		if (rule->floating) {
-			if (!gowl_client_get_floating(c))
-				gowl_client_set_floating(c, TRUE);
-		}
-		if (rule->sticky && !gowl_client_get_sticky(c))
-			gowl_client_set_sticky(c, TRUE);
-		/* Fullscreen set before placement is honoured by the
-		 * compositor's setmon(); after it, by the state change. */
-		if (rule->fullscreen && !gowl_client_get_fullscreen(c))
-			gowl_client_set_fullscreen(c, TRUE);
-		/* Pinned, not just set: the rule's opacity has to survive
-		 * focus dimming, which otherwise rewrites it on the next
-		 * focus change. */
-		if (rule->opacity > 0.0)
-			gowl_client_set_pinned_alpha(c, (gfloat)rule->opacity);
-		{
-			guint flags = gowl_client_get_rule_flags(c);
-
-			if (rule->no_blur)
-				flags |= GOWL_CLIENT_RULE_NO_BLUR;
-			if (rule->no_shadow)
-				flags |= GOWL_CLIENT_RULE_NO_SHADOW;
-			if (rule->no_anim)
-				flags |= GOWL_CLIENT_RULE_NO_ANIM;
-			if (rule->idle_inhibit)
-				flags |= GOWL_CLIENT_RULE_IDLE_INHIBIT;
-			/* Read by the compositor on every focus change, not
-			 * just at map: a rule that matches on a later title
-			 * still takes the pointer the moment it is set. */
-			if (rule->confine_pointer)
-				flags |= GOWL_CLIENT_RULE_CONFINE_POINTER;
-			if (rule->no_swallow)
-				flags |= GOWL_CLIENT_RULE_NO_SWALLOW;
-			if (rule->no_focus && initial)
-				flags |= GOWL_CLIENT_RULE_NO_FOCUS;
-			/* The opposite of no-focus, and it wins: a rule that
-			 * says both was written by someone who changed their
-			 * mind about the second one. */
-			if (rule->focus && initial) {
-				flags |= GOWL_CLIENT_RULE_FOCUS;
-				flags &= ~(guint)GOWL_CLIENT_RULE_NO_FOCUS;
-			}
-			gowl_client_set_rule_flags(c, flags);
-		}
-
-		/* Stash initial-placement overrides via the public
-		 * setter; the compositor consumes these inside
-		 * on_client_map() after client-pre-map returns.
-		 * Post-map invocations (from set-title) still write
-		 * the fields but the compositor no longer reads
-		 * them — the tag/monitor components of a late match
-		 * are best-effort; the floating flip is live via
-		 * gowl_client_set_floating() above. */
-		{
-			gboolean geom_set = FALSE;
-
-			if (rule->floating &&
-			    (rule->width > 0 || rule->height > 0
-			     || rule->width_pct > 0.0 || rule->height_pct > 0.0)) {
-				gint gx, gy, gw, gh;
-
-				gowl_client_get_geometry(c, &gx, &gy, &gw, &gh);
-				/* Percentages first, so an explicit pixel size in
-				 * the same rule is the one that stands. */
-				if (rule->width_pct > 0.0 || rule->height_pct > 0.0) {
-					GowlMonitor *rm = gowl_client_get_monitor(c);
-					gint ax, ay, aw, ah;
-
-					if (rm == NULL)
-						rm = gowl_compositor_get_selected_monitor(
-							self->compositor);
-					if (rm != NULL) {
-						gowl_monitor_get_window_area(rm, &ax, &ay,
-						                             &aw, &ah);
-						if (rule->width_pct > 0.0)
-							gw = (gint)(aw * rule->width_pct + 0.5);
-						if (rule->height_pct > 0.0)
-							gh = (gint)(ah * rule->height_pct + 0.5);
-					}
-				}
-				if (rule->width > 0)
-					gw = rule->width;
-				if (rule->height > 0)
-					gh = rule->height;
-				gowl_client_set_geometry(c, gx, gy, gw, gh);
-				geom_set = TRUE;
-			}
-
-			gowl_client_set_rule_overrides(
-				c,
-				(rule->tags != 0) ? rule->tags : 0,
-				(rule->monitor >= 0) ? rule->monitor : -1,
-				geom_set);
-		}
-
-		return; /* first match wins */
+		return (gint)i;
 	}
+	return -1;
+}
+
+/**
+ * wr_apply_rule:
+ * @self: the module
+ * @c: the client
+ * @rule: the rule that now matches it
+ * @initial: whether the window is mapping
+ *
+ * Carries out @rule on @c once.  Called at map, and after it only when
+ * a title change makes @rule the matching one (see #WrClientState).
+ *
+ * Returns: the rule flags this turned on that @c did not have
+ */
+static guint
+wr_apply_rule(
+	GowlModuleWindowrules *self,
+	GowlClient            *c,
+	GowlRuleEntry         *rule,
+	gboolean               initial
+){
+	guint gained = 0;
+
+	if (rule->floating && !gowl_client_get_floating(c)) {
+		/* Before the map the flag is what on_client_map() reads.
+		 * After it, the flag alone left the window in its tile box
+		 * in the tiling layer until some unrelated arrange; the
+		 * compositor's setter restacks and re-tiles. */
+		if (!initial && self->compositor != NULL && c->scene != NULL)
+			gowl_compositor_set_client_floating(self->compositor,
+			                                    c, TRUE);
+		else
+			gowl_client_set_floating(c, TRUE);
+	}
+	if (rule->sticky && !gowl_client_get_sticky(c))
+		gowl_client_set_sticky(c, TRUE);
+	/* Fullscreen set before placement is honoured by the
+	 * compositor's setmon(); after it, by the state change -- but
+	 * not over the user having taken the window out of fullscreen
+	 * (which is what fullscreen_denied records). */
+	if (rule->fullscreen && !gowl_client_get_fullscreen(c)
+	    && (initial || !c->fullscreen_denied))
+		gowl_client_set_fullscreen(c, TRUE);
+	/* Pinned, not just set: the rule's opacity has to survive
+	 * focus dimming, which otherwise rewrites it on the next
+	 * focus change. */
+	if (rule->opacity > 0.0)
+		gowl_client_set_pinned_alpha(c, (gfloat)rule->opacity);
+	{
+		guint flags = gowl_client_get_rule_flags(c);
+		guint before = flags;
+
+		if (rule->no_blur)
+			flags |= GOWL_CLIENT_RULE_NO_BLUR;
+		if (rule->no_shadow)
+			flags |= GOWL_CLIENT_RULE_NO_SHADOW;
+		if (rule->no_anim)
+			flags |= GOWL_CLIENT_RULE_NO_ANIM;
+		if (rule->idle_inhibit)
+			flags |= GOWL_CLIENT_RULE_IDLE_INHIBIT;
+		/* Read by the compositor on every focus change, not
+		 * just at map: a rule that matches on a later title
+		 * still takes the pointer the moment it is set. */
+		if (rule->confine_pointer)
+			flags |= GOWL_CLIENT_RULE_CONFINE_POINTER;
+		if (rule->no_swallow)
+			flags |= GOWL_CLIENT_RULE_NO_SWALLOW;
+		if (rule->no_focus && initial)
+			flags |= GOWL_CLIENT_RULE_NO_FOCUS;
+		/* The opposite of no-focus, and it wins: a rule that
+		 * says both was written by someone who changed their
+		 * mind about the second one. */
+		if (rule->focus && initial) {
+			flags |= GOWL_CLIENT_RULE_FOCUS;
+			flags &= ~(guint)GOWL_CLIENT_RULE_NO_FOCUS;
+		}
+		gained = flags & ~before;
+		gowl_client_set_rule_flags(c, flags);
+	}
+
+	/* Stash initial-placement overrides via the public
+	 * setter; the compositor consumes these inside
+	 * on_client_map() after client-pre-map returns.
+	 * Post-map invocations (from set-title) still write
+	 * the fields but the compositor no longer reads
+	 * them — the tag/monitor components of a late match
+	 * are best-effort; the floating flip is live via
+	 * gowl_client_set_floating() above. */
+	{
+		gboolean geom_set = FALSE;
+
+		if (rule->floating &&
+		    (rule->width > 0 || rule->height > 0
+		     || rule->width_pct > 0.0 || rule->height_pct > 0.0)) {
+			gint gx, gy, gw, gh;
+
+			gowl_client_get_geometry(c, &gx, &gy, &gw, &gh);
+			/* Percentages first, so an explicit pixel size in
+			 * the same rule is the one that stands. */
+			if (rule->width_pct > 0.0 || rule->height_pct > 0.0) {
+				GowlMonitor *rm = gowl_client_get_monitor(c);
+				gint ax, ay, aw, ah;
+
+				if (rm == NULL)
+					rm = gowl_compositor_get_selected_monitor(
+						self->compositor);
+				if (rm != NULL) {
+					gowl_monitor_get_window_area(rm, &ax, &ay,
+					                             &aw, &ah);
+					if (rule->width_pct > 0.0)
+						gw = (gint)(aw * rule->width_pct + 0.5);
+					if (rule->height_pct > 0.0)
+						gh = (gint)(ah * rule->height_pct + 0.5);
+				}
+			}
+			if (rule->width > 0)
+				gw = rule->width;
+			if (rule->height > 0)
+				gh = rule->height;
+			gowl_client_set_geometry(c, gx, gy, gw, gh);
+			geom_set = TRUE;
+		}
+
+		gowl_client_set_rule_overrides(
+			c,
+			(rule->tags != 0) ? rule->tags : 0,
+			(rule->monitor >= 0) ? rule->monitor : -1,
+			geom_set);
+	}
+
+	return gained;
+}
+
+/* @c's bookkeeping, made on first use. */
+static WrClientState *
+wr_client_state(GowlClient *c)
+{
+	WrClientState *st;
+
+	st = g_object_get_data(G_OBJECT(c), WR_STATE_KEY);
+	if (st == NULL) {
+		st = g_new0(WrClientState, 1);
+		g_object_set_data_full(G_OBJECT(c), WR_STATE_KEY, st, g_free);
+	}
+	return st;
+}
+
+/*
+ * wr_rule_signature:
+ * @rule: a rule
+ *
+ * What the rule IS, as a string: every field, matchers and actions.
+ * Two config loads that contain the same rule give it the same
+ * signature wherever it sits in the list; a rule the user edited is a
+ * different rule, and is applied on the next title change that makes
+ * it the match.
+ *
+ * Returns: (transfer full): the signature
+ */
+static gchar *
+wr_rule_signature(const GowlRuleEntry *rule)
+{
+	return g_strdup_printf(
+		"%s\x1f%s\x1f%s\x1f%u %d %d %d %d %d %d %d %d %d %d %d "
+		"%.6g %d %d %d %d %d %d %d %d %.6g %.6g %d %d",
+		rule->app_id != NULL ? rule->app_id : "\x1e",
+		rule->title != NULL ? rule->title : "\x1e",
+		rule->initial_title != NULL ? rule->initial_title : "\x1e",
+		(guint)rule->tags, (gint)rule->floating, rule->monitor,
+		rule->width, rule->height, (gint)rule->center,
+		(gint)rule->regex_mode, (gint)rule->sticky, rule->xwayland,
+		rule->pid, (gint)rule->no_focus, (gint)rule->fullscreen,
+		rule->opacity, (gint)rule->no_blur, (gint)rule->no_shadow,
+		(gint)rule->no_anim, (gint)rule->idle_inhibit,
+		rule->match_floating, rule->match_fullscreen, rule->on_tag,
+		(gint)rule->focus, rule->width_pct, rule->height_pct,
+		(gint)rule->confine_pointer, (gint)rule->no_swallow);
+}
+
+/**
+ * wr_evaluate:
+ * @self: the module
+ * @c: the client
+ * @initial: whether the window is mapping
+ *
+ * At map the first matching rule is applied, as it always was.  After
+ * it, only a change of WHICH rule matches does anything: the flags the
+ * old rule turned on are taken away again (a title rule's
+ * confine-pointer or idle-inhibit no longer outlives the title), and the
+ * new rule is applied once.  A title change that leaves the same rule
+ * matching -- a terminal retitling on every command -- re-applies
+ * nothing, so a window the user tiled is not re-floated.
+ */
+static void
+wr_evaluate(
+	GowlModuleWindowrules *self,
+	GowlClient            *c,
+	gboolean               initial
+){
+	WrClientState *st;
+	GPtrArray     *rules;
+	GowlRuleEntry *rule = NULL;
+	gint           idx;
+	guint          gained;
+	gchar         *sig = NULL;
+
+	if (self->compositor == NULL || c == NULL)
+		return;
+	st = wr_client_state(c);
+	idx = wr_find_rule(self, c, initial);
+	rules = wr_rules(self);
+	if (idx >= 0 && rules != NULL && (guint)idx < rules->len) {
+		rule = (GowlRuleEntry *)g_ptr_array_index(rules, (guint)idx);
+		sig = wr_rule_signature(rule);
+	}
+	if (!initial &&
+	    g_strcmp0(sig, g_object_get_data(G_OBJECT(c), WR_MATCHED_KEY)) == 0) {
+		g_free(sig);
+		return;
+	}
+
+	if (st->flags_set != 0) {
+		gowl_client_set_rule_flags(c, gowl_client_get_rule_flags(c)
+		                              & ~st->flags_set);
+		st->flags_set = 0;
+	}
+	g_object_set_data_full(G_OBJECT(c), WR_MATCHED_KEY, sig, g_free);
+	if (rule == NULL)
+		return;
+
+	gained = wr_apply_rule(self, c, rule, initial);
+	/* An initial-title rule is for the map alone and never matches
+	 * again, so what it set is the window's for good: nothing to take
+	 * back when a later title change moves off it. */
+	st->flags_set = rule->initial_title != NULL ? 0 : gained;
 }
 
 /* --- GowlStartupHandler --- */
@@ -632,14 +822,8 @@ wr_on_client_pre_map(
 	(void)compositor;
 	self = (GowlModuleWindowrules *)user_data;
 
-	wr_apply_rules_to_client(self, c, TRUE);
-
-	/* Attach a set-title listener so rules matching on title can
-	 * still apply after a post-map rename.  g_signal_connect does
-	 * not take a ref on user_data; disconnect happens
-	 * automatically when the client is destroyed. */
-	g_signal_connect(c, "set-title",
-	                 G_CALLBACK(wr_on_client_set_title), self);
+	wr_evaluate(self, c, TRUE);
+	wr_attach_client(self, c);
 }
 
 /**
@@ -665,7 +849,36 @@ wr_on_client_set_title(
 
 	(void)title;
 	self = (GowlModuleWindowrules *)user_data;
-	wr_apply_rules_to_client(self, c, FALSE);
+	wr_evaluate(self, c, FALSE);
+}
+
+/*
+ * wr_attach_client:
+ * @self: the module
+ * @c: a client
+ *
+ * Makes sure @c's "set-title" reaches THIS module instance, so rules
+ * matching on title still apply after a post-map rename -- once per
+ * window, not once per map.  Connected against the module, so it goes
+ * when the module does; it goes with the client in any case.  A
+ * handler of an earlier instance that is somehow still alive is taken
+ * off first, so a title change is never evaluated twice.
+ */
+static void
+wr_attach_client(GowlModuleWindowrules *self, GowlClient *c)
+{
+	WrClientState *st;
+
+	st = wr_client_state(c);
+	if (st->title_handler != 0 &&
+	    g_signal_handler_is_connected(c, st->title_handler)) {
+		if (st->module == (gpointer)self)
+			return;
+		g_signal_handler_disconnect(c, st->title_handler);
+	}
+	st->title_handler = g_signal_connect_object(
+		c, "set-title", G_CALLBACK(wr_on_client_set_title), self, 0);
+	st->module = self;
 }
 
 static void
@@ -692,6 +905,18 @@ wr_on_startup(GowlStartupHandler *handler, gpointer compositor)
 	self->pre_map_handler_id = g_signal_connect(
 		self->compositor, "client-pre-map",
 		G_CALLBACK(wr_on_client_pre_map), self);
+
+	/* Windows that mapped before this instance started -- every one
+	 * of them after a module reload -- never pass client-pre-map
+	 * again, so they are attached here or never. */
+	{
+		GList *l;
+
+		for (l = gowl_compositor_get_clients(self->compositor);
+		     l != NULL; l = l->next)
+			if (GOWL_IS_CLIENT(l->data))
+				wr_attach_client(self, GOWL_CLIENT(l->data));
+	}
 
 	g_debug("windowrules: startup, compositor=%p, %d default binds",
 	        (gpointer)self->compositor, WR_ACTION_COUNT);

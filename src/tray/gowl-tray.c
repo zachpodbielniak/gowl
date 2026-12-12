@@ -781,6 +781,50 @@ tray_forget(GowlTray *self, const gchar *key)
 	g_info("tray: %s went away", key);
 }
 
+/*
+ * Bus thread, after the loop has stopped.  Drops every entry's signal
+ * subscriptions and name watch, keeping the entries themselves (the
+ * caller of gowl_tray_stop() clears those).  Same shape as
+ * tray_forget(): the ids are taken under the lock and released outside
+ * it, because unsubscribing waits for a handler that may want the lock.
+ */
+static void
+tray_unsubscribe_all(GowlTray *self)
+{
+	g_autoptr(GArray) sigs = NULL;
+	g_autoptr(GArray) watches = NULL;
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	if (self->conn == NULL)
+		return;
+
+	sigs = g_array_new(FALSE, FALSE, sizeof(guint));
+	watches = g_array_new(FALSE, FALSE, sizeof(guint));
+
+	g_mutex_lock(&self->lock);
+	g_hash_table_iter_init(&iter, self->entries);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		TrayEntry *e = value;
+
+		if (e->sig_id != 0)
+			g_array_append_val(sigs, e->sig_id);
+		if (e->menu_sig_id != 0)
+			g_array_append_val(sigs, e->menu_sig_id);
+		if (e->watch_id != 0)
+			g_array_append_val(watches, e->watch_id);
+		e->watch_id = e->sig_id = e->menu_sig_id = 0;
+	}
+	g_mutex_unlock(&self->lock);
+
+	for (i = 0; i < sigs->len; i++)
+		g_dbus_connection_signal_unsubscribe(self->conn,
+			g_array_index(sigs, guint, i));
+	for (i = 0; i < watches->len; i++)
+		g_bus_unwatch_name(g_array_index(watches, guint, i));
+}
+
 static void
 item_vanished_cb(GDBusConnection *conn, const gchar *name, gpointer data)
 {
@@ -1302,6 +1346,22 @@ bus_thread(gpointer data)
 	}
 
 	g_main_loop_run(self->loop);
+
+	/*
+	 * Every item's subscriptions, before anything else goes.
+	 *
+	 * The connection is the process's shared session bus -- notifyd
+	 * and, under cmacs, Emacs's own D-Bus service use it too -- so it
+	 * outlives this thread.  A subscription left on it keeps a
+	 * reference to THIS context, which nothing will turn again: every
+	 * later NewIcon, NewStatus or LayoutUpdated from a running tray
+	 * app was queued there as an idle source and never freed, for the
+	 * rest of the process.  `tray off', or gowl-stop then gowl-start
+	 * with tray apps running, grew memory with every signal they sent.
+	 * tray_forget() was the only place an entry unsubscribed, and it
+	 * runs only when an item vanishes.
+	 */
+	tray_unsubscribe_all(self);
 
 	if (self->watcher_name_id != 0)
 		g_bus_unown_name(self->watcher_name_id);

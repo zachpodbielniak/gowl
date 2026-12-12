@@ -59,6 +59,13 @@ gowl_file_transfer_start(
 void
 gowl_file_transfer_stop_all(void);
 
+/*
+ * For tests only: the private connection in use now, or NULL.  Transfer
+ * none, and only meaningful while no transfer is in flight.
+ */
+gpointer
+gowl_file_transfer_peek_connection(void);
+
 G_END_DECLS
 
 #endif /* GOWL_FILE_TRANSFER_H */

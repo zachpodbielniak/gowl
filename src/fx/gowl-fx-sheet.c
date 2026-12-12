@@ -35,8 +35,10 @@ struct _GowlFxSheet {
 	struct wlr_scene_buffer *node;
 	struct wlr_swapchain    *swapchain;
 	GPtrArray               *hidden;       /* GowlClient*, referenced */
+	GArray                  *restore;      /* gboolean, one per hidden */
 	gboolean                 hid_fullscreen_bg;
 	gboolean                 is_filter;
+	GowlFxSheetFlags         flags;
 	gint                     width;
 	gint                     height;
 };
@@ -114,6 +116,96 @@ gowl_fx_sheet_is_filter(GowlFxSheet *sheet)
 	return sheet != NULL && sheet->is_filter;
 }
 
+/*
+ * Whether this sheet is one that has to take @c down by hand: it sits
+ * above the layers below it, and fullscreen and embedder-pinned clients
+ * are the two kinds gowl stacks over a sheet.  Shared by creation and
+ * by the hand-over in gowl_fx_sheet_free(), which must agree on it.
+ */
+static gboolean
+sheet_would_hide(GowlFxSheet *sheet, GowlClient *c)
+{
+	gboolean fullscreen;
+
+	if ((sheet->flags & GOWL_FX_SHEET_ABOVE_OVERLAY) != 0)
+		return FALSE;
+	if (c->scene == NULL)
+		return FALSE;
+	fullscreen = c->scene->node.parent
+		== sheet->compositor->layers[GOWL_SCENE_LAYER_FS];
+	if (fullscreen)
+		return (sheet->flags & GOWL_FX_SHEET_KEEP_FULLSCREEN) == 0;
+	return gowl_fx_client_is_pinned(c);
+}
+
+static void
+sheet_hold(GowlFxSheet *sheet, GowlClient *c, gboolean restore)
+{
+	g_ptr_array_add(sheet->hidden, g_object_ref(c));
+	g_array_append_val(sheet->restore, restore);
+}
+
+/*
+ * Whether a client the sheet held should be on screen once it goes,
+ * by the compositor's OWN rule rather than by the bit the sheet saved
+ * when it went up.
+ *
+ * The sheet can be up for a whole transition, and the desktop under it
+ * keeps changing: the tag the window was on stops being viewed (expo
+ * picked another, a second switch arrived), it was minimized, or cmacs
+ * hid an embedded window whose buffer left the screen.  Restoring the
+ * old bit put a fullscreen window from a tag nobody was viewing back
+ * over the new one, taking the pointer with it.  @restore is what any
+ * visibility change made while the client was held asked for (see
+ * gowl_fx_sheet_claim_visibility()); the tag test covers the paths that
+ * changed the client without asking.
+ */
+static gboolean
+sheet_client_shown(GowlClient *c, gboolean restore)
+{
+	if (!restore || c->scene == NULL || c->mon == NULL)
+		return FALSE;
+	if (c->isoverlay)
+		return c->overlay_visible;
+	/* An embedded window is placed and shown by its embedder, never by
+	 * tag; @restore is the embedder's last word. */
+	if (c->isembedded || GOWL_CLIENT_PINNED(c))
+		return TRUE;
+	return (c->tags & c->mon->tagset[c->mon->seltags]) != 0;
+}
+
+gboolean
+gowl_fx_sheet_claim_visibility(GowlClient *c, gboolean visible)
+{
+	GList *l;
+
+	if (c == NULL)
+		return FALSE;
+
+	for (l = fx_live_sheets; l != NULL; l = l->next) {
+		GowlFxSheet *sheet = l->data;
+		guint        i;
+
+		if (sheet->hidden == NULL)
+			continue;
+		for (i = 0; i < sheet->hidden->len; i++) {
+			if (g_ptr_array_index(sheet->hidden, i) != c)
+				continue;
+			/* Moved to another output while held: this sheet no
+			 * longer covers it, so it stops holding it and the
+			 * caller shows or hides it as usual. */
+			if (c->mon != sheet->monitor) {
+				g_array_remove_index(sheet->restore, i);
+				g_ptr_array_remove_index(sheet->hidden, i);
+				return FALSE;
+			}
+			g_array_index(sheet->restore, gboolean, i) = visible;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 GowlFxSheet *
 gowl_fx_sheet_new(GowlCompositor   *compositor,
                   GowlMonitor      *monitor,
@@ -132,6 +224,7 @@ gowl_fx_sheet_new(GowlCompositor   *compositor,
 	sheet->compositor = compositor;
 	sheet->monitor    = monitor;
 	sheet->is_filter  = (flags & GOWL_FX_SHEET_FILTER) != 0;
+	sheet->flags      = flags;
 	/*
 	 * UPRIGHT, the size gowl_fx_capture() stores at: the sheet is a
 	 * scene buffer in layout coordinates, and the output turns it on the
@@ -235,7 +328,8 @@ gowl_fx_sheet_new(GowlCompositor   *compositor,
 	 * closed while the effect runs cannot leave a dangling pointer to
 	 * re-enable.
 	 */
-	sheet->hidden = g_ptr_array_new_with_free_func(g_object_unref);
+	sheet->hidden  = g_ptr_array_new_with_free_func(g_object_unref);
+	sheet->restore = g_array_new(FALSE, FALSE, sizeof(gboolean));
 
 	/*
 	 * Nothing to get out of the way when the sheet is above every layer
@@ -251,20 +345,14 @@ gowl_fx_sheet_new(GowlCompositor   *compositor,
 
 	for (l = compositor->clients; l != NULL; l = l->next) {
 		GowlClient *c = l->data;
-		gboolean fullscreen;
 
 		if (c->mon != monitor || c->scene == NULL || !c->scene->node.enabled)
 			continue;
-
-		fullscreen = c->scene->node.parent
-			== compositor->layers[GOWL_SCENE_LAYER_FS];
-		if (fullscreen && (flags & GOWL_FX_SHEET_KEEP_FULLSCREEN) != 0)
-			continue;
-		if (!fullscreen && !gowl_fx_client_is_pinned(c))
+		if (!sheet_would_hide(sheet, c))
 			continue;
 
 		wlr_scene_node_set_enabled(&c->scene->node, FALSE);
-		g_ptr_array_add(sheet->hidden, g_object_ref(c));
+		sheet_hold(sheet, c, TRUE);
 	}
 
 	if (monitor->fullscreen_bg != NULL && monitor->fullscreen_bg->node.enabled
@@ -295,12 +383,38 @@ gowl_fx_sheet_free(GowlFxSheet *sheet)
 		guint i;
 
 		for (i = 0; i < sheet->hidden->len; i++) {
-			GowlClient *c = g_ptr_array_index(sheet->hidden, i);
+			GowlClient  *c = g_ptr_array_index(sheet->hidden, i);
+			gboolean     restore = g_array_index(sheet->restore,
+			                                     gboolean, i);
+			GowlFxSheet *heir = NULL;
+			GList       *l;
 
-			if (c->scene != NULL)
-				wlr_scene_node_set_enabled(&c->scene->node, TRUE);
+			if (!sheet_client_shown(c, restore))
+				continue;
+
+			/*
+			 * Another sheet still up on this output that would have
+			 * hidden this client inherits it, rather than it popping
+			 * over that sheet until the next arrange: the expo
+			 * closing while a tag transition runs is the usual case.
+			 */
+			for (l = fx_live_sheets; l != NULL && heir == NULL;
+			     l = l->next) {
+				GowlFxSheet *other = l->data;
+
+				if (other->monitor == c->mon && other->hidden != NULL
+				    && sheet_would_hide(other, c)
+				    && !g_ptr_array_find(other->hidden, c, NULL))
+					heir = other;
+			}
+			if (heir != NULL) {
+				sheet_hold(heir, c, TRUE);
+				continue;
+			}
+			wlr_scene_node_set_enabled(&c->scene->node, TRUE);
 		}
 		g_ptr_array_free(sheet->hidden, TRUE);
+		g_array_free(sheet->restore, TRUE);
 	}
 	if (sheet->hid_fullscreen_bg && monitor != NULL
 	    && monitor->fullscreen_bg != NULL)

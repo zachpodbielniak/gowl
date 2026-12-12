@@ -1589,9 +1589,53 @@ main(int argc, char *argv[])
 	ipc = gowl_ipc_new(NULL);
 	if (!gowl_ipc_start(ipc,
 	                     gowl_compositor_get_event_loop(compositor),
-	                     &error)) {
+	                     &error)
+	    && g_error_matches(error, G_IO_ERROR,
+	                       G_IO_ERROR_ADDRESS_IN_USE)) {
+		/* Another gowl answers on the default socket: this is a
+		 * nested or test gowl started from inside a session.  It gets
+		 * a socket of its own, named for its Wayland display (unique
+		 * in this runtime dir), and GOWL_SOCKET below points its
+		 * children there. */
+		const gchar *disp = gowl_compositor_get_socket_name(compositor);
+		g_autofree gchar *path = NULL;
+
+		g_clear_error(&error);
+		g_clear_object(&ipc);
+		path = g_strdup_printf("%s/gowl-%s.sock",
+		                       g_get_user_runtime_dir(),
+		                       disp != NULL ? disp : "nested");
+		ipc = gowl_ipc_new(path);
+		if (gowl_ipc_start(ipc,
+		                   gowl_compositor_get_event_loop(compositor),
+		                   &error))
+			g_message("IPC: the default socket belongs to another "
+			          "gowl; listening on %s", path);
+	}
+	if (ipc != NULL && error != NULL) {
 		g_warning("Failed to start IPC: %s", error->message);
 		g_clear_error(&error);
+		/*
+		 * GOWL_SOCKET may be the OUTER session's (a gowl started from
+		 * one of its terminals inherits it), and unset, every client
+		 * falls back to the default path -- the outer session's too.
+		 * Either way this gowl's autostart, bar plugins and any
+		 * gowl-msg run inside it would move, close and focus windows
+		 * on the wrong desktop.  Point it at a path named for this
+		 * gowl's display, where nothing listens: a client then fails
+		 * to connect, which is the truth.  (Not the path that failed:
+		 * when the default one's owner could not be probed it may
+		 * still be the outer session's.)
+		 */
+		{
+			const gchar *disp =
+				gowl_compositor_get_socket_name(compositor);
+			g_autofree gchar *none = g_strdup_printf(
+				"%s/gowl-%s.sock", g_get_user_runtime_dir(),
+				disp != NULL ? disp : "nested");
+
+			g_setenv("GOWL_SOCKET", none, TRUE);
+		}
 		g_clear_object(&ipc);
 	} else {
 		gowl_compositor_set_ipc(compositor, ipc);

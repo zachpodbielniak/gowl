@@ -89,6 +89,22 @@ typedef struct {
 gint gowl_cube_tag_index (guint32 tagmask);
 
 /**
+ * gowl_cube_swipe_target:
+ * @from: 0-based tag index the swipe starts on
+ * @direction: 1 forwards, -1 backwards
+ * @tag_mask: the tags that exist (gowl_compositor_get_tag_mask())
+ *
+ * The tag a three-finger swipe turns the cube to, or -1 when there is
+ * none that way.  Bounded by the tags that EXIST, not by the cube's
+ * nine faces: with `tag-count: 5' a swipe forward from tag 5 used to
+ * turn to a sixth face the compositor then refused to view, and the
+ * cube spun forward and straight back.
+ *
+ * Returns: the target index, or -1
+ */
+gint gowl_cube_swipe_target (gint from, gint direction, guint32 tag_mask);
+
+/**
  * gowl_cube_plan_init:
  * @plan: (out): the plan to fill in
  * @from_tag: 0-based tag index being left

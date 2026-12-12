@@ -825,6 +825,22 @@ The third field is a *panel target*. A toast with one is clickable, and clicking
 
 A toast raised at critical urgency never expires on its own and cannot be pushed off the stack by later chatter. That is what a plugin-crash report uses.
 
+=bar-notify= is the user's own one-liner and is shown as asked. A notification from *another program* goes through =bar-toast=, which gives it an identity and applies the =notify-discard= and do-not-disturb filters (=notify-dnd=, =notify-dnd-allow=):
+
+#+begin_src sh
+gowl bar-toast '{"key":"notifyd:7","summary":"Download","body":"60%","app":"firefox","urgency":1,"timeout":10000}'
+gowl bar-toast-close notifyd:7       # take it down (reply: ok, or none)
+gowl bar-toasts                      # id, urgency, timeout ms, key -- never the text
+#+end_src
+
+A second =bar-toast= with the same =key= *replaces* the first instead of stacking beside it --- a progress notification that updates twenty times is one card. =urgency= is 0 low, 1 normal, 2 critical; =timeout= is in milliseconds, 0 never expires, absent or negative the default. The reply is =ok ID=, or =filtered= when a filter held it back. This is what the =notifyd= module uses, and it calls it through the module manager rather than =gowl_compositor_run_command()=: the latter announces every command line as an =EVENT command= to every IPC subscriber, which for a notification would be its text.
+
+=bar-toasts= lists each toast's id, urgency, timeout and key, *never its text*: anything that can reach the socket can ask, and a list of summaries would hand back exactly the chat previews, mail subjects and one-time codes =notifyd= keeps off the socket.
+
+Keys starting =private:= are a reserved namespace. Each bar instance makes a random =private:<hex>:= prefix and gives it to other modules as object data on the bar module (=gowl-bar-private-key-prefix=), never on the socket; a =bar-toast= or =bar-toast-close= naming a =private:= key under any other prefix is refused with an error. =notifyd= keys its toasts under that prefix, so a socket client cannot replace or close a real notification by guessing its key, and =bar-toasts= shows a private key as empty.
+
+When an output goes (unplugged, undocked), its bar surfaces go with it, a dropdown open on it closes (its plugin hears =panel_closed=), and a tooltip or the toast stack shown there is taken down --- they are drawn again on a screen that is still there.
+
 ** Writing a plugin
 :PROPERTIES:
 :CUSTOM_ID: writing-a-plugin
@@ -891,7 +907,7 @@ One file may publish several plugins. They are then one compile and one reload r
 This is the one rule that matters more than the rest.
 
 - =poll= runs on the *compositor's dispatch thread*. It may read =/proc=, do arithmetic, and call the setters. It may **not** spawn a process, touch the network, or block on anything --- that thread holds the lock every editor primitive needs, so blocking it freezes the editor as well as the bar.
-- =poll_async= runs on a *worker thread*. This is where a subprocess, an HTTP request or a slow file read belongs. It may call =gowl_bar_plugin_set_label()=, =set_icon()=, =set_color()= and =set_tooltip()= --- all of which are thread-safe --- and nothing else.
+- =poll_async= runs on a *worker thread*. This is where a subprocess, an HTTP request or a slow file read belongs. It may call =gowl_bar_plugin_set_label()=, =set_icon()=, =set_color()= and =set_tooltip()= --- all of which are thread-safe --- and the host requests that are written for a worker: =gowl_bar_plugin_request_redraw()=, =request_panel_refresh()=, =refresh_panel()=, =notify()=, =queue_work()= and =spawn()=. A panel refresh or a toast asked for on a worker is handed to the compositor thread and happens at the next tick; the open panel's state and the toast stack are the compositor thread's alone (a toast pushed straight from a worker once raced the render walking the same stack). Nothing else: not =set_bar_setting()=, not the panel machinery, not the compositor (=gowl_compositor_*=, =bar_plugin_monitor()=). =tests/test-bar-guard.sh= refuses those in any shipped =*_poll_async= or =*_work= function.
 - =draw=, =measure=, =click=, =scroll=, =panel= and =action= all run on the dispatch thread, and are subject to the same rule as =poll=.
 
 If you need a subprocess in response to a click, use =gowl_bar_plugin_spawn()=, which is fire-and-forget, or =gowl_bar_plugin_queue_work()= to run something blocking on a worker.
@@ -1333,7 +1349,13 @@ Two mechanisms narrow that.
 :CUSTOM_ID: the-fault-guard
 :END:
 
-Every call into a plugin --- poll, async poll, draw, click, panel build, panel action, and the load itself --- runs under a signal guard. A =SIGSEGV=, =SIGBUS=, =SIGFPE=, =SIGILL= or =SIGABRT= raised inside one of those calls unwinds back to the call site; the bar then quarantines the plugin, drops it, and raises a critical toast naming it. The session keeps running.
+Every call into a plugin --- poll, async poll and queued work, measure, draw, signature, interval, configure, activate, deactivate, click, scroll, panel build, panel action, text, canvas and key, the panel opened and closed notices, and the load itself --- runs under a signal guard. A =SIGSEGV=, =SIGBUS=, =SIGFPE=, =SIGILL= or =SIGABRT= raised inside one of those calls unwinds back to the call site; the bar then quarantines the plugin, drops it, and raises a critical toast naming it. The session keeps running. =tests/test-bar-guard.sh= refuses a call into plugin code from anywhere but a guarded =bar_*_body= function.
+
+/Drops it/ means: from the moment of the fault the instance is never called again --- not polled, drawn or clicked, not even told its panel closed or that it is being deactivated, because the fault unwound out of the middle of it and whatever it held (its own mutex, typically) is held for good; calling in again is how a recovered fault becomes a frozen desktop. At the next tick every instance of that plugin is taken off the bar. A fault in a background poll or queued work marks the plugin on the worker and is quarantined and dropped by the same tick.
+
+/Never called again/ includes its =destroy=. A faulted plugin is *leaked on purpose*: the bar takes one reference to it that it never gives back, so it is never finalized, because finalizing calls the plugin's =destroy=, and a =destroy= that ends in =g_mutex_clear()= on a mutex the fault left held aborts the whole process (GLib aborts on clearing a locked mutex). The =destroy= of the faulted call's queued work is skipped the same way. What the plugin owns is the price of not running its code again.
+
+*Blame goes to the code that was running.* Guards do not nest: a call into one plugin made from inside another's guarded call (a click that opens a panel runs the old panel's =panel_closed=, and every widget's =measure= and =draw=, inside the clicked plugin's call) runs under the outer guard, so a fault in it unwinds to the outer call. The bar keeps a per-thread stack of the plugin whose code each guarded call entered, and the plugin on top of it when the fault hit is the one quarantined and dropped --- not the one whose click happened to be outermost. The outer plugin is left alone (a plugin holds no lock of its own across a host call, since the host may call straight back into it), and an open panel is closed at the next tick, because whatever the host was doing when the unwind went past was cut short.
 
 =SIGABRT= is in the set deliberately: =g_assert= and =g_error= are the most likely way a plugin dies, and losing a session to somebody's failed assertion is exactly the outcome this exists to prevent.
 

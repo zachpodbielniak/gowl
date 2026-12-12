@@ -708,6 +708,25 @@ env_argv(
 	const gchar *prior = hk_engine_get_prior(self->engine, NULL);
 
 	g_ptr_array_add(argv, g_strdup("env"));
+
+	/* A program the person started with a key or a hotstring gets an
+	 * activation token gowl minted, so starting a single-instance
+	 * program that already runs brings its window up instead of only
+	 * marking it urgent.  Timers, events, modes and IPC `fire' get
+	 * none: nobody asked for a window to come forward then, and an
+	 * agent's fire must not pull one over the person's work. */
+	if (self->compositor != NULL
+	    && (g_strcmp0(r->trigger, "hotkey") == 0
+	        || g_strcmp0(r->trigger, "hotstring") == 0)) {
+		g_auto(GStrv) token_env = NULL;
+		guint i;
+
+		token_env = gowl_compositor_launch_environ(self->compositor,
+		                                           g_new0(gchar *, 1));
+		for (i = 0; token_env != NULL && token_env[i] != NULL; i++)
+			g_ptr_array_add(argv, g_strdup(token_env[i]));
+	}
+
 	g_ptr_array_add(argv, g_strdup_printf("GOWL_HOTKEY_ID=%s",
 	                                      r->id != NULL ? r->id : ""));
 	g_ptr_array_add(argv, g_strdup_printf("GOWL_HOTKEY_KEY=%s",

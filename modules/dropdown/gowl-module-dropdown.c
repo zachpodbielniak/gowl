@@ -25,6 +25,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 #include <wayland-server-core.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -94,6 +96,8 @@ typedef struct {
 
 	gboolean  visible;
 	GPid      pid;
+	gint      pidfd;
+	guint     poll_ms;
 	struct wl_event_source *child_watch;
 	GowlClient *client;
 	gulong    destroy_handler_id;
@@ -130,6 +134,8 @@ static void dd_on_client_mapped(GowlCompositor *compositor,
 static void dd_on_client_destroy(GowlClient *c, gpointer user_data);
 static void dd_state_free(gpointer data);
 static void dd_present(GowlModuleDropdown *self, DropdownState *s, gboolean visible);
+static void dd_child_watch_stop(DropdownState *s);
+static void dd_reap_detached(DropdownState *s);
 
 /**
  * dd_compute_geometry:
@@ -182,10 +188,10 @@ dd_state_free(gpointer data)
 		g_signal_handler_disconnect(s->client, s->destroy_handler_id);
 		s->destroy_handler_id = 0;
 	}
-	if (s->child_watch != NULL)
-		wl_event_source_remove(s->child_watch);
 	if (s->module != NULL && ((GowlModuleDropdown *)s->module)->compositor != NULL)
 		gowl_compositor_cancel_prefloat_hint(((GowlModuleDropdown *)s->module)->compositor, s->pid);
+	dd_child_watch_stop(s);
+	dd_reap_detached(s);
 	g_free(s->name);
 	g_free(s->spawn_cmd);
 	g_free(s);
@@ -334,28 +340,229 @@ dd_present(GowlModuleDropdown *self, DropdownState *s, gboolean visible)
 		x, y, w, h, s->anchor, visible);
 }
 
-/* Use the compositor loop: standalone Gowl does not run a GLib loop.
- * ECHILD also covers an embedding application's SIGCHLD handler reaping it. */
-static int
-dd_child_exited(void *data)
+/* How long the fallback poll waits at first and at most.  It is only
+ * used where pidfd_open() is not available (a kernel before 5.3, or not
+ * Linux); it backs off because a dropdown terminal lives for the whole
+ * session, and a fixed 50 ms poll woke the compositor thread twenty
+ * times a second for all of it. */
+#define DD_POLL_MIN_MS (50)
+#define DD_POLL_MAX_MS (2000)
+
+/*
+ * dd_pidfd_open:
+ * @pid: a child of ours, not yet reaped
+ *
+ * A pidfd turns readable when the process exits, so the compositor loop
+ * can sleep until then instead of polling.  The kernel sets O_CLOEXEC on
+ * it, so Emacs's subprocesses do not inherit it.
+ *
+ * Returns: the descriptor, or -1 when the call is not available
+ */
+static gint
+dd_pidfd_open(GPid pid)
 {
-	DropdownState *s = data;
+#ifdef SYS_pidfd_open
+	return (gint)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+#else
+	(void)pid;
+	errno = ENOSYS;
+	return -1;
+#endif
+}
+
+/*
+ * dd_child_watch_stop:
+ * @s: the entry
+ *
+ * Removes the exit watch and closes its pidfd.  The pid itself is left
+ * alone: the caller either has reaped it or hands it to
+ * dd_reap_detached().
+ */
+static void
+dd_child_watch_stop(DropdownState *s)
+{
+	if (s->child_watch != NULL) {
+		wl_event_source_remove(s->child_watch);
+		s->child_watch = NULL;
+	}
+	if (s->pidfd >= 0) {
+		close(s->pidfd);
+		s->pidfd = -1;
+	}
+}
+
+/*
+ * dd_reaper_thread:
+ * @data: the pid, as a pointer
+ *
+ * Blocks in waitpid() until the child exits and collects it.  See
+ * dd_reap_detached() for why a thread.
+ */
+static gpointer
+dd_reaper_thread(gpointer data)
+{
+	pid_t pid = (pid_t)GPOINTER_TO_INT(data);
+
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+		;
+	g_spawn_close_pid((GPid)pid);
+	return NULL;
+}
+
+/*
+ * dd_reap_detached:
+ * @s: the entry, its watch already stopped
+ *
+ * The entry is going (module unloaded) or the compositor loop is (display
+ * destroyed) while its terminal may still run.  The child was spawned
+ * G_SPAWN_DO_NOT_REAP_CHILD, so nobody else will wait on it -- Emacs's
+ * SIGCHLD handler only waits on its own processes -- and it would stay a
+ * zombie for the life of the process.  Collected now if it is already
+ * gone; otherwise a detached thread waits for it, because no loop of ours
+ * outlives this point to watch it from.
+ */
+static void
+dd_reap_detached(DropdownState *s)
+{
+	pid_t    done;
+	GThread *thread;
+
+	if (s->pid == 0)
+		return;
+	done = waitpid((pid_t)s->pid, NULL, WNOHANG);
+	if (done != 0) {
+		/* Reaped, or ECHILD: something else already did. */
+		g_spawn_close_pid(s->pid);
+		s->pid = 0;
+		return;
+	}
+	thread = g_thread_try_new("gowl-dropdown-reap", dd_reaper_thread,
+	                          GINT_TO_POINTER((gint)s->pid), NULL);
+	if (thread != NULL)
+		g_thread_unref(thread);
+	s->pid = 0;
+}
+
+/*
+ * dd_child_check:
+ * @s: the entry
+ *
+ * Collects the child if it has exited and forgets the pid.
+ *
+ * Returns: %TRUE if the child is gone (the watch has been stopped)
+ */
+static gboolean
+dd_child_check(DropdownState *s)
+{
 	GowlModuleDropdown *self = s->module;
 	gint status;
-	pid_t result = waitpid(s->pid, &status, WNOHANG);
-	if (result == 0 || (result < 0 && errno != ECHILD)) {
-		wl_event_source_timer_update(s->child_watch, 50);
-		return 0;
-	}
-	wl_event_source_remove(s->child_watch);
-	s->child_watch = NULL;
+	pid_t result;
+
+	result = waitpid(s->pid, &status, WNOHANG);
+	/* ECHILD also covers an embedding application's SIGCHLD handler
+	 * reaping it. */
+	if (result == 0 || (result < 0 && errno != ECHILD))
+		return FALSE;
+	dd_child_watch_stop(s);
 	if (self->compositor != NULL)
 		gowl_compositor_cancel_prefloat_hint(self->compositor, s->pid);
 	g_spawn_close_pid(s->pid);
 	s->pid = 0;
 	if (s->client == NULL)
 		s->visible = FALSE;
+	return TRUE;
+}
+
+static int dd_child_poll(void *data);
+
+/* Use the compositor loop: standalone Gowl does not run a GLib loop, and
+ * under cmacs GLib's default context is Emacs's thread. */
+static int
+dd_child_fd_ready(int fd, uint32_t mask, void *data)
+{
+	DropdownState *s = data;
+	GowlModuleDropdown *self;
+	struct wl_event_loop *loop;
+
+	(void)fd;
+	(void)mask;
+	if (dd_child_check(s))
+		return 0;
+
+	/* Readable means exited, so this is a pidfd that woke for some
+	 * other reason (an error).  The descriptor is level-triggered:
+	 * staying on it would spin, so it goes -- and the child is watched
+	 * by the backing-off poll instead.  Handing it to
+	 * dd_reap_detached() here forgot the pid while the terminal may
+	 * still have been starting: the next toggle saw no pid and no
+	 * client and spawned a SECOND terminal, and the first one then
+	 * mapped under its stale prefloat hint. */
+	dd_child_watch_stop(s);
+	self = s->module;
+	loop = (self != NULL && self->compositor != NULL)
+		? gowl_compositor_get_event_loop(self->compositor) : NULL;
+	if (loop != NULL) {
+		s->poll_ms = DD_POLL_MIN_MS;
+		s->child_watch = wl_event_loop_add_timer(loop, dd_child_poll, s);
+		if (s->child_watch != NULL) {
+			wl_event_source_timer_update(s->child_watch,
+			                             (int)s->poll_ms);
+			return 0;
+		}
+	}
+
+	/* No way left to watch it: let it go cleanly.  The hint goes with
+	 * the pid, so a late map is an ordinary window rather than one
+	 * placed for an entry that no longer knows about it, and an entry
+	 * with no client is not visible. */
+	if (self != NULL && self->compositor != NULL)
+		gowl_compositor_cancel_prefloat_hint(self->compositor, s->pid);
+	dd_reap_detached(s);
+	if (s->client == NULL)
+		s->visible = FALSE;
 	return 0;
+}
+
+static int
+dd_child_poll(void *data)
+{
+	DropdownState *s = data;
+
+	if (dd_child_check(s))
+		return 0;
+	s->poll_ms = MIN(s->poll_ms * 2, DD_POLL_MAX_MS);
+	wl_event_source_timer_update(s->child_watch, (int)s->poll_ms);
+	return 0;
+}
+
+/*
+ * dd_child_watch_start:
+ * @self: the module
+ * @s: the entry whose child was just spawned
+ *
+ * Watches for the child's exit on the compositor loop: a pidfd when the
+ * kernel has them, so nothing wakes until it exits, else a poll that
+ * backs off.
+ */
+static void
+dd_child_watch_start(GowlModuleDropdown *self, DropdownState *s)
+{
+	struct wl_event_loop *loop;
+
+	loop = gowl_compositor_get_event_loop(self->compositor);
+	s->pidfd = dd_pidfd_open(s->pid);
+	if (s->pidfd >= 0) {
+		s->child_watch = wl_event_loop_add_fd(loop, s->pidfd,
+			WL_EVENT_READABLE, dd_child_fd_ready, s);
+		if (s->child_watch != NULL)
+			return;
+		close(s->pidfd);
+		s->pidfd = -1;
+	}
+	s->poll_ms = DD_POLL_MIN_MS;
+	s->child_watch = wl_event_loop_add_timer(loop, dd_child_poll, s);
+	if (s->child_watch != NULL)
+		wl_event_source_timer_update(s->child_watch, (int)s->poll_ms);
 }
 
 static void
@@ -438,10 +645,7 @@ dd_entry_toggle(GowlModuleDropdown *self, DropdownState *s)
 		}
 		s->pid = pid;
 		s->visible = TRUE;
-		s->child_watch = wl_event_loop_add_timer(
-			gowl_compositor_get_event_loop(self->compositor), dd_child_exited, s);
-		if (s->child_watch != NULL)
-			wl_event_source_timer_update(s->child_watch, 50);
+		dd_child_watch_start(self, s);
 
 		gowl_compositor_prefloat_pid_with_hint(
 			self->compositor,
@@ -464,7 +668,13 @@ dd_entry_toggle(GowlModuleDropdown *self, DropdownState *s)
 static gboolean
 dd_activate(GowlModule *mod)
 {
-	(void)mod;
+	GowlModuleDropdown *self = GOWL_MODULE_DROPDOWN(mod);
+
+	/* Switched back on after dd_deactivate(): hiding on focus loss is
+	 * connected again here, because startup is dispatched only once. */
+	if (self->compositor != NULL && self->focus_handler == 0)
+		self->focus_handler = g_signal_connect(self->compositor,
+			"focus-changed", G_CALLBACK(dd_focus_changed), self);
 	return TRUE;
 }
 
@@ -570,6 +780,7 @@ dd_populate_entries_from_config(GowlModuleDropdown *self)
 		s->height_abs = e->height_abs;
 		s->anchor     = e->anchor;
 		s->module     = self;
+		s->pidfd      = -1;
 
 		if (e->keybind != NULL) {
 			if (!gowl_keybind_parse(e->keybind,
@@ -594,10 +805,11 @@ dd_display_destroyed(struct wl_listener *listener, void *data)
 	guint i;
 	for (i = 0; i < self->entries->len; i++) {
 		DropdownState *s = g_ptr_array_index(self->entries, i);
-		if (s->child_watch != NULL) {
-			wl_event_source_remove(s->child_watch);
-			s->child_watch = NULL;
-		}
+
+		/* The loop the watch is on is going; a terminal still running
+		 * is collected off it (dd_reap_detached()). */
+		dd_child_watch_stop(s);
+		dd_reap_detached(s);
 	}
 	wl_list_remove(&self->display_destroy.link);
 	wl_list_init(&self->display_destroy.link);
@@ -708,6 +920,7 @@ dd_adopt_config_entry(GowlModuleDropdown *self, const gchar *name)
 		s->height_abs = e->height_abs;
 		s->anchor     = e->anchor;
 		s->module     = self;
+		s->pidfd      = -1;
 
 		if (e->keybind != NULL)
 			gowl_keybind_parse(e->keybind,

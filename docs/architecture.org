@@ -446,11 +446,32 @@ Three things this needs from the compositor, each of which was missing:
   =cur_lock= set the key now goes to the seat, where the lock surface has
   focus. Guarded by =tests/test-lock-input.c=, which is a real
   =ext-session-lock-v1= client in a headless compositor.
+- *A VT switch has to exist.* Comments here named "a VT switch" as the
+  way out of a lock client that cannot be typed into, but nothing turned
+  Ctrl+Alt+Fn into one: the kernel does not switch on its own while the
+  compositor holds the VT in graphics mode, and the key went to the
+  focused window. =compositor_handle_key= now turns =XF86Switch_VT_1= to
+  =_12= into =wlr_session_change_vt()= on a seat session (a real key
+  only, never an injected or KVM one), ahead of the locked branch, every
+  bind, module filter and shortcuts-inhibit; the lock is still up on the
+  way back. Nested and headless sessions have no =wlr_session= and pass
+  the key on as before. Guarded by =tests/test-vt-switch-guard.sh=.
 - *Lock surfaces have to follow their outputs.* Unplugging a display
   mid-lock moves the ones beside it;
   =gowl_compositor_arrange_lock_surfaces= re-places and re-configures
   each from the layout change, and a display plugged in is covered by the
-  backdrop until its client makes a surface for it.
+  backdrop until its client makes a surface for it.  The keyboard goes
+  to the lock surface made last, usually the external's; when the
+  surface holding it goes (its output unplugged),
+  =on_lock_surface_destroy()= hands the keyboard to one that is left
+  (=lock_focus_remaining_surface()=) -- nothing did, and since a click
+  does nothing while locked, the prompt on the remaining screen took no
+  keys (=/lock/keyboard-survives-unplug=).  The built-in screenlock
+  module is told about outputs too: =on_layout_change()= dispatches
+  =lock_output= for every output while locked (the module re-places or
+  drops its prompt, skipping outputs out of the layout) and
+  =on_monitor_destroy()= dispatches =lock_output_destroy=; both
+  dispatches existed with no caller.
 - *The pointer has to stop at the lock too.* =locked_bg= is a scene
   rect, not a surface, so the hit test (=xytonode=) went on down past it
   and found the window behind: a click on the lock screen was forwarded
@@ -620,7 +641,7 @@ and checks the ones applications give up silently without.
 | wlr-foreign-toplevel-management | gowl-foreign-toplevel.c | one handle per managed window; activate obeys =focus-on-activate=; embedded, overlay and staged windows are not listed, and the handle follows the window when that changes after map (=gowl_foreign_toplevel_client_relist()=); fullscreen is refused for an embedded window |
 | cursor-shape, pointer-constraints, relative-pointer, pointer-gestures, virtual-pointer, tablet-v2 | gowl-compositor.c, gowl-tablet.c | |
 | text-input-v3, input-method-v2, virtual-keyboard | gowl-text-input.c | the relay, the keyboard grab, popups; virtual keyboards from the input method go straight to the focused surface, any other (wtype, an on-screen keyboard) goes through the synthetic key path READ IN ITS OWN KEYMAP AND MODIFIERS (=gowl_compositor_handle_virtual_key()=) and is forwarded with them, its modifiers requests reach the focused surface, and nothing it held stays held when it goes; a release whose press went to the client follows it there even if an input method grabbed the keyboard in between (sway's =state_pressed_sent=), and a record whose release was taken elsewhere (the lock, an InputCapture crossing, a swallowed release) is dropped on lock, on an InputCapture crossing and at the key's next press (a key cannot go down twice); any of them counts as a keyboard for the seat's =wl_keyboard= capability, which is decided in one place (=gowl_compositor_update_seat_capabilities()=) |
-| keyboard-shortcuts-inhibit | gowl-shortcuts-inhibit.c | active only for the focused surface; the escape hatches and the embedder's key intercept (cmacs's prefix keys and sticky ESC) stay outside it |
+| keyboard-shortcuts-inhibit | gowl-shortcuts-inhibit.c | active only for the focused surface; the escape hatches and the embedder's key intercept (cmacs's prefix keys and sticky ESC) stay outside it, and it is set aside while a modal overlay (menu card, hints, switcher, overview) holds the keyboard (=gowl_compositor_set_keyboard_modal()=) |
 | idle-inhibit, ext-idle-notify | gowl-idle-manager.c | an inhibitor counts on a visible surface only; both timers and the screenlock's auto-lock hold off |
 | wlr-output-power-management | gowl-output-power.c | powered-off outputs keep their layout place and windows |
 | tearing-control, content-type | gowl-compositor.c (frame handler) | tearing for a fullscreen window that asks, with =allow-tearing=; content-type drives =vrr: on-demand= |
@@ -650,10 +671,11 @@ The policy is by interface name (=gowl_security_context_interface_is_privileged(
 | =zwlr_screencopy_manager_v1=, =zwlr_export_dmabuf_manager_v1=, =ext_image_copy_capture_manager_v1=, =ext_output_image_capture_source_manager_v1=, =ext_foreign_toplevel_image_capture_source_manager_v1= | the pixels of every output and window (screen sharing from a sandbox goes through the ScreenCast portal, which asks) |
 | =zwlr_output_manager_v1=, =zwlr_output_power_manager_v1=, =zwlr_gamma_control_manager_v1=, =wp_drm_lease_device_v1= | the displays: layout, modes, power, colour ramps, leasing |
 | =ext_session_lock_manager_v1= | locking (and so owning) the session |
+| =zwlr_layer_shell_v1= | a keyboard-interactive TOP or OVERLAY surface takes the keyboard from every window until it unmaps: a keylogger, and a fake lock screen |
 | =zwlr_foreign_toplevel_manager_v1=, =ext_foreign_toplevel_list_v1=, =ext_workspace_manager_v1= | listing, activating and closing every window and workspace |
 | =wp_security_context_manager_v1= | making contexts of its own |
 
-Layer-shell stays visible on purpose: a sandboxed panel or notification daemon is reasonable, and a layer surface reads nothing. Keyboard-shortcuts-inhibit stays too: it only ever applies while the inhibiting surface has focus, and gowl's escape hatches still work.
+Layer-shell used to stay visible, on the reasoning that a layer surface reads nothing; but a mapped keyboard-interactive TOP or OVERLAY surface is granted the keyboard and the focus gate refuses every other focus change until it unmaps, so a sandboxed application could read every key typed on the desktop and draw a copy of =gowl-lock=. It is privileged now, as gowl-hop's policy already had it; a sandboxed panel or notification daemon gets it back by =app_id= through =security-context: allow:=. The desktop's own layer clients (the bar, =gowl-lock=, launchers, the portal's chooser) are not sandboxed and see it as before. Keyboard-shortcuts-inhibit stays too: it only ever applies while the inhibiting surface has focus, and gowl's escape hatches still work.
 
 One global is filtered for every client: =xwayland_shell_v1=, which wlroots creates for the Xwayland server alone and answers any other binder with a fatal protocol error -- so a client that binds everything it is shown (=wayland-info=, a toolkit probing for features) was killed. It is shown only to the Xwayland server's own client.
 
@@ -688,12 +710,36 @@ provider advertises the globals it needs:
   manager (=output_mgr=), publishes the current configuration on startup
   and on every layout change
   (=gowl_compositor_publish_output_config=), and answers the manager's
-  =apply= / =test= requests by driving the =gowl_monitor_set_*= mutators.
+  =test= by asking the backend about the whole configuration at once
+  (=output_mgr_config_ok()=: every head known, scale in range,
+  =wlr_backend_test()=), and =apply= by the same test first -- refused
+  as a whole, nothing changed -- then driving the =gowl_monitor_set_*=
+  mutators.  =test= used to say yes to anything naming known outputs,
+  so kanshi picked a mode the output could not do and =apply= failed
+  half way, with earlier heads already changed.
   Without a published configuration the picker has no outputs to list and
   never appears.
 - =xdg_activation_v1= -- lets clients request focus for a surface
-  (=request_activate=); gowl focuses the requesting toplevel if it is a
-  non-embedded client, else marks it urgent.
+  (=request_activate=); gowl applies =focus-on-activate= to the
+  requesting toplevel if it is a non-embedded client, else ignores it.
+  Only a token that names a seat may focus: the client made it with the
+  serial of an input event it was given, which wlroots checked when the
+  token was committed.  A token with no seat -- any client may make one
+  at any moment -- only marks the window urgent, as sway does; honouring
+  it let any window take the keyboard from the one being typed into
+  (=/surfaces/activation/unseated-token-is-urgent=).  gowl's own
+  launches carry a token gowl minted instead, as sway's =exec= does:
+  the spawn action (keybinds, mousebinds, the menu's rows), the IPC
+  =spawn= method and cmacs's =gowl-spawn= hand the child
+  =XDG_ACTIVATION_TOKEN= and =DESKTOP_STARTUP_ID=
+  (=gowl_compositor_launch_environ()=), replacing any inherited one, and
+  a token so marked is honoured like a seated one.  Without it,
+  starting a single-instance program that was already running (a
+  browser, an Emacs client frame, most GTK applications) only marked
+  its window urgent, because the running instance asks with an
+  unseated token of its own (=/surfaces/activation/gowl-token-focuses=).
+  The MCP =spawn= tool and the agent tools do not mint one: an agent's
+  launch must not pull a running window over the person's work.
 
 Selection of the wlroots portal backend is environment-driven (see the
 =XDG_CURRENT_DESKTOP=/=:wlroots= note above), not a gowl protocol matter.
@@ -712,6 +758,8 @@ The standard =ext-image-capture-source-v1= makes an =ext_foreign_toplevel_handle
 
 The capture context (=PortalCapture=, one Wayland connection) is created once by =portal-dbus.c= and lent to both ScreenCast and Screenshot.
 
+A cast whose source goes away -- the shared window closed, the output unplugged, the compositor refused the capture -- closes its ScreenCast session, which emits =Closed=: ending only the PipeWire stream left the application on a frozen last frame indefinitely.  A frame that fails because the source was resized while it was in flight gives its PipeWire buffer back at once (=pw_stream_return_buffer=, or an empty corrupted chunk before PipeWire 1.2); a window resized and back again before PipeWire renegotiated used to keep the buffer lent and freeze the cast.  A rotated or flipped output is cast in its native orientation with its transform as =SPA_META_VideoTransform=, as portal-wlr does, and a Screenshot of one is turned upright before it is written (=portal-transform.c=, held to =wlr_box_transform= by =tests/test-portal-transform.c=).
+
 Two things are easy to get wrong here and are both asserted by tests. The capture session's =shm_format= carries a *wl_shm* enum, not a DRM fourcc -- they agree except for ARGB8888 and XRGB8888, which are 0 and 1 -- and getting it wrong yields a stream that negotiates cleanly and shows the wrong colours. And the session's first size event arrives while the PipeWire stream is still being constructed, so the size callback has to tolerate not having one yet.
 
 The backend declines the interface when PipeWire is absent or the compositor offers no image-copy-capture -- it never exports the object, and says why in its log -- and =gowl-portals.conf= names portal-wlr after it (=ScreenCast=gowl;wlr=) so a frontend that finds it missing moves on, and a session missing either is no worse off than before. =tests/test-portal-screencast.sh= drives the whole handshake against a headless compositor on a private bus; =tests/test-portal-guard.sh= asserts the window path specifically, since a backend that bound only the output source manager would pass everything else while being a worse portal-wlr.
@@ -727,7 +775,7 @@ An application that passes =persist_mode= 1 or 2 to =SelectSources= is handed a 
 
 Anything ambiguous, or gone, is no match, and the human is asked exactly as on a first cast: a restore that guesses shares the wrong thing silently. A grant is bound to the application it was given to (another app presenting the token is asked), and it is single use, as the spec says restore tokens are -- a restored session consumes its grant and =Start= returns fresh =restore_data= (and =persist_mode=) for the next one, keeping the stream's =id= so the application sees the same stream. Restore data from another backend (=GNOME=, =KDE=, after a desktop switch) is ignored, never parsed.
 
-=persist_mode= 2 grants live in =$XDG_STATE_HOME/gowl/screencast-grants.yaml=, written atomically with mode 0600 (it is a standing permission to record the screen) and kept to the 64 most recently used. Deleting an entry -- or the file -- revokes it. =persist_mode= 1 grants are kept in memory only and end with the portal process, which runs as long as the session. Why a store rather than the description itself inside =restore_data=: the grants are then visible and revocable from this side, and bound to their application.
+=persist_mode= 2 grants live in =$XDG_STATE_HOME/gowl/screencast-grants.yaml=, written atomically with mode 0600 (it is a standing permission to record the screen) and kept to the 64 most recently used. Deleting an entry -- or the file -- revokes it. =persist_mode= 1 grants ("as long as the application runs") are kept in memory only, capped at 64 the same way, and bound to the D-Bus connection that obtained them -- xdg-desktop-portal, which itself forgets an application's transient restore data when the application goes.  A transient grant presented over any other connection is no grant, and the grants of a connection that leaves the bus are dropped (=NameOwnerChanged=); they used to restore for the life of the portal, and pile up one per cast that was never restored. Why a store rather than the description itself inside =restore_data=: the grants are then visible and revocable from this side, and bound to their application.
 
 *** Cursor modes
 
@@ -884,10 +932,21 @@ alone" grabs, because the two surface kinds are different types:
   session lock.
 
 =gowl_layer_takes_keyboard()= decides which layer surfaces qualify:
-*mapped*, non-zero =keyboard_interactive= (both =EXCLUSIVE= and
-=ON_DEMAND= count), at layer =TOP= or =OVERLAY=, and the session not
-locked.  Bars and wallpapers sit below =TOP= and so can never take the
-keyboard from a window.
+*mapped*, =keyboard_interactive= = =EXCLUSIVE=, at layer =TOP= or
+=OVERLAY=, and the session not locked.  Bars and wallpapers sit below
+=TOP= and so can never take the keyboard from a window.
+
+=ON_DEMAND= (layer shell v4, which gowl advertises) holds no grab: it
+means "focusable when the user picks it".  It used to count like
+=EXCLUSIVE=, and a panel or dock that declared it kept the keyboard
+from every window for as long as it was up.  Now
+=gowl_layer_focus_on_demand()= gives such a surface the keyboard when
+it maps at =TOP= or above (a drawer just opened) and when it is clicked
+on any layer, through =layer_grant_keyboard()= -- the one place a layer
+surface is given the keyboard -- and the next focus change, a click or
+a key binding to a window, takes it back.  It is refused like any other
+change while locked or while a grab holds
+(=tests/test-surfaces.c=, =/surfaces/layer/on-demand-no-grab=).
 
 The grab is re-derived from live surface state on every check rather
 than trusted from the stored pointer, so a surface that unmaps or
@@ -1154,9 +1213,11 @@ A window's own move or resize request (=xdg_toplevel.move= / =.resize=, =_NET_WM
 
 *A pen moves a tablet-aware window.*  A toolkit that speaks tablet-v2 asks for a move or resize with the pen's tool-down serial; =begin_tool_interactive()= honours it when that pen's stroke is still down on the window (=gowl_tablet_tool_for_grab()=), and the grab is the pen's (=grab_tool=): its motion drives it and its tip coming up, or leaving proximity, ends it (=gowl_compositor_end_tool_grab()=).
 
+*Who may start a grab, and what ends one early.*  A window's own move or resize request (=client_may_start_grab()=) needs a button held on that window -- pointer focus on its surface tree -- for X11's =_NET_WM_MOVERESIZE= as for xdg-shell, which also checks the serial; X11 used to accept a button held anywhere, so the window jumped under the pointer.  No grab starts while the session is locked (=begin_interactive()= refuses).  A window that goes fullscreen (=setfullscreen()=) or is embedded (=gowl_client_set_embedded()=) mid-drag is let go of through =gowl_compositor_abandon_interactive()=, the same rule =begin_interactive()= applies at the start.  While a move or resize runs, no client may change the cursor image (=wl_pointer.set_cursor=, cursor-shape-v1): the window that started a client-side drag keeps pointer focus through it and used to overwrite =grabbing=.
+
 A drag-and-drop sends no enter while it runs, so =on_start_drag()= listens for the drag's end and re-runs =gowl_compositor_motionnotify()= (as dwl does); a drop on another window used to leave the pointer focus on the window the drag came from until the pointer moved.
 
-=tests/test-pointer-grab.c= drives two real xdg-shell windows that hold a =wl_pointer=: the implicit grab, a grab that needs every button up, a second button during a move, a confinement with a button down, a window's own move with no press, a stale serial and the real one, a drop, a KVM barrier mid-drag, the modules hearing a drag, a press dragged into a grabbing popup, and a pen moving a tablet-aware window.
+=tests/test-pointer-grab.c= drives two real xdg-shell windows that hold a =wl_pointer=: the implicit grab, a grab that needs every button up, a second button during a move, a confinement with a button down, a window's own move with no press, a stale serial and the real one, a drop, a KVM barrier mid-drag, the modules hearing a drag, a press dragged into a grabbing popup, a pen moving a tablet-aware window, a pen or mouse unplugged mid-press, the lock ending a pen stroke, a window going fullscreen or embedded mid-move, motion and pens counting as activity, and the =GowlCursor= object's signals and mode.
 
 **** Minimized windows
 
@@ -1312,6 +1373,17 @@ register serve a bar widget, a buffer in cmacs, and whatever comes next.
 compositor thread sees is a snapshot taken under a lock and announced
 through an eventfd on the Wayland event loop. A tray application that
 stops answering must cost an icon, not the desktop.
+
+*Stopping lets go of every subscription.* The connection is the
+process's shared session bus --- notifyd and, under cmacs, Emacs's own
+D-Bus service use it too --- so it outlives the tray, and a signal
+subscription keeps a reference to the context it was made on.  Left in
+place by =tray off= or =gowl-stop=, every later =NewIcon=, =NewStatus=
+or =LayoutUpdated= from a running tray application was queued on a
+context nothing turns again, for the rest of the process.  So the bus
+thread unsubscribes every item and drops every name watch
+(=tray_unsubscribe_all()=) before it drains its context and exits;
+=tests/test-bar-guard.sh= holds it.
 
 *It is a singleton*, reached by =gowl_tray_get_default()=. Not a
 convenience: the bus allows one owner of
@@ -2712,6 +2784,45 @@ Two details that are easy to get wrong:
 - A tool that leaves proximity mid-stroke must be sent an explicit
   *up*.  Nothing else will ever tell the client, which would otherwise
   keep drawing.
+- A tool that is *destroyed* mid-stroke (tablet unplugged, a
+  Bluetooth tablet asleep, a USB reset) gets no up and no proximity-out
+  first.  =on_tool_destroy()= releases every press the way it went
+  down, so a stroke sent as BTN_LEFT does not leave the seat holding
+  it.  Our destroy listener is added to the =wlr_tablet_tool= *before*
+  =wlr_tablet_tool_create()= adds wlroots' own, so =tool_v2= is still
+  alive when it runs (listeners run in the order added).  A mouse
+  unplugged with a button down is the same case:
+  =gowl_input_config_note_button()= remembers which device holds which
+  button, and the tracked device's destroy releases them.
+- The lock ends every stroke (=gowl_tablet_end_strokes()= from
+  =lock_take_pointer()=): a stroke holds wlroots' implicit tool grab,
+  which otherwise kept sending the pen to the window behind the lock
+  until it was lifted.
+- Pen input is activity (=gowl_compositor_note_input_activity()=): it
+  wakes outputs, resets the idle timers and the screenlock's auto-lock.  Input a program injects (=gowl_compositor_inject_*()=: an agent's
+  desktop tools, broadcast, macros, a hotkey's Send) is NOT activity:
+  it neither resets idle (ext-idle-notify, the dpms timer) nor the
+  auto-lock, so an agent working the desktop -- or a stuck injector --
+  cannot keep an unattended session from locking.  The RemoteDesktop /
+  KVM ingress (the input-capture protocol's inject object) is a person
+  at another keyboard and counts, through
+  =gowl_compositor_note_remote_presence()=.
+- =GowlCursor='s =::motion=, =::button= and =::axis= are the person's
+  pointer: not emitted while the session is locked (a handler has no
+  business following the pointer over the lock screen) nor for injected
+  input.  =gowl_cursor_set_mode(NORMAL)= is safe from any thread: it
+  only records the request, and the next pointer motion or button ends
+  the move or resize on the compositor's thread, before that event
+  could move the window.  The compositor detaches the object when it
+  goes, so a reference kept past it (=(gowl-cursor)= in cmacs) reads
+  its own field and writes nothing.
+- A tablet-aware client's cursor for the pen is honoured: tablet-v2
+  =tool.set_cursor= and cursor-shape-v1 for =TABLET_TOOL=, from the
+  client the tool is over (=gowl_tablet_tool_owns_cursor()=).  Neither
+  is honoured during a move or resize, which owns the cursor image;
+  the pointer's requests are refused then too.
+- Tablets and pads are tracked by the =input:= section like any other
+  device (class =tablet=).
 
 The pad is presented to clients but gowl binds nothing to its buttons:
 what they should do is a user decision, and the keybind table is where
@@ -3004,6 +3115,38 @@ closes each:
   by =gowl_compositor_arrangelayers()=) and points the surface's =data=
   at it, as dwl does; =on_layer_destroy()= clears both, and a layer
   popup is unconstrained to its output.
+- *A popup and its listeners.*  Each xdg popup gets a =GowlPopup= with
+  a commit, a =reposition= and a destroy listener, freed by the popup's
+  destroy.  The commit listener used to come off only in its own
+  handler, so a popup destroyed before its first commit left it on the
+  surface and wlroots aborted on the surface's destroy.  =reposition=
+  (xdg_wm_base v3: GTK4 popovers, browser menus that grow) runs the same
+  constraint as the first commit; it was never handled, so a moved popup
+  could open off the output, or a staged window's outside its cell.
+- *Where a window's popups are drawn.*  A popup is placed relative to
+  its parent's window geometry, which gowl draws inside the border and
+  below any title bar a module keeps (=GOWL_CLIENT_INSET_TOP=).  Popups
+  were built in the frame's tree, at the frame corner -- a border width
+  off, and a whole title bar too high on a floating desktop.  They now
+  go in =GowlClient.popups=, a sibling of =scene_surface= (whose clip
+  would cut them) kept at its position by =client_place_popups()=, and
+  the constraint box is measured from the window's surface corner.
+  The popup tree is also kept LAST in the window's tree: a module that
+  draws into it (floatdesk's title bar, a decorator's frame) raises its
+  own node whenever it redraws, which hid the part of an open menu over
+  the title bar and gave its clicks to the bar.  The compositor raises
+  every window's popup tree again after =focus-changed=,
+  =client-title-changed= and =arranged= -- the signals those redraws
+  hang off -- and whenever the content moves
+  (=/surfaces/popup/stays-over-decorations=).
+- *A window's xdg-decoration.*  On a disconnect the toplevel goes before
+  its decoration, and the decoration's destroy listener wrote through
+  the =GowlClient= the toplevel's destroy had just freed.
+  =on_client_destroy()= takes the decoration's listeners off first.
+- *A layer surface's signals.*  =GowlLayerSurface::map=, =::unmap= and
+  =::destroy= are emitted (they never were), and the wlroots pointers
+  are =NULL= after =::destroy= for anyone still holding a reference.
+  The surface cases are in =tests/test-surfaces.c=.
 - *Windows with no output.*  The last output going leaves every window
   on none (=mon == NULL=), and a window that maps with no output starts
   that way.  =clients_rehome_orphans()= puts them on the selected output
@@ -3027,7 +3170,27 @@ closes each:
   which the join found it "already in" and did nothing.  The join now
   re-homes and arranges even then, and re-links the scene output if
   the output got into the layout without it.  Re-applying the
-  =monitors:= config runs the lid rule again afterwards.
+  =monitors:= config runs the lid rule again afterwards.  It is public
+  now, and cmacs's =gowl-set-monitor-enabled= and D-Bus
+  =SetMonitorEnabled= go through it too (they called the raw
+  =gowl_monitor_set_enabled()=).
+- *Modes across off and on.*  =gowl_monitor_set_enabled()= gives a mode
+  only to an output coming back on: the one it ran at (kept, like a DPMS
+  power-off keeps it, in =power_mode= / =power_width=...), else the
+  preferred mode.  It forced the preferred mode on every enable, so
+  =enabled: true= beside =width/height= undid the mode in the same
+  apply.  =gowl_monitor_set_mode()= on an output that is off stores the
+  mode there instead of committing =enabled=TRUE= with it, which lit
+  the output outside the layout.  The =monitors:= apply switches on
+  first and off last, and the lid's re-enable applies the output's
+  entry again (its position, otherwise auto-placed).
+- *Where windows and focus may go.*  =gowl_monitor_is_usable()=: in the
+  layout, and lit or only blanked (DPMS).  focus-monitor and
+  move-to-monitor walk to the next usable output
+  (=gowl_compositor_monitor_in_direction()=), rule and pretag monitor
+  indexes naming an unusable one are ignored, IPC =monitor.focus=
+  refuses one, and =monitor_pick_other()= takes a blanked output as a
+  home -- the lid policy counts blanked externals too.
 - *The selection when an output is unplugged.*  =on_monitor_destroy()=
   picks the next selected output with =monitor_pick_other()= (on and in
   the layout); it took the first in the list, which with a laptop
@@ -3229,7 +3392,13 @@ gboolean gowl_compositor_monitor_bg_covered   (self, monitor);
   (=lock_cover_sync()=: an output with none -- plugged in mid-lock, its
   frame cleared for a mode change, or not drawn yet -- keeps the backdrop
   up, since the lock client draws transparently; a DPMS-off output is
-  passed over, since it shows nothing and gets no frame), and the screenlock
+  passed over, since it shows nothing and gets no frame).  A frame counts
+  only where it is: the sink keeps the box of each push and the frame must
+  cover the output's current layout box (=gowl_frame_sink_covers=), so a
+  mode, scale, rotation or position change made while locked brings the
+  backdrop back on the resize itself, in the compositor, instead of
+  leaving the newly exposed strip showing the desktop until the producer
+  (a timer on Emacs's main thread) pushed a frame of the new shape.  And the screenlock
   module renders its password surface transparently (so the box, dots, and
   status text composite on top).  =has_lock_frame= is how screenlock knows.
 

@@ -80,6 +80,11 @@ struct _PortalPwStream {
 	 * wrapping its memory.  One at a time; see the file comment. */
 	struct pw_buffer *pending;
 	gpointer          pending_wl;
+
+	/* Told when the source goes away for good (the session closes). */
+	PortalPwStreamEndedFunc on_ended;
+	gpointer                ended_data;
+	gboolean                ended;
 };
 
 /* PipeWire's fd on the GLib main loop, so both halves share a thread. */
@@ -176,6 +181,26 @@ spa_format_from_shm(guint32 shm)
 	}
 }
 
+/* wl_output_transform and SPA's transformation enum name the same eight
+ * transforms in the same order; spelled out so a reordering on either
+ * side is a compile-time-visible table, not a silent cast. */
+static uint32_t
+spa_transform_from_wl(guint32 t)
+{
+	static const uint32_t map[8] = {
+		SPA_META_TRANSFORMATION_None,
+		SPA_META_TRANSFORMATION_90,
+		SPA_META_TRANSFORMATION_180,
+		SPA_META_TRANSFORMATION_270,
+		SPA_META_TRANSFORMATION_Flipped,
+		SPA_META_TRANSFORMATION_Flipped90,
+		SPA_META_TRANSFORMATION_Flipped180,
+		SPA_META_TRANSFORMATION_Flipped270,
+	};
+
+	return map[t & 7u];
+}
+
 /* Ask the compositor for the next frame into whatever buffer PipeWire
  * has ready for us.  No buffer, no capture: the consumer sets the pace. */
 static void
@@ -204,6 +229,18 @@ on_capture_ready(PortalCaptureStream *capture, gpointer data)
 		return;
 
 	buf = self->pending->buffer;
+	/* The frame's orientation: an output's frame is in its native
+	 * orientation and the consumer turns it (a portrait monitor was
+	 * cast sideways). */
+	{
+		struct spa_meta_videotransform *vt;
+
+		vt = spa_buffer_find_meta_data(buf, SPA_META_VideoTransform,
+		                               sizeof(*vt));
+		if (vt != NULL)
+			vt->transform = spa_transform_from_wl(
+				portal_capture_stream_get_transform(self->capture));
+	}
 	buf->datas[0].chunk->offset = 0;
 	buf->datas[0].chunk->stride = (int32_t)self->stride;
 	buf->datas[0].chunk->size = self->stride * self->height;
@@ -228,6 +265,49 @@ on_capture_stopped(PortalCaptureStream *capture, gpointer data)
 	g_debug("pw: the capture source went away; ending the stream");
 	if (self->stream != NULL)
 		pw_stream_set_active(self->stream, false);
+	/* Ending the PipeWire stream is not enough: the ScreenCast session
+	 * stayed open on a stream that would never produce a frame, and
+	 * the application showed the last one for ever.  The owner closes
+	 * the session (which emits Closed). */
+	if (!self->ended) {
+		self->ended = TRUE;
+		if (self->on_ended != NULL)
+			self->on_ended(self, self->ended_data);
+	}
+}
+
+/*
+ * A frame failed on buffer constraints: the source was resized while
+ * it was in flight.  The pw_buffer lent for it is given back to
+ * PipeWire here.  Only a renegotiation's remove_buffer used to clear
+ * `pending', and a window resized and back again before PipeWire acted
+ * re-announces the format it already had -- no renegotiation, so the
+ * buffer stayed lent, request_frame() refused for ever, and the cast
+ * froze.  The next frame is asked for when the compositor announces
+ * the constraints again (on_capture_size).
+ */
+static void
+on_capture_failed(PortalCaptureStream *capture, gpointer data)
+{
+	PortalPwStream *self = data;
+	struct pw_buffer *b = self->pending;
+
+	(void)capture;
+	if (b == NULL)
+		return;
+	self->pending = NULL;
+	self->pending_wl = NULL;
+	if (self->stream == NULL)
+		return;
+#if PW_CHECK_VERSION(1, 2, 0)
+	pw_stream_return_buffer(self->stream, b);
+#else
+	/* No pw_stream_return_buffer() before 1.2: queue it empty and
+	 * marked corrupted, which a consumer skips. */
+	b->buffer->datas[0].chunk->size = 0;
+	b->buffer->datas[0].chunk->flags = SPA_CHUNK_FLAG_CORRUPTED;
+	pw_stream_queue_buffer(self->stream, b);
+#endif
 }
 
 /* The video format the compositor is offering, as a SPA param. */
@@ -285,8 +365,12 @@ on_capture_size(PortalCaptureStream *capture, guint32 width, guint32 height,
 		return;
 	}
 	if (self->have_format && self->width == width && self->height == height
-	    && self->shm_format == format)
+	    && self->shm_format == format) {
+		/* Nothing to renegotiate -- but a frame that failed on the
+		 * way here (on_capture_failed) is waiting for this. */
+		request_frame(self);
 		return;
+	}
 
 	self->width = width;
 	self->height = height;
@@ -306,7 +390,7 @@ on_stream_param_changed(void *data, uint32_t id, const struct spa_pod *param)
 	PortalPwStream *self = data;
 	guint8 buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof buffer);
-	const struct spa_pod *params[2];
+	const struct spa_pod *params[3];
 	struct spa_video_info_raw info;
 
 	if (param == NULL || id != SPA_PARAM_Format)
@@ -339,8 +423,13 @@ on_stream_param_changed(void *data, uint32_t id, const struct spa_pod *param)
 		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
 		SPA_PARAM_META_size, SPA_POD_Int((int)sizeof(struct spa_meta_header)));
+	params[2] = spa_pod_builder_add_object(&b,
+		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoTransform),
+		SPA_PARAM_META_size,
+			SPA_POD_Int((int)sizeof(struct spa_meta_videotransform)));
 
-	pw_stream_update_params(self->stream, params, 2);
+	pw_stream_update_params(self->stream, params, 3);
 	self->negotiated = TRUE;
 	request_frame(self);
 }
@@ -474,6 +563,8 @@ portal_pw_stream_new(PortalPw *self, PortalCapture *capture_ctx,
 		g_free(stream);
 		return NULL;
 	}
+	portal_capture_stream_set_failed_func(stream->capture,
+	                                      on_capture_failed);
 	if (!portal_capture_stream_wait_ready(stream->capture, 2000)) {
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
 			"the compositor never described the capture source");
@@ -553,6 +644,17 @@ portal_pw_stream_new(PortalPw *self, PortalCapture *capture_ctx,
 	}
 
 	return stream;
+}
+
+void
+portal_pw_stream_set_ended_func(PortalPwStream          *stream,
+                                PortalPwStreamEndedFunc  on_ended,
+                                gpointer                 data)
+{
+	if (stream == NULL)
+		return;
+	stream->on_ended = on_ended;
+	stream->ended_data = data;
 }
 
 guint64

@@ -183,6 +183,43 @@ test_sink_lifecycle(void)
 	wlr_scene_node_destroy(&scene->tree.node);
 }
 
+/* A frame covers the box it was pushed at, and no other: a monitor
+ * resized, moved or rotated after the push is not covered by it. */
+static void
+test_sink_covers(void)
+{
+	struct wlr_scene *scene;
+	GowlFrameSink *sink;
+	guint8 px[4 * 4 * 2];
+
+	scene = wlr_scene_create();
+	g_assert_nonnull(scene);
+	memset(px, 0x7F, sizeof px);
+	sink = gowl_frame_sink_new(&scene->tree, FALSE);
+
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 4, 2));
+	g_assert_true(gowl_frame_sink_push(sink, "DP-1", 10, 20, px, 4, 2, 16));
+	g_assert_true(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 4, 2));
+	g_assert_true(gowl_frame_sink_covers(sink, "DP-1", 11, 20, 3, 1));
+	/* Grown, moved, turned: */
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 5, 2));
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-1", 9, 20, 4, 2));
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 2, 4));
+	/* Another name is not covered by it. */
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-2", 10, 20, 4, 2));
+	/* Blanked by a GPU reset: not covering until the next push. */
+	gowl_frame_sink_mark_blank(sink);
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 4, 2));
+	g_assert_true(gowl_frame_sink_push(sink, "DP-1", 10, 20, px, 4, 2, 16));
+	g_assert_true(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 4, 2));
+	gowl_frame_sink_clear(sink, "DP-1");
+	g_assert_false(gowl_frame_sink_covers(sink, "DP-1", 10, 20, 4, 2));
+	g_assert_false(gowl_frame_sink_covers(NULL, "DP-1", 0, 0, 1, 1));
+
+	gowl_frame_sink_free(sink);
+	wlr_scene_node_destroy(&scene->tree.node);
+}
+
 static void
 test_sink_keep_at_bottom(void)
 {
@@ -270,6 +307,7 @@ main(int argc, char *argv[])
 	                test_raw_buffer_padded_stride);
 	g_test_add_func("/frame-sink/raw-buffer-invalid", test_raw_buffer_invalid);
 	g_test_add_func("/frame-sink/sink-lifecycle", test_sink_lifecycle);
+	g_test_add_func("/frame-sink/sink-covers", test_sink_covers);
 	g_test_add_func("/frame-sink/sink-keep-at-bottom",
 	                test_sink_keep_at_bottom);
 	g_test_add_func("/frame-sink/sink-blank-after-reset",

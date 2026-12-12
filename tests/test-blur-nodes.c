@@ -1633,11 +1633,55 @@ test_what_counts_as_a_grab(void)
 	rig_down(&r);
 }
 
+/*
+ * A GPU reset (gowl_effects_release(): every provider's finish) and then
+ * only an opacity change before the module is switched off.  finish used
+ * to clear the module's compositor ref, and the opacity hook draws nodes
+ * without binding one, so deactivate found no compositor and took the
+ * branch that leaves the windows alone: the shadow and backdrop stayed
+ * on the window until it closed.
+ */
+static void
+test_deactivate_after_a_gpu_reset_clears_the_window(void)
+{
+	Rig         r;
+	GowlModule *blur;
+
+	if (!modules_built(blur_alone))
+		return;
+	if (!rig_up(&r, blur_alone)) {
+		rig_down(&r);
+		g_test_skip("no GLES2 renderer to draw with here");
+		return;
+	}
+	list_client(&r);
+
+	as_tile(&r);
+	g_assert_cmpuint(decor_of(r.c).count, >=, 1);
+
+	gowl_effects_release(r.compositor);
+	g_assert_cmpuint(decor_of(r.c).count, ==, 0);
+
+	/* Drawn again by the opacity hook alone, on the new renderer. */
+	r.c->alpha = 0.7f;
+	gowl_effects_alpha_changed(r.c, r.c->alpha);
+	g_assert_cmpuint(decor_of(r.c).count, >=, 1);
+
+	blur = gowl_module_manager_find_module(r.modules, "blur");
+	g_assert_nonnull(blur);
+	gowl_module_deactivate(blur);
+	g_assert_cmpuint(decor_of(r.c).count, ==, 0);
+
+	rig_down(&r);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 
+	g_test_add_func("/blur-nodes/deactivate-after-gpu-reset",
+	                test_deactivate_after_a_gpu_reset_clears_the_window);
 	g_test_add_func("/blur-nodes/no-effects-for-a-window-that-asked",
 	                test_a_window_that_asked_for_nothing_gets_nothing);
 	g_test_add_func("/blur-nodes/every-style-draws-exactly-once",

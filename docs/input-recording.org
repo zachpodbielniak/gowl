@@ -166,8 +166,13 @@ version of it is shorter than anyone would like.
 client (swaylock, gtklock) and gowl's own screenlock module.  Input is
 never recorded while the session is locked.
 
-*What gowl can guess at:* the focused window's app-id and title.
-Capture is suspended while either matches a glob on the deny list,
+*What gowl can guess at:* the app-id and title of the window the
+keyboard actually goes to -- the seat's focused surface, walked up from
+a popup or subsurface to its window, or a keyboard-interactive layer
+surface's namespace (a launcher, a prompt).  Until December 2026 the
+top window of the selected monitor was judged instead, so a prompt on
+a layer surface or an X11 popup holding a grab was judged by the
+unrelated window underneath.  Capture is suspended while either matches a glob on the deny list,
 which ships with the common credential prompts (pinentry, polkit,
 askpass, gcr-prompter, gnome-keyring, seahorse, KeePassXC, Bitwarden,
 1Password, Proton Pass, swaylock, gtklock) plus title patterns
@@ -176,6 +181,13 @@ askpass, gcr-prompter, gnome-keyring, seahorse, KeePassXC, Bitwarden,
 *added* to the built-in list, never substituted for it, so adding a
 pattern for your own vault cannot silently drop the protection for
 pinentry.
+
+*What gowl knows for its own text fields:* a bar panel takes the
+keyboard before any client while it is open, and its entries (a network
+share's password) belong to no window.  The panel holds the recorder
+private (=gowl_input_recorder_hold_private()=) for as long as it is
+open, and nothing is recorded meanwhile -- reason "the keyboard is in a
+compositor text field".
 
 *What gowl cannot do at all:* recognise a password field.
 

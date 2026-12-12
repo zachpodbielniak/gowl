@@ -201,8 +201,14 @@ catalog(GowlModuleFloatdesk *self)
 static gboolean
 client_listed(GowlClient *c)
 {
+	/* Not a swallowed terminal either: it is hidden on no tag, and the
+	 * program in its place is the window the dock shows for it.
+	 * Listing it put the keyboard into a shell nobody could see.
+	 * A staged window is never listed: it is an agent's window on no
+	 * screen.  Staging marks it embedded too, but the dock must not
+	 * depend on that detail to keep it off the person's screen. */
 	return c->scene != NULL && !c->isoverlay && !c->isunmanaged
-	       && !c->isembedded;
+	       && !c->isembedded && !c->isswallowed && !c->isstaged;
 }
 
 static gdouble

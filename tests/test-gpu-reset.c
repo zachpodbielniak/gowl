@@ -261,11 +261,28 @@ count(GowlCompositor *compositor, gpointer data)
 	(*(guint *)data)++;
 }
 
+/* A lock frame as big as @name's layout box, as the screensaver pushes
+ * them: a frame only covers an output it is the size of. */
+static void
+push_full_lock_frame(GowlCompositor *compositor, const gchar *name)
+{
+	GowlMonitor *m = NULL;
+	GList *l;
+	g_autofree guint8 *px = NULL;
+
+	for (l = compositor->monitors; l != NULL; l = l->next)
+		if (g_strcmp0(gowl_monitor_get_name(l->data), name) == 0)
+			m = l->data;
+	g_assert_nonnull(m);
+	px = g_malloc0((gsize)m->m.width * 4 * (gsize)m->m.height);
+	gowl_compositor_push_lock_frame(compositor, name, px, m->m.width,
+	                                m->m.height, m->m.width * 4);
+}
+
 /* The first child: the swap itself. */
 static void
 lose_and_recover(void)
 {
-	static const guint8 frame[4 * 4 * 4];
 	struct wlr_ext_image_capture_source_v1 *capture;
 	struct wlr_scene_tree                  *captured;
 	struct wlr_renderer                    *cursor_before;
@@ -321,8 +338,8 @@ lose_and_recover(void)
 	second = gowl_monitor_get_name(g_list_nth_data(compositor->monitors, 1));
 	gowl_compositor_set_locked(compositor, TRUE);
 	g_assert_true(compositor->locked_bg->node.enabled);
-	gowl_compositor_push_lock_frame(compositor, first, frame, 4, 4, 16);
-	gowl_compositor_push_lock_frame(compositor, second, frame, 4, 4, 16);
+	push_full_lock_frame(compositor, first);
+	push_full_lock_frame(compositor, second);
 	g_assert_false(compositor->locked_bg->node.enabled);
 	render(compositor);
 
@@ -333,9 +350,9 @@ lose_and_recover(void)
 	g_assert_true(compositor->locked_bg->node.enabled);
 
 	/* ...until every monitor has a new frame, not just the first. */
-	gowl_compositor_push_lock_frame(compositor, first, frame, 4, 4, 16);
+	push_full_lock_frame(compositor, first);
 	g_assert_true(compositor->locked_bg->node.enabled);
-	gowl_compositor_push_lock_frame(compositor, second, frame, 4, 4, 16);
+	push_full_lock_frame(compositor, second);
 	g_assert_false(compositor->locked_bg->node.enabled);
 	render(compositor);
 

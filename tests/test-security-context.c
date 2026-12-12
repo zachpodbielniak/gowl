@@ -310,6 +310,8 @@ static const gchar *const privileged_served[] = {
 	"zwlr_foreign_toplevel_manager_v1",
 	"zwlr_gamma_control_manager_v1",
 	"wp_security_context_manager_v1",
+	/* A keyboard-interactive overlay takes every key typed. */
+	"zwlr_layer_shell_v1",
 	NULL
 };
 
@@ -320,7 +322,6 @@ static const gchar *const ordinary[] = {
 	"wl_seat",
 	"xdg_wm_base",
 	"wl_data_device_manager",
-	"zwlr_layer_shell_v1",
 	NULL
 };
 

@@ -301,6 +301,82 @@ test_disable_restores(void)
 	fx_down(&f);
 }
 
+/* A swallowed terminal is hidden by being on no tag; nothing may bring
+ * it back while it is still swallowed.  Going to it (dock, switcher,
+ * window.focus all use show_client) goes to the program in its place,
+ * and writing tags to it only changes the tags it returns to. */
+static void
+test_hidden_terminal_stays_hidden(void)
+{
+	Fx f;
+	GowlClient *term;
+	guint32 tags;
+
+	if (!fx_up(&f)) {
+		fx_down(&f);
+		return;
+	}
+	term = f.r.win[0];
+	tags = term->tags;
+	start_program(&f);
+	g_assert_true(term->isswallowed);
+
+	/* Focus elsewhere first, so a refocus of the program is seen. */
+	gowl_compositor_focus_client(f.r.compositor, f.r.win[1], TRUE);
+	gowl_compositor_show_client(f.r.compositor, term);
+	pump(&f.r, 30);
+	g_assert_true(gowl_compositor_get_focused_client(f.r.compositor)
+	              == f.prog);
+	g_assert_false(shown(term));
+
+	gowl_compositor_move_client(f.r.compositor, term, NULL, tags << 1);
+	pump(&f.r, 30);
+	g_assert_true(term->isswallowed);
+	g_assert_cmpuint(term->tags, ==, 0);
+	g_assert_cmpuint(term->swallow_tags, ==, tags << 1);
+	g_assert_false(term->scene->node.enabled);
+	fx_down(&f);
+}
+
+/* A pinned (sticky floating) terminal is hidden by a swallow too --
+ * a pin used to keep it on every tag, drawn under the program -- and a
+ * program that leaves fullscreen by exiting gives the terminal its own
+ * box back, not the output's. */
+static void
+test_pinned_floating_terminal(void)
+{
+	Fx f;
+	GowlClient *term;
+	struct wlr_box box;
+
+	if (!fx_up(&f)) {
+		fx_down(&f);
+		return;
+	}
+	term = f.r.win[0];
+	gowl_compositor_set_client_floating(f.r.compositor, term, TRUE);
+	gowl_compositor_resize_client(f.r.compositor, term,
+		term->mon->w.x + 40, term->mon->w.y + 30, 400, 300);
+	gowl_client_set_sticky(term, TRUE);
+	pump(&f.r, 30);
+	box = term->geom;
+	g_assert_cmpint(box.width, <, term->mon->m.width);
+
+	start_program(&f);
+	g_assert_true(term->isswallowed);
+	g_assert_false(term->scene->node.enabled);
+	g_assert_false(gowl_client_is_pinned(term));
+
+	gowl_compositor_set_client_fullscreen(f.r.compositor, f.prog, TRUE);
+	pump(&f.r, 30);
+	stop_program(&f);
+	g_assert_false(term->isswallowed);
+	g_assert_true(term->isfloating);
+	g_assert_cmpint(term->geom.width, ==, box.width);
+	g_assert_cmpint(term->geom.height, ==, box.height);
+	fx_down(&f);
+}
+
 static struct wlr_backend *found;
 static void
 find_headless(struct wlr_backend *b, void *d)
@@ -380,6 +456,10 @@ main(int argc, char **argv)
 	                test_terminal_dies_first);
 	g_test_add_func("/swallow/disable-restores", test_disable_restores);
 	g_test_add_func("/swallow/survives-unplug", test_survives_unplug);
+	g_test_add_func("/swallow/hidden-terminal-stays-hidden",
+	                test_hidden_terminal_stays_hidden);
+	g_test_add_func("/swallow/pinned-floating-terminal",
+	                test_pinned_floating_terminal);
 	g_test_add_func("/swallow/teardown-mid-swallow",
 	                test_teardown_mid_swallow);
 	return g_test_run();

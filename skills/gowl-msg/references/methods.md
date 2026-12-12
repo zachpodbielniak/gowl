@@ -70,7 +70,7 @@
 |---|---|---|
 | `monitors.list` | | `[monitor]` |
 | `monitor.get` | `monitor?` | monitor |
-| `monitor.focus` | `monitor?`, `warp?` | monitor |
+| `monitor.focus` | `monitor?`, `warp?` (refused for an output that is off or out of the layout) | monitor |
 | `monitor.configure` | `monitor?`, `enabled?`, `scale?`, `transform?` (0-7), `x?`, `y?`, `power?`, `hdr?` | monitor |
 | `monitor.screenshot` | `monitor?`, `path` | `{path, width, height}` |
 | `tags.get` | `monitor?` | `{monitor, active, previous, occupied, urgent}` |

@@ -34,6 +34,22 @@
  * on the wl_event_loop, the way the mcp module dispatches tool calls.
  * Nothing on the bus thread ever touches the compositor.
  *
+ * The text of a notification never goes through
+ * gowl_compositor_run_command(): that announces every command line as
+ * an `EVENT command' to every IPC subscriber, which would hand chat
+ * previews, mail subjects and one-time codes to anything listening on
+ * the socket.  The toast is raised with the bar's `bar-toast' command
+ * through the module manager directly, which announces nothing, and
+ * the bar applies its own notify-discard / notify-dnd filters to it.
+ *
+ * Ids follow the specification: a Notify whose replaces_id names a
+ * notification that is still live updates it in place (same id, the
+ * old toast replaced, the count not bumped, its old expiry cancelled);
+ * a replaces_id that is not live gets a fresh id, so a client cannot
+ * pick one that the counter will later hand to somebody else.
+ * CloseNotification takes the toast down and the notification out of
+ * the unread count.
+ *
  * Commands (IPC, keybind `ipc_command', gowl-msg):
  *   notify-dnd [on|off|toggle]  Do-not-disturb: notifications are
  *                               counted but raise no toast
@@ -42,8 +58,17 @@
  *
  * Settings under modules: notifyd:
  *   enabled: bool (default true)
- *   timeout: default toast time in ms when the sender does not say
- *            (default 5000; 0 never expires)
+ *   timeout: toast time in ms when the sender does not say (sends
+ *            expire_timeout -1).  Unset, the bar's own toast default
+ *            applies (and a critical toast stays); set, it is sent
+ *            with every such toast.  Also when such a notification is
+ *            reported expired over D-Bus (default 5000; 0 never).
+ *   persist-timeout: how long, in ms, the toast of a NON-critical
+ *            notification that asked never to expire (expire_timeout
+ *            0) stays on the bar (default 60000; 0 for as long as it
+ *            lives).  The notification itself stays live until it is
+ *            closed; only its card goes, so five of them cannot hold
+ *            the bar's whole toast stack forever.
  *   widget: the bar widget that gets count/dnd/last (default
  *           "notifications")
  */
@@ -53,6 +78,7 @@
 
 #include <glib-object.h>
 #include <gio/gio.h>
+#include <json-glib/json-glib.h>
 #include <gmodule.h>
 #include <string.h>
 #include <errno.h>
@@ -71,15 +97,34 @@
 G_DECLARE_FINAL_TYPE(GowlModuleNotifyd, gowl_module_notifyd,
                      GOWL, MODULE_NOTIFYD, GowlModule)
 
+/* What a queued item asks the compositor thread to do. */
+typedef enum {
+	NOTIFYD_SHOW = 0,   /* a new notification, or an update in place */
+	NOTIFYD_CLOSE       /* the sender closed it: take it down */
+} NotifydKind;
+
+/* Notifications the bus thread will remember at most.  A sender that
+ * asks for "never expire" and never closes would otherwise grow the
+ * table for the life of the session; past this the oldest goes. */
+#define NOTIFYD_MAX_LIVE 256
+
+/* How long the card of a non-critical "never expire" notification
+ * stays on the bar by default (`persist-timeout'). */
+#define NOTIFYD_PERSIST_TIMEOUT_MS 60000
+
 /* One notification, built on the bus thread, consumed on the
  * compositor thread. */
 typedef struct {
+	NotifydKind kind;
+	gboolean replaced;  /* SHOW of an id that was already live */
 	guint32  id;
 	gchar   *app;
 	gchar   *summary;
 	gchar   *body;
 	guint    urgency;   /* 0 low, 1 normal, 2 critical */
-	gint     timeout;   /* ms; 0 never */
+	gint     timeout;   /* ms until reported expired; 0 never */
+	gint     toast_ms;  /* ms the toast shows; 0 never; -1 the bar's
+	                       own default (nothing sent) */
 } GowlNotification;
 
 struct _GowlModuleNotifyd {
@@ -88,6 +133,8 @@ struct _GowlModuleNotifyd {
 	GowlCompositor  *compositor;    /* weak; NULL once it is gone */
 	gboolean         enabled;
 	gint             default_timeout;
+	gboolean         timeout_set;   /* `timeout' was configured */
+	gint             persist_timeout;
 	gchar           *widget;
 
 	/* the bus thread */
@@ -99,6 +146,10 @@ struct _GowlModuleNotifyd {
 	guint            reg_id;
 	gboolean         owns_name;
 	guint32          next_id;       /* bus thread only */
+	/* id -> GSource* (its expiry, or NULL for "never"), bus thread
+	 * only.  The ids the daemon has handed out and not yet closed;
+	 * what replaces_id and CloseNotification are checked against. */
+	GHashTable      *live;
 
 	/* bus thread -> compositor thread */
 	int                       wake_fd;
@@ -107,6 +158,7 @@ struct _GowlModuleNotifyd {
 	GQueue                    pending;     /* GowlNotification* */
 
 	/* compositor thread state, mirrored to the bar widget */
+	GHashTable      *unread_ids;    /* id set; its size is the count */
 	guint            unread;
 	gboolean         dnd;
 	gchar           *last;
@@ -212,42 +264,140 @@ push_widget_state(GowlModuleNotifyd *self)
 	g_hash_table_unref(settings);
 }
 
+/* The object data under which the bar publishes the secret prefix of
+ * its reserved `private:' key namespace.  Same literal as
+ * BAR_PRIVATE_KEY_DATA in modules/bar/gowl-module-bar.c. */
+#define NOTIFYD_BAR_PRIVATE_KEY_DATA "gowl-bar-private-key-prefix"
+
+/* The bar's toast key for one notification id.
+ *
+ * Under the bar's secret private prefix when it has one: a plain
+ * `notifyd:N' could be replaced or closed by any IPC client (ids are
+ * sequential, so the key is a guess away), and the prefix is never on
+ * the socket.  A bar too old to have one gets the plain key, which
+ * works as before.  Asked each time: a reloaded bar is a new instance
+ * with a new prefix, and the toasts of the old one went with it. */
+static gchar *
+toast_key(GowlModuleNotifyd *self, guint32 id)
+{
+	GowlModuleManager *mgr;
+	GowlModule *bar;
+	const gchar *prefix = NULL;
+
+	if (self->compositor != NULL) {
+		mgr = gowl_compositor_get_module_manager(self->compositor);
+		bar = (mgr != NULL)
+			? gowl_module_manager_find_module(mgr, "bar") : NULL;
+		if (bar != NULL)
+			prefix = g_object_get_data(G_OBJECT(bar),
+			                           NOTIFYD_BAR_PRIVATE_KEY_DATA);
+	}
+	return g_strdup_printf("%snotifyd:%u", prefix != NULL ? prefix : "",
+	                       id);
+}
+
+/*
+ * Hand one command to the bar WITHOUT announcing it.
+ *
+ * gowl_compositor_run_command() pushes `EVENT command <line>' to every
+ * IPC subscriber; for a notification that line is its text.  Going to
+ * the module manager directly reaches the same handler and tells
+ * nobody else.
+ */
+static gchar *
+bar_dispatch(GowlModuleNotifyd *self, const gchar *command, const gchar *args)
+{
+	GowlModuleManager *mgr;
+
+	if (self->compositor == NULL)
+		return NULL;
+	mgr = gowl_compositor_get_module_manager(self->compositor);
+	if (mgr == NULL)
+		return NULL;
+	return gowl_module_manager_dispatch_command(mgr, command, args);
+}
+
 /**
  * show_notification:
  *
- * Raises the toast and bumps the count.  `bar-notify' takes
- * `summary|body', so a bar in the text is replaced; it is the
- * separator, not a character the command can carry.
+ * Raises (or, for an update, replaces) the toast and counts it.  The
+ * toast carries the sender's urgency and timeout; the bar's own
+ * do-not-disturb and discard filters are applied by the bar.
  */
 static void
 show_notification(GowlModuleNotifyd *self, GowlNotification *n)
 {
-	g_autofree gchar *summary = NULL;
-	g_autofree gchar *body = NULL;
-	g_autofree gchar *line = NULL;
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonGenerator) gen = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autofree gchar *key = NULL;
+	g_autofree gchar *json = NULL;
 	gchar *reply;
 
-	self->unread++;
+	/* An update in place is not a new unread notification: a progress
+	 * bar that reports twenty times is one thing to read. */
+	if (!n->replaced)
+		g_hash_table_add(self->unread_ids, GUINT_TO_POINTER(n->id));
+	self->unread = g_hash_table_size(self->unread_ids);
 	g_free(self->last);
 	self->last = g_strdup(n->summary);
 
+	key = toast_key(self, n->id);
+
 	/* Critical notifications get through do-not-disturb, as the
-	 * specification asks. */
+	 * specification asks.  An update of one that is showing takes
+	 * the old card down even so: it is out of date. */
 	if (self->dnd && n->urgency < 2) {
+		if (n->replaced)
+			g_free(bar_dispatch(self, "bar-toast-close", key));
 		push_widget_state(self);
 		return;
 	}
 	if (self->compositor == NULL)
 		return;
 
-	summary = g_strdelimit(g_strdup(n->summary), "|\n", '/');
-	body = n->body != NULL ? g_strdelimit(g_strdup(n->body), "|", '/') : NULL;
-	line = g_strdup_printf("bar-notify %s|%s", summary,
-	                       body != NULL ? body : "");
-	reply = gowl_compositor_run_command(self->compositor, line);
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "key");
+	json_builder_add_string_value(builder, key);
+	json_builder_set_member_name(builder, "summary");
+	json_builder_add_string_value(builder,
+		n->summary != NULL ? n->summary : "");
+	json_builder_set_member_name(builder, "body");
+	json_builder_add_string_value(builder, n->body != NULL ? n->body : "");
+	json_builder_set_member_name(builder, "app");
+	json_builder_add_string_value(builder, n->app != NULL ? n->app : "");
+	json_builder_set_member_name(builder, "urgency");
+	json_builder_add_int_value(builder, (gint64)n->urgency);
+	/* Absent is the bar's default (bar-toast); see Notify. */
+	if (n->toast_ms >= 0) {
+		json_builder_set_member_name(builder, "timeout");
+		json_builder_add_int_value(builder, (gint64)n->toast_ms);
+	}
+	json_builder_end_object(builder);
+
+	root = json_builder_get_root(builder);
+	gen = json_generator_new();
+	json_generator_set_root(gen, root);
+	json = json_generator_to_data(gen, NULL);
+
+	reply = bar_dispatch(self, "bar-toast", json);
 	if (reply == NULL)
-		g_debug("no bar to show '%s' on", n->summary);
+		g_debug("no bar to show notification %u on", n->id);
 	g_free(reply);
+	push_widget_state(self);
+}
+
+/* The sender closed a notification: down from the screen and out of
+ * the count. */
+static void
+close_notification(GowlModuleNotifyd *self, guint32 id)
+{
+	g_autofree gchar *key = toast_key(self, id);
+
+	g_hash_table_remove(self->unread_ids, GUINT_TO_POINTER(id));
+	self->unread = g_hash_table_size(self->unread_ids);
+	g_free(bar_dispatch(self, "bar-toast-close", key));
 	push_widget_state(self);
 }
 
@@ -270,7 +420,10 @@ on_wake(int fd, uint32_t mask, void *data)
 		g_mutex_unlock(&self->queue_mutex);
 		if (n == NULL)
 			break;
-		show_notification(self, n);
+		if (n->kind == NOTIFYD_CLOSE)
+			close_notification(self, n->id);
+		else
+			show_notification(self, n);
 		notification_free(n);
 	}
 	return 0;
@@ -285,19 +438,102 @@ typedef struct {
 	guint32 id;
 } ExpireData;
 
+/* Bus thread.  Queue @n for the compositor thread and wake it. */
+static void
+queue_for_compositor(GowlModuleNotifyd *self, GowlNotification *n)
+{
+	guint64 one = 1;
+	ssize_t r;
+
+	g_mutex_lock(&self->queue_mutex);
+	g_queue_push_tail(&self->pending, n);
+	g_mutex_unlock(&self->queue_mutex);
+	r = write(self->wake_fd, &one, sizeof one);
+	(void)r;
+}
+
+/* Bus thread.  Tell the sender a notification is gone. */
+static void
+emit_closed(GowlModuleNotifyd *self, guint32 id, guint32 reason)
+{
+	if (self->conn != NULL)
+		g_dbus_connection_emit_signal(self->conn, NULL,
+			"/org/freedesktop/Notifications",
+			"org.freedesktop.Notifications", "NotificationClosed",
+			g_variant_new("(uu)", id, reason), NULL);
+}
+
+/* The live table's value destructor: a notification forgotten for any
+ * reason takes its expiry with it, so an update that cancelled the old
+ * expiry can never be told, later, that it expired. */
+static void
+live_source_free(gpointer data)
+{
+	GSource *src = (GSource *)data;
+
+	if (src == NULL)
+		return;
+	g_source_destroy(src);
+	g_source_unref(src);
+}
+
 /* The toast's time is up: tell the sender, as the spec expects, so a
  * client waiting on NotificationClosed does not wait forever. */
 static gboolean
 on_expire(gpointer data)
 {
 	ExpireData *e = (ExpireData *)data;
+	GowlModuleNotifyd *self = e->self;
+	guint32 id = e->id;
 
-	if (e->self->conn != NULL)
-		g_dbus_connection_emit_signal(e->self->conn, NULL,
-			"/org/freedesktop/Notifications",
-			"org.freedesktop.Notifications", "NotificationClosed",
-			g_variant_new("(uu)", e->id, 1), NULL);
+	/* Forgetting it destroys this very source, which is safe inside
+	 * its own dispatch; @e is not touched again. */
+	if (self->live != NULL)
+		g_hash_table_remove(self->live, GUINT_TO_POINTER(id));
+	emit_closed(self, id, 1);
 	return G_SOURCE_REMOVE;
+}
+
+/* Bus thread.  A fresh id nobody holds.  0 is never an id, and an id
+ * still live is skipped, so the counter wrapping (or a long-lived
+ * notification) can never put two notifications under one id. */
+static guint32
+allocate_id(GowlModuleNotifyd *self)
+{
+	for (;;) {
+		guint32 id = self->next_id++;
+
+		if (self->next_id == 0)
+			self->next_id = 1;
+		if (id == 0)
+			continue;
+		if (!g_hash_table_contains(self->live, GUINT_TO_POINTER(id)))
+			return id;
+	}
+}
+
+/* Bus thread.  Keep the live table bounded: past the cap, forget the
+ * oldest (lowest) id, telling its sender it is gone. */
+static void
+live_trim(GowlModuleNotifyd *self)
+{
+	while (g_hash_table_size(self->live) >= NOTIFYD_MAX_LIVE) {
+		GHashTableIter iter;
+		gpointer k;
+		guint32 oldest = 0;
+
+		g_hash_table_iter_init(&iter, self->live);
+		while (g_hash_table_iter_next(&iter, &k, NULL)) {
+			guint32 id = GPOINTER_TO_UINT(k);
+
+			if (oldest == 0 || id < oldest)
+				oldest = id;
+		}
+		if (oldest == 0)
+			break;
+		g_hash_table_remove(self->live, GUINT_TO_POINTER(oldest));
+		emit_closed(self, oldest, 4);
+	}
 }
 
 static void
@@ -312,6 +548,7 @@ handle_method_call(
 	gpointer               user_data
 ){
 	GowlModuleNotifyd *self = (GowlModuleNotifyd *)user_data;
+	(void)conn;
 	(void)sender;
 	(void)object_path;
 	(void)interface_name;
@@ -325,45 +562,77 @@ handle_method_call(
 		GVariant *hints;
 		gint32 expire;
 		GowlNotification *n;
+		GSource *src = NULL;
 		guint8 urgency = 1;
-		guint64 one = 1;
-		ssize_t r;
 
 		g_variant_get(parameters, "(&su&s&s&s^as@a{sv}i)", &app, &replaces,
 		              &icon, &summary, &body, NULL, &hints, &expire);
 		g_variant_lookup(hints, "urgency", "y", &urgency);
 		g_variant_unref(hints);
+		if (urgency > 2)
+			urgency = 2;
 
 		n = g_new0(GowlNotification, 1);
-		n->id = replaces != 0 ? replaces : self->next_id++;
-		if (self->next_id == 0)
-			self->next_id = 1;
+		n->kind = NOTIFYD_SHOW;
+
+		/*
+		 * Only a LIVE replaces_id is honoured.  Adopting whatever a
+		 * client sends let it choose an id the counter had not
+		 * reached yet, and the counter later handed that same id to
+		 * a second notification.  An update cancels the old expiry,
+		 * so the sender is not told its notification closed while
+		 * the update is on screen.
+		 */
+		if (replaces != 0 &&
+		    g_hash_table_contains(self->live, GUINT_TO_POINTER(replaces))) {
+			n->id = replaces;
+			n->replaced = TRUE;
+			g_hash_table_remove(self->live, GUINT_TO_POINTER(replaces));
+		} else {
+			live_trim(self);
+			n->id = allocate_id(self);
+		}
 		n->app = g_strdup(app);
 		n->summary = g_strdup(summary);
 		n->body = body != NULL && body[0] != '\0' ? g_strdup(body) : NULL;
 		n->urgency = urgency;
-		n->timeout = expire < 0 ? self->default_timeout : expire;
+		/* -1 is "the server's default"; a critical notification's
+		 * default is to stay until it is dealt with (the spec, and
+		 * what the bar does with a critical toast anyway). */
+		if (expire < 0)
+			n->timeout = urgency == 2 ? 0 : self->default_timeout;
+		else
+			n->timeout = expire;
+
+		/* The toast.  -1 leaves the card to the bar's own policy
+		 * (its default time; a critical card stays) unless the user
+		 * configured notifyd's timeout: always sending one made the
+		 * bar's default dead for every D-Bus notification.  A
+		 * non-critical "never" is capped: the stack has five slots,
+		 * and five such cards would hold it for the session. */
+		if (expire < 0)
+			n->toast_ms = self->timeout_set ? n->timeout : -1;
+		else if (expire == 0 && urgency < 2)
+			n->toast_ms = self->persist_timeout;
+		else
+			n->toast_ms = expire;
 
 		g_dbus_method_invocation_return_value(invocation,
 		                                      g_variant_new("(u)", n->id));
 
 		if (n->timeout > 0) {
 			ExpireData *e = g_new0(ExpireData, 1);
-			GSource *src;
 
 			e->self = self;
 			e->id = n->id;
 			src = g_timeout_source_new((guint)n->timeout);
 			g_source_set_callback(src, on_expire, e, g_free);
 			g_source_attach(src, self->ctx);
-			g_source_unref(src);
 		}
+		/* The table holds the source's reference (NULL: never). */
+		g_hash_table_insert(self->live, GUINT_TO_POINTER(n->id), src);
 
-		g_mutex_lock(&self->queue_mutex);
-		g_queue_push_tail(&self->pending, n);
-		g_mutex_unlock(&self->queue_mutex);
-		r = write(self->wake_fd, &one, sizeof one);
-		(void)r;
+		queue_for_compositor(self, n);
 		return;
 	}
 	if (g_strcmp0(method_name, "CloseNotification") == 0) {
@@ -371,10 +640,17 @@ handle_method_call(
 
 		g_variant_get(parameters, "(u)", &id);
 		g_dbus_method_invocation_return_value(invocation, NULL);
-		g_dbus_connection_emit_signal(conn, NULL,
-			"/org/freedesktop/Notifications",
-			"org.freedesktop.Notifications", "NotificationClosed",
-			g_variant_new("(uu)", id, 3), NULL);
+
+		/* Only a live one: an id that already closed (or never
+		 * existed) must not be announced as closed again. */
+		if (g_hash_table_remove(self->live, GUINT_TO_POINTER(id))) {
+			GowlNotification *n = g_new0(GowlNotification, 1);
+
+			n->kind = NOTIFYD_CLOSE;
+			n->id = id;
+			queue_for_compositor(self, n);
+			emit_closed(self, id, 3);
+		}
 		return;
 	}
 	if (g_strcmp0(method_name, "GetCapabilities") == 0) {
@@ -432,10 +708,14 @@ bus_thread(gpointer data)
 
 	g_main_context_push_thread_default(self->ctx);
 
+	self->live = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+	                                   live_source_free);
+
 	self->conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
 	if (self->conn == NULL) {
 		g_warning("no session bus: %s", error->message);
 		g_error_free(error);
+		g_clear_pointer(&self->live, g_hash_table_unref);
 		g_main_context_pop_thread_default(self->ctx);
 		return NULL;
 	}
@@ -457,6 +737,10 @@ bus_thread(gpointer data)
 	}
 
 	g_main_loop_run(self->loop);
+
+	/* Every pending expiry with it; nothing is told, the daemon is
+	 * going away. */
+	g_clear_pointer(&self->live, g_hash_table_unref);
 
 	if (self->name_id != 0)
 		g_bus_unown_name(self->name_id);
@@ -563,6 +847,7 @@ notifyd_handle_command(GowlIpcHandler *handler, const gchar *command,
 		return g_strdup(self->dnd ? "on\n" : "off\n");
 	}
 	if (g_strcmp0(command, "notify-clear") == 0) {
+		g_hash_table_remove_all(self->unread_ids);
 		self->unread = 0;
 		push_widget_state(self);
 		return g_strdup("ok\n");
@@ -587,8 +872,15 @@ notifyd_configure(GowlModule *mod, gpointer config)
 		                && g_strcmp0(val, "0") != 0
 		                && g_strcmp0(val, "no") != 0;
 	val = (const gchar *)g_hash_table_lookup(settings, "timeout");
+	if (val != NULL) {
+		self->default_timeout = (gint)CLAMP(
+			g_ascii_strtoll(val, NULL, 10), 0, G_MAXINT);
+		self->timeout_set = TRUE;
+	}
+	val = (const gchar *)g_hash_table_lookup(settings, "persist-timeout");
 	if (val != NULL)
-		self->default_timeout = (gint)g_ascii_strtoll(val, NULL, 10);
+		self->persist_timeout = (gint)CLAMP(
+			g_ascii_strtoll(val, NULL, 10), 0, G_MAXINT);
 	val = (const gchar *)g_hash_table_lookup(settings, "widget");
 	if (val != NULL && val[0] != '\0') {
 		g_free(self->widget);
@@ -662,6 +954,7 @@ gowl_module_notifyd_finalize(GObject *object)
 
 	notifyd_deactivate(GOWL_MODULE(self));
 	g_mutex_clear(&self->queue_mutex);
+	g_clear_pointer(&self->unread_ids, g_hash_table_unref);
 	g_free(self->widget);
 	g_free(self->last);
 
@@ -688,9 +981,11 @@ gowl_module_notifyd_init(GowlModuleNotifyd *self)
 {
 	self->enabled = TRUE;
 	self->default_timeout = 5000;
+	self->persist_timeout = NOTIFYD_PERSIST_TIMEOUT_MS;
 	self->widget = g_strdup("notifications");
 	self->wake_fd = -1;
 	self->next_id = 1;
+	self->unread_ids = g_hash_table_new(g_direct_hash, g_direct_equal);
 	g_mutex_init(&self->queue_mutex);
 	g_queue_init(&self->pending);
 }

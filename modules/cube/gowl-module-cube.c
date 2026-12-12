@@ -281,6 +281,10 @@ cube_capture_face(GowlModuleCube *mod, GowlCompositor *self, GowlMonitor *m,
 			gowl_fx_vis_set(vis, &self->rec_indicator[i]->node, FALSE);
 	}
 	gowl_fx_vis_show_tags(vis, self, m, tags);
+	/* Every effect sheet parked in the scene too: a sheet is a sibling
+	 * of the layers, opaque and on top, so the overview's grid, another
+	 * transition or a magnifier would otherwise BE the picture. */
+	gowl_fx_vis_hide_sheets(vis);
 
 	ok = gowl_fx_capture(mod->gl, self, m, face, divisor);
 
@@ -642,7 +646,12 @@ cube_finish(GowlSceneEffect *effect, GowlCompositor *self)
 	mod->gl_tried = FALSE;
 	mod->gesture_active = FALSE;
 	mod->gesture_monitor = NULL;
-	g_weak_ref_set(&mod->compositor, NULL);
+	/* The compositor weak ref is KEPT.  This runs on a GPU reset as well
+	 * as at teardown, and across a reset the compositor lives on: a
+	 * cleared ref sent a later deactivate down its no-compositor branch,
+	 * which skips the per-window cleanup, until some hook happened to
+	 * bind again.  A weak ref keeps nothing alive, and the dispatch is
+	 * closed at teardown, so nothing re-binds a dying compositor. */
 }
 
 static void
@@ -742,9 +751,11 @@ cube_gesture_run(GowlModuleCube *mod, GowlCompositor *self, gdouble dx)
 	if (from < 0)
 		return NULL;
 
-	/* Swiping left moves forward through the tags, the way a page does. */
-	to = dx < 0.0 ? from + 1 : from - 1;
-	if (to < 0 || to >= GOWL_CUBE_MAX_TAGS)
+	/* Swiping left moves forward through the tags, the way a page does;
+	 * never past the last tag that exists. */
+	to = gowl_cube_swipe_target(from, dx < 0.0 ? 1 : -1,
+	                            gowl_compositor_get_tag_mask(self));
+	if (to < 0)
 		return NULL;
 
 	run = cube_run_start(mod, self, m, current, 1u << to,
@@ -830,6 +841,13 @@ cube_gesture_end(GowlGestureHandler *handler, gpointer compositor,
 		cube_remember_tags(run->monitor, 1u << run->plan.tag[run->plan.steps]);
 		gowl_compositor_view_tags(self, run->monitor,
 		                          1u << run->plan.tag[run->plan.steps]);
+		/* A switch the compositor refused leaves the memory on what
+		 * is actually shown, or the next frame would read the refusal
+		 * as a switch back and turn the cube a second time. */
+		if (run->monitor->tagset[run->monitor->seltags]
+		    != (1u << run->plan.tag[run->plan.steps]))
+			cube_remember_tags(run->monitor,
+			                   run->monitor->tagset[run->monitor->seltags]);
 	} else {
 		gowl_cube_plan_reverse(&run->plan, run->scrub_progress,
 		                       g_get_monotonic_time());

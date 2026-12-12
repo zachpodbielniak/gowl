@@ -50,6 +50,7 @@
 #include "util/gowl-easing.h"
 #include "interfaces/gowl-scene-effect.h"
 #include "interfaces/gowl-ipc-handler.h"
+#include "ipc/gowl-ipc.h"
 #include "interfaces/gowl-keybind-handler.h"
 #include "interfaces/gowl-mouse-handler.h"
 #include "interfaces/gowl-shutdown-handler.h"
@@ -101,6 +102,13 @@ typedef struct {
 	 * of it commits, which is what makes this alt-tab rather than a
 	 * dialog. */
 	guint            hold_mask;
+	/* Opened as `switcher preview': the strip only follows a picker
+	 * somewhere else (cmacs-gowl-switch-window's minibuffer), which
+	 * moves it with `switcher-select' and closes it with
+	 * `switcher-close'.  It claims no keys, so they reach that picker;
+	 * it used to swallow every one, and Return committed the strip from
+	 * inside the compositor while Emacs still waited for an answer. */
+	gboolean         preview;
 	gboolean         closing;
 	gint64           last_us;
 } GowlSwitcherRun;
@@ -191,8 +199,12 @@ static void
 switcher_end(GowlModuleSwitcher *mod)
 {
 	GowlSwitcherRun *run = mod->run;
+	GowlCompositor  *self;
 
 	mod->run = NULL;
+	self = switcher_compositor(mod);
+	if (run != NULL && self != NULL)
+		gowl_compositor_set_keyboard_modal(self, mod, FALSE);
 	switcher_run_free(mod, run);
 }
 
@@ -213,9 +225,37 @@ switcher_candidate(GowlCompositor *self, GowlMonitor *m, GowlClient *c,
 		return FALSE;
 	if (gowl_fx_client_is_pinned(c))
 		return FALSE;
+	/* Never a staged (agent) window: it runs on no screen, and only the
+	 * person presents it (stage.org).  Nor a swallowed terminal, hidden
+	 * behind the program it started.  Both are on no tag, so the check
+	 * below drops them only when the strip is limited to the viewed
+	 * tags; with switcher-all-tags they used to get a card -- a
+	 * thumbnail of an agent's window on the user's screen. */
+	if (c->isstaged || c->isswallowed)
+		return FALSE;
+	/* Any other window on no tag is one nothing shows -- except a
+	 * minimized one, which committing restores (show_client()). */
+	if (c->tags == 0 && !c->isminimized)
+		return FALSE;
 	if (!all_tags && (c->tags & m->tagset[m->seltags]) == 0)
 		return FALSE;
 	return TRUE;
+}
+
+/*
+ * gowl_module_switcher_candidate:
+ *
+ * switcher_candidate(), exported for tests/test-switcher-list.c.
+ */
+G_MODULE_EXPORT gboolean gowl_module_switcher_candidate(GowlCompositor *self,
+                                                        GowlMonitor    *m,
+                                                        GowlClient     *c,
+                                                        gboolean        all_tags);
+G_MODULE_EXPORT gboolean
+gowl_module_switcher_candidate(GowlCompositor *self, GowlMonitor *m,
+                                GowlClient *c, gboolean all_tags)
+{
+	return switcher_candidate(self, m, c, all_tags);
 }
 
 static gboolean
@@ -317,6 +357,11 @@ switcher_open(GowlModuleSwitcher *mod, GowlCompositor *self, guint hold_mask)
 	run->target_scroll = 1.0;
 
 	mod->run = run;
+	/* Modal (gowl_compositor_set_keyboard_modal()): its keys reach it
+	 * even over a window that inhibits shortcuts.  A preview is not
+	 * modal; the command that asks for one clears this again. */
+	switcher_bind(mod, self); /* switcher_end() clears it through this */
+	gowl_compositor_set_keyboard_modal(self, mod, TRUE);
 	if (m->wlr_output != NULL)
 		wlr_output_schedule_frame(m->wlr_output);
 	return run;
@@ -645,6 +690,10 @@ switcher_handle_key(GowlKeybindHandler *handler, guint modifiers, guint keysym,
 		       != NULL;
 	}
 
+	/* A preview follows a picker that owns the keyboard. */
+	if (run->preview)
+		return FALSE;
+
 	if (!pressed) {
 		/* Letting go of the held modifier commits.  This is the whole
 		 * reason modules see key releases at all. */
@@ -710,6 +759,65 @@ switcher_handle_axis(GowlMouseHandler *handler, guint axis, gdouble delta,
 
 /* ── Commands ────────────────────────────────────────────────────── */
 
+G_MODULE_EXPORT gchar *gowl_module_switcher_format_list(GowlClient **clients,
+                                                        gint         count);
+
+/*
+ * switcher_list_field:
+ * @text: (nullable): an app id or title, as the client set it
+ *
+ * Returns: (transfer full): @text on one line with no tabs, for a
+ *   `switcher-list' field
+ */
+static gchar *
+switcher_list_field(const gchar *text)
+{
+	gchar *copy;
+	gchar *p;
+
+	copy = g_strdup(text != NULL ? text : "");
+	gowl_ipc_flatten_lines(copy);
+	for (p = copy; *p != '\0'; p++) {
+		if (*p == '\t')
+			*p = ' ';
+	}
+	return copy;
+}
+
+/**
+ * gowl_module_switcher_format_list:
+ * @clients: (array length=count): the cards' windows, in card order
+ * @count: how many
+ *
+ * The `switcher-list' reply: one INDEX TAB APP-ID TAB TITLE line per
+ * card.  The separators are real tabs and line feeds -- they were once
+ * written "\\t" and "\\n", which put a backslash and a letter on the
+ * wire, and the Emacs picker, splitting on real ones, found no
+ * candidates at all.  The two strings come from the client, so a line
+ * break or tab in them is flattened to a space: one would split a card
+ * in two, or shift its fields.
+ *
+ * Exported for tests/test-switcher-list.c.
+ *
+ * Returns: (transfer full): the reply text
+ */
+G_MODULE_EXPORT gchar *
+gowl_module_switcher_format_list(GowlClient **clients, gint count)
+{
+	GString *out;
+	gint     i;
+
+	out = g_string_new(NULL);
+	for (i = 0; i < count; i++) {
+		GowlClient *c = clients[i];
+		g_autofree gchar *app = switcher_list_field(c->app_id);
+		g_autofree gchar *title = switcher_list_field(c->title);
+
+		g_string_append_printf(out, "%d\t%s\t%s\n", i, app, title);
+	}
+	return g_string_free(out, FALSE);
+}
+
 /*
  * The same strip, driven from anywhere.
  *
@@ -738,6 +846,9 @@ switcher_handle_command(GowlIpcHandler *handler, const gchar *command,
 			return g_strdup("ERROR switcher unavailable");
 
 		if (mod->run == NULL) {
+			gboolean preview = g_strcmp0(command, "switcher") == 0
+				&& g_strcmp0(args, "preview") == 0;
+
 			/*
 			 * Opened by command, but still alt-tab if a modifier is
 			 * down.  A user who binds Super+Tab in their config takes
@@ -753,8 +864,13 @@ switcher_handle_command(GowlIpcHandler *handler, const gchar *command,
 				? (wlr_keyboard_get_modifiers(kbd)
 				   & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT)) : 0;
 
-			if (switcher_open(mod, self, held) == NULL)
+			/* A preview has nothing to let go of: the modifier held
+			 * when it opened belongs to the key that ran the picker. */
+			if (switcher_open(mod, self, preview ? 0 : held) == NULL)
 				return g_strdup("ERROR nothing to switch to");
+			mod->run->preview = preview;
+			if (preview)
+				gowl_compositor_set_keyboard_modal(self, mod, FALSE);
 			if (delta < 0)
 				switcher_step(mod, -2);
 			return g_strdup("OK switcher open");
@@ -783,20 +899,18 @@ switcher_handle_command(GowlIpcHandler *handler, const gchar *command,
 	}
 
 	if (g_strcmp0(command, "switcher-list") == 0) {
-		GString *out;
-		gint i;
+		GowlClient **clients;
+		gchar       *out;
+		gint         i;
 
 		if (mod->run == NULL)
 			return g_strdup("ERROR switcher not open");
-		out = g_string_new(NULL);
-		for (i = 0; i < mod->run->count; i++) {
-			GowlClient *c = mod->run->card[i].client;
-
-			g_string_append_printf(out, "%d\\t%s\\t%s\\n", i,
-			                       c->app_id != NULL ? c->app_id : "",
-			                       c->title != NULL ? c->title : "");
-		}
-		return g_string_free(out, FALSE);
+		clients = g_new0(GowlClient *, MAX(mod->run->count, 1));
+		for (i = 0; i < mod->run->count; i++)
+			clients[i] = mod->run->card[i].client;
+		out = gowl_module_switcher_format_list(clients, mod->run->count);
+		g_free(clients);
+		return out;
 	}
 
 	return NULL;

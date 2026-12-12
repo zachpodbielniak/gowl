@@ -275,6 +275,7 @@ LIB_HDRS := \
 	src/util/gowl-easing.h \
 	src/util/gowl-fault-guard.h \
 	src/util/gowl-subprocess.h \
+	src/util/gowl-key-claims.h \
 	src/util/gowl-filter.h \
 	src/fx/gowl-fx.h \
 	src/fx/gowl-fx-transition.h \
@@ -901,6 +902,9 @@ $(OUTDIR)/modules/tile.so $(OUTDIR)/modules/monocle.so $(OUTDIR)/modules/float.s
 	$(MAKE) -C modules/$(basename $(notdir $@)) OUTDIR=$(abspath $(OUTDIR)/modules) LIBDIR=$(abspath $(OUTDIR)) WLROOTS_PC=$(WLROOTS_PC) CFLAGS="$(MODULE_CFLAGS)" LDFLAGS="$(MODULE_LDFLAGS) -Wl,-rpath,$(abspath $(OUTDIR))"
 $(OUTDIR)/test-layout: $(addprefix $(OUTDIR)/modules/,tile.so monocle.so float.so scrolling.so)
 $(OUTDIR)/test-layout: TEST_LDFLAGS += -L$(OUTDIR)/modules -l:tile.so -l:monocle.so -l:float.so -Wl,-rpath,$(abspath $(OUTDIR)/modules)
+# The tile tests stub gowl_compositor_place_client() (placement needs a
+# scene); exported, so tile.so binds to the stub instead of libgowl's.
+$(OUTDIR)/test-layout: TEST_LDFLAGS += -Wl,--export-dynamic
 
 # The bar module's configuration is asserted against the real module:
 # it loads and configures without a compositor, so what a given
@@ -1035,7 +1039,44 @@ $(OBJDIR)/tests/test-lifecycle.o: xdg-shell-client-protocol.h \
                                   ext-session-lock-v1-client-protocol.h
 $(OUTDIR)/test-lifecycle: TEST_LDFLAGS += $(LIFECYCLE_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client json-glib-1.0)
 $(OBJDIR)/tests/test-lifecycle.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client json-glib-1.0)
+# The tabbed strip and the scrolling layout's minimum size are checked
+# against the real modules.
+$(OUTDIR)/test-lifecycle: $(OUTDIR)/modules/tabbed.so $(OUTDIR)/modules/scrolling.so
+$(OBJDIR)/tests/test-lifecycle.o: TEST_CFLAGS += -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 $(OBJDIR)/tests/wlr-layer-shell-unstable-v1-protocol.o: wlr-layer-shell-unstable-v1-protocol.c wlr-layer-shell-unstable-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+# test-surfaces: client surface lifecycle -- decorations, popups
+# (offset, reposition, destroyed unshown), xdg-activation tokens and
+# layer-surface focus and signals -- with a real client on the test's
+# own thread.
+SURFACES_PROTO := $(OBJDIR)/tests/xdg-shell-protocol.o \
+                  $(OBJDIR)/tests/wlr-layer-shell-unstable-v1-protocol.o \
+                  $(OBJDIR)/tests/xdg-decoration-unstable-v1-protocol.o \
+                  $(OBJDIR)/tests/xdg-activation-v1-protocol.o
+$(OUTDIR)/test-surfaces: $(SURFACES_PROTO)
+$(OBJDIR)/tests/test-surfaces.o: xdg-shell-client-protocol.h \
+                                 wlr-layer-shell-unstable-v1-client-protocol.h \
+                                 xdg-decoration-unstable-v1-client-protocol.h \
+                                 xdg-activation-v1-client-protocol.h
+$(OUTDIR)/test-surfaces: TEST_LDFLAGS += $(SURFACES_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-surfaces.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+xdg-decoration-unstable-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $@
+xdg-decoration-unstable-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $@
+$(OBJDIR)/tests/xdg-decoration-unstable-v1-protocol.o: xdg-decoration-unstable-v1-protocol.c xdg-decoration-unstable-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+xdg-activation-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/staging/xdg-activation/xdg-activation-v1.xml $@
+xdg-activation-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		$(WAYLAND_PROTOCOLS_DIR)/staging/xdg-activation/xdg-activation-v1.xml $@
+$(OBJDIR)/tests/xdg-activation-v1-protocol.o: xdg-activation-v1-protocol.c xdg-activation-v1-client-protocol.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 # test-stage also takes an idle inhibitor (a staged window's must not
@@ -1068,6 +1109,12 @@ $(OUTDIR)/test-floatdesk-module: $(OUTDIR)/modules/tile.so $(OUTDIR)/modules/flo
 $(OUTDIR)/test-floatdesk-module: TEST_LDFLAGS += -Wl,--export-dynamic
 $(OBJDIR)/tests/test-floatdesk-module.o: TEST_CFLAGS += -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 $(OBJDIR)/tests/test-floatdesk-module.o: $(wildcard modules/floatdesk/gowl-floatdesk-state.*)
+
+# test-windowrules-reload: the module's per-window state across a module
+# reload and a config reload; loads the real windowrules.so.
+$(OUTDIR)/test-windowrules-reload: $(OUTDIR)/modules/windowrules.so
+$(OUTDIR)/test-windowrules-reload: TEST_LDFLAGS += -Wl,--export-dynamic
+$(OBJDIR)/tests/test-windowrules-reload.o: TEST_CFLAGS += -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 # The broadcast config test compiles the shipped C example, which
 # includes <gowl/gowl.h> the way a user's config.c does.
 $(OBJDIR)/tests/test-broadcast-config.o: data/example-broadcast.c
@@ -1303,7 +1350,7 @@ $(OBJDIR)/tests/test-bar-monitor.o: TEST_CFLAGS += -DGOWL_TEST_MODULE_DIR='"$(ab
 $(OUTDIR)/test-wallpaper-hotplug: $(OUTDIR)/modules/wallpaper.so
 $(OBJDIR)/tests/test-wallpaper-hotplug.o: TEST_CFLAGS += -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 
-$(OUTDIR)/test-notifyd: $(OUTDIR)/modules/notifyd.so
+$(OUTDIR)/test-notifyd: $(OUTDIR)/modules/notifyd.so $(OUTDIR)/modules/bar.so
 $(OUTDIR)/test-tabbed: $(addprefix $(OUTDIR)/modules/,tabbed.so bstack.so deck.so grid.so mirrortile.so columns.so)
 $(OUTDIR)/test-tabbed: TEST_LDFLAGS += -Wl,--export-dynamic
 $(OBJDIR)/tests/test-tabbed.o: TEST_CFLAGS += -DGOWL_TEST_LAYOUT_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'

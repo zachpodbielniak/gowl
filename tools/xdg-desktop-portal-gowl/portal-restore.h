@@ -67,6 +67,9 @@ typedef struct _PortalRestore PortalRestore;
  *   restored session reports the same one
  * @created: when it was granted, Unix seconds
  * @last_used: when it was last restored, Unix seconds
+ * @owner: persist_mode 1 only: the D-Bus connection (unique name) the
+ *   grant was given to -- xdg-desktop-portal, for every application --
+ *   and the only one it is restored for
  */
 typedef struct {
 	gchar    *token;
@@ -81,6 +84,7 @@ typedef struct {
 	gchar    *stream_id;
 	gint64    created;
 	gint64    last_used;
+	gchar    *owner;
 } PortalGrant;
 
 /**
@@ -102,13 +106,18 @@ void portal_restore_free (PortalRestore *self);
  * @self: a #PortalRestore
  * @token: a token out of restore_data
  * @app_id: the application presenting it
+ * @owner: (nullable): the D-Bus unique name presenting it
  *
  * Returns: (transfer none) (nullable): the grant, if @token names one
- *          given to @app_id
+ *          given to @app_id -- and, for a persist_mode 1 grant, given
+ *          through @owner (the frontend's connection: this ties a
+ *          transient grant to one run of xdg-desktop-portal, not to one
+ *          run of the application)
  */
 const PortalGrant *portal_restore_lookup (PortalRestore *self,
                                           const gchar   *token,
-                                          const gchar   *app_id);
+                                          const gchar   *app_id,
+                                          const gchar   *owner);
 
 /**
  * portal_restore_match:
@@ -144,7 +153,32 @@ const PortalGrant *portal_restore_add (PortalRestore             *self,
                                        const gchar               *app_id,
                                        guint32                    persist_mode,
                                        const PortalCaptureSource *source,
-                                       const gchar               *stream_id);
+                                       const gchar               *stream_id,
+                                       const gchar               *owner);
+
+/**
+ * portal_restore_forget_owner:
+ * @self: a #PortalRestore
+ * @owner: a D-Bus unique name that went away
+ *
+ * Drops every persist_mode 1 grant given through @owner.
+ *
+ * Note what @owner is: the connection that called THIS backend, which
+ * is xdg-desktop-portal itself for every application, never the
+ * application's own connection.  So this drops transient grants only
+ * when the frontend leaves the bus (which in practice is the end of
+ * the session); it does not track an application exiting, and it
+ * isolates nothing between applications -- the @app_id binding in
+ * portal_restore_lookup() does that.  "While the application runs" is
+ * enforced by the frontend, which forgets an application's transient
+ * restore data when the application goes and so never presents the
+ * token again; what bounds this store's memory is the prune cap in
+ * portal_restore_add().
+ *
+ * Returns: how many were dropped
+ */
+guint portal_restore_forget_owner (PortalRestore *self,
+                                   const gchar   *owner);
 
 /**
  * portal_restore_remove:

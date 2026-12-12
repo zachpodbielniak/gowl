@@ -946,6 +946,44 @@ test_transient_clipboard(
 	g_assert_cmpuint(n, ==, 1);
 }
 
+/* The person's clipboard is an image (no text form at all): a paste
+   expansion puts it back, bytes and type, as it found it.  The save
+   used to read text only, found "nothing to put back", and the copied
+   image was replaced by the expansion for good -- stickers and emoji
+   inserted through gabbrev did the same. */
+static void
+test_image_clipboard_survives(
+	Bench         *b,
+	gconstpointer  data
+){
+	static const guint8 png[] = {
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00
+	};
+	g_autoptr(GBytes) image = g_bytes_new_static(png, sizeof png);
+	g_autoptr(GBytes) got = NULL;
+	g_auto(GStrv) types = NULL;
+	const gchar *mimes[1] = { "image/png" };
+	GBytes *datas[1];
+	GowlSeat *seat;
+
+	(void)data;
+	BENCH_UP(b);
+	seat = gowl_compositor_get_seat(b->r.compositor);
+	datas[0] = image;
+	gowl_seat_set_clipboard_offers(seat, mimes, datas, 1, FALSE);
+
+	type(b, ";arrow");
+	pump_both(b, 800);
+	types = gowl_seat_get_clipboard_mime_types(seat, NULL);
+	g_assert_nonnull(types);
+	g_assert_cmpuint(g_strv_length(types), ==, 1);
+	g_assert_cmpstr(types[0], ==, "image/png");
+	got = gowl_seat_read_selection_fd_bytes(
+		gowl_seat_open_clipboard_mime(seat, "image/png"));
+	g_assert_nonnull(got);
+	g_assert_true(g_bytes_equal(got, image));
+}
+
 /* Write @text to @path, atomically like an editor's save */
 static void
 write_file(
@@ -1278,6 +1316,8 @@ main(int argc, char **argv)
 	ADD("/gabbrev/module/ipc", test_ipc);
 	ADD("/gabbrev/module/stats", test_stats);
 	ADD("/gabbrev/module/transient-clipboard", test_transient_clipboard);
+	ADD("/gabbrev/module/image-clipboard-survives",
+	    test_image_clipboard_survives);
 	ADD("/gabbrev/module/watch", test_watch);
 	ADD("/gabbrev/module/learn", test_learn);
 	ADD("/gabbrev/module/pending-cancel", test_pending_cancel);

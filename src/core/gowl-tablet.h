@@ -105,6 +105,9 @@ typedef struct {
 	gdouble tip_origin_x, tip_origin_y;
 
 	struct wl_listener destroy;
+	/* tablet-v2 tool.set_cursor: the cursor a tablet-aware client
+	 * shows for this pen (on_tool_set_cursor). */
+	struct wl_listener set_cursor;
 	struct wl_list     link;    /* GowlCompositor.tablet_tools */
 } GowlTabletTool;
 
@@ -164,6 +167,34 @@ gboolean gowl_tablet_has_devices (GowlCompositor *self);
 gpointer gowl_tablet_tool_for_grab (GowlCompositor     *self,
                                     struct wlr_surface *root,
                                     guint32             serial);
+
+/**
+ * gowl_tablet_end_strokes:
+ * @self: a #GowlCompositor
+ * @time_msec: when (0 for now)
+ *
+ * Ends every pen stroke and barrel-button press in progress, each the
+ * way it went down, and takes every tool out of proximity of the
+ * surface it was over.  Called when the session locks: a stroke's
+ * implicit tool grab would otherwise keep sending the pen to the
+ * window behind the lock until the pen was lifted.
+ */
+void gowl_tablet_end_strokes (GowlCompositor *self,
+                              guint32         time_msec);
+
+/**
+ * gowl_tablet_tool_owns_cursor:
+ * @tool_v2: (nullable): a tablet-v2 tool
+ * @client: the client asking to set the cursor
+ *
+ * Whether @client may set @tool_v2's cursor: the tool is over one of
+ * @client's surfaces.  The tablet counterpart of the pointer's
+ * focused-client rule for wl_pointer.set_cursor and cursor-shape-v1.
+ *
+ * Returns: %TRUE when it may
+ */
+gboolean gowl_tablet_tool_owns_cursor (struct wlr_tablet_v2_tablet_tool *tool_v2,
+                                       struct wl_client                 *client);
 
 G_END_DECLS
 

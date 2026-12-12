@@ -185,6 +185,12 @@ const gchar *gowl_input_recorder_suppress_reason  (GowlInputRecorder *self,
                                                    const gchar       *app_id,
                                                    const gchar       *title);
 
+void         gowl_input_recorder_hold_private     (GowlInputRecorder *self,
+                                                   gconstpointer      owner);
+
+void         gowl_input_recorder_release_private  (GowlInputRecorder *self,
+                                                   gconstpointer      owner);
+
 /* --- lifecycle ------------------------------------------------------- */
 
 gchar *      gowl_input_recorder_start            (GowlInputRecorder *self,

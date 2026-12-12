@@ -451,6 +451,70 @@ test_saved_mode_is_restored_at_startup(void)
 	rig_down(&r);
 }
 
+/* The `.bad-*' files a load moved aside in the rig's directory (it is
+ * removed by rig_down() only when empty). */
+static guint
+count_and_remove_moved_aside(Rig *r)
+{
+	GDir        *d;
+	const gchar *name;
+	guint        n = 0;
+
+	d = g_dir_open(r->runtime, 0, NULL);
+	g_assert_nonnull(d);
+	while ((name = g_dir_read_name(d)) != NULL) {
+		if (g_str_has_prefix(name, "floatdesk.yaml.bad-")) {
+			g_autofree gchar *p = g_build_filename(r->runtime, name,
+			                                       NULL);
+
+			g_unlink(p);
+			n++;
+		}
+	}
+	g_dir_close(d);
+	return n;
+}
+
+/* A state file written by a NEWER gowl is left where it is and never
+ * saved over.  It used to be moved aside like a corrupt one, so running
+ * an older image once (a rollback) took the newer gowl's floating
+ * workspaces away from it for good. */
+static void
+test_newer_state_file_is_kept_in_place(void)
+{
+	Rig               r;
+	const gchar      *text = "version: 999\nsomething-new: 1\n";
+	g_autofree gchar *after = NULL;
+
+	if (!rig_up_with_state(&r, text)) {
+		g_test_skip("no headless compositor");
+		return;
+	}
+	g_assert_cmpuint(count_and_remove_moved_aside(&r), ==, 0);
+	ASSERT_REPLY_PREFIX(&r, "floatdesk-on 1", "OK tag 1 floating");
+	g_assert_true(g_file_get_contents(r.state_path, &after, NULL, NULL));
+	g_assert_cmpstr(after, ==, text);
+	rig_down(&r);
+}
+
+/* A state file that is present and unparsable is moved aside (and a
+ * fresh one is saved on the next change). */
+static void
+test_unparsable_state_file_is_moved_aside(void)
+{
+	Rig r;
+
+	if (!rig_up_with_state(&r, "- not\n- a mapping\n")) {
+		g_test_skip("no headless compositor");
+		return;
+	}
+	g_assert_false(g_file_test(r.state_path, G_FILE_TEST_EXISTS));
+	ASSERT_REPLY_PREFIX(&r, "floatdesk-on 1", "OK tag 1 floating");
+	g_assert_true(g_file_test(r.state_path, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(count_and_remove_moved_aside(&r), ==, 1);
+	rig_down(&r);
+}
+
 /* ── New windows ────────────────────────────────────────────────── */
 
 /* Floating from the first arrange, at the default size, centred, the
@@ -906,6 +970,10 @@ main(int argc, char *argv[])
 	                test_claim_follows_the_window);
 	g_test_add_func("/floatdesk-module/restored-at-startup",
 	                test_saved_mode_is_restored_at_startup);
+	g_test_add_func("/floatdesk-module/newer-state-kept-in-place",
+	                test_newer_state_file_is_kept_in_place);
+	g_test_add_func("/floatdesk-module/unparsable-state-moved-aside",
+	                test_unparsable_state_file_is_moved_aside);
 	g_test_add_func("/floatdesk-module/new-windows-cascade",
 	                test_new_windows_open_floating_centred_and_cascade);
 	g_test_add_func("/floatdesk-module/own-reasons-not-placed",

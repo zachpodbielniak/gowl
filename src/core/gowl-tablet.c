@@ -69,6 +69,13 @@
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
+/* A timestamp for a release no device sent (CLOCK_MONOTONIC, ms). */
+static guint32
+tablet_now_msec(void)
+{
+	return (guint32)(g_get_monotonic_time() / 1000);
+}
+
 /*
  * The surface under the tool, and whether it speaks tablet-v2.
  *
@@ -149,7 +156,8 @@ tablet_tip_release(GowlTabletTool *tool, guint32 time_msec)
 	tool->tip_down = FALSE;
 }
 
-static void on_tool_destroy (struct wl_listener *listener, void *data);
+static void on_tool_destroy    (struct wl_listener *listener, void *data);
+static void on_tool_set_cursor (struct wl_listener *listener, void *data);
 
 /*
  * Find or create the per-tool state.  libinput reports a tool the
@@ -169,17 +177,25 @@ tablet_tool_get(GowlCompositor         *self,
 	tool = g_new0(GowlTabletTool, 1);
 	tool->compositor = self;
 	tool->wlr_tool = wlr_tool;
+	/* Our destroy listener goes on BEFORE wlr_tablet_tool_create()
+	 * adds wlroots' own: listeners run in the order they were added,
+	 * so on_tool_destroy() still has a live tool_v2 -- to end a stroke
+	 * through it and to take our set_cursor listener off its signal,
+	 * which would otherwise be unlinked from freed memory. */
+	tool->destroy.notify = on_tool_destroy;
+	wl_signal_add(&wlr_tool->events.destroy, &tool->destroy);
 	tool->tool_v2 = wlr_tablet_tool_create(self->tablet_manager,
 	                                        self->wlr_seat, wlr_tool);
 	if (tool->tool_v2 == NULL) {
 		g_warning("gowl_tablet: could not create tablet tool");
+		wl_list_remove(&tool->destroy.link);
 		g_free(tool);
 		return NULL;
 	}
 
 	wlr_tool->data = tool;
-	tool->destroy.notify = on_tool_destroy;
-	wl_signal_add(&wlr_tool->events.destroy, &tool->destroy);
+	tool->set_cursor.notify = on_tool_set_cursor;
+	wl_signal_add(&tool->tool_v2->events.set_cursor, &tool->set_cursor);
 	wl_list_insert(&self->tablet_tools, &tool->link);
 
 	g_debug("gowl_tablet: tool added (pressure=%s tilt=%s)",
@@ -241,6 +257,9 @@ on_tablet_axis(struct wl_listener *listener, void *data)
 	tool = tablet_tool_get(self, ev->tool);
 	if (tool == NULL)
 		return;
+	/* A pen in use is the user at the machine: idle, dpms, the
+	 * screenlock's auto-lock (gowl_compositor_note_input_activity). */
+	gowl_compositor_note_input_activity(self);
 
 	/* Through the same gate as every pointer: a client's lock or a
 	 * compositor confinement holds the pen's cursor too. */
@@ -327,6 +346,7 @@ on_tablet_proximity(struct wl_listener *listener, void *data)
 	tool = tablet_tool_get(self, ev->tool);
 	if (tool == NULL)
 		return;
+	gowl_compositor_note_input_activity(self);
 
 	if (ev->state == WLR_TABLET_TOOL_PROXIMITY_OUT) {
 		gint i;
@@ -366,6 +386,7 @@ on_tablet_tip(struct wl_listener *listener, void *data)
 	tool = tablet_tool_get(self, ev->tool);
 	if (tool == NULL)
 		return;
+	gowl_compositor_note_input_activity(self);
 
 	/* Up: the way it went down, whatever is under the pen now. */
 	if (ev->state != WLR_TABLET_TOOL_TIP_DOWN) {
@@ -418,6 +439,7 @@ on_tablet_button(struct wl_listener *listener, void *data)
 	tool = tablet_tool_get(self, ev->tool);
 	if (tool == NULL)
 		return;
+	gowl_compositor_note_input_activity(self);
 
 	slot = tablet_button_slot(ev->button);
 
@@ -464,18 +486,111 @@ on_tablet_button(struct wl_listener *listener, void *data)
 
 /* ── Lifetime ────────────────────────────────────────────────────── */
 
+/* Frees a tool's state; no events are sent. */
 static void
-on_tool_destroy(struct wl_listener *listener, void *data)
+tool_free(GowlTabletTool *tool)
 {
-	GowlTabletTool *tool = wl_container_of(listener, tool, destroy);
-
-	(void)data;
 	gowl_compositor_end_tool_grab(tool->compositor, tool, 0);
 	wl_list_remove(&tool->destroy.link);
+	wl_list_remove(&tool->set_cursor.link);
 	wl_list_remove(&tool->link);
 	if (tool->wlr_tool != NULL)
 		tool->wlr_tool->data = NULL;
 	g_free(tool);
+}
+
+/*
+ * The tool is going away -- in practice with its tablet: unplugged, a
+ * Bluetooth tablet gone to sleep, a USB reset.  No tip-up and no
+ * proximity-out come first, so nothing else would ever end a stroke in
+ * progress.  One sent as a MOUSE button was the bad case: the seat kept
+ * BTN_LEFT, every later left press from any device was dropped as a
+ * repeat, and the implicit grab pinned the pointer to the window the
+ * pen pressed in.  Every press is released here the way it went down,
+ * exactly as a proximity-out would; tool_v2 is still alive (see
+ * tablet_tool_get() for the listener order).
+ */
+static void
+on_tool_destroy(struct wl_listener *listener, void *data)
+{
+	GowlTabletTool *tool = wl_container_of(listener, tool, destroy);
+	gint i;
+
+	(void)data;
+	if (tool->tip_route != GOWL_TABLET_ROUTE_NONE)
+		tablet_tip_release(tool, tablet_now_msec());
+	for (i = 0; i < GOWL_TABLET_BARREL_BUTTONS; i++)
+		tablet_button_release(tool, barrel_buttons[i],
+		                      tablet_now_msec());
+	tool_free(tool);
+}
+
+/*
+ * tablet-v2 tool.set_cursor: the cursor a tablet-aware client wants
+ * for the pen over it.  Nothing listened, so a pen over a GTK4 or
+ * Krita canvas showed whatever the mouse had last left there -- often
+ * an I-beam, or nothing at all when a client had hidden it.  Same
+ * rules as the pointer's: only the client the pen is over, and never
+ * while a move or resize owns the cursor image.
+ */
+static void
+on_tool_set_cursor(struct wl_listener *listener, void *data)
+{
+	GowlTabletTool *tool = wl_container_of(listener, tool, set_cursor);
+	struct wlr_tablet_v2_event_cursor *ev = data;
+	GowlCompositor *self = tool->compositor;
+
+	if (ev == NULL || ev->seat_client == NULL || self->wlr_cursor == NULL)
+		return;
+	if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)
+		return;
+	if (!gowl_tablet_tool_owns_cursor(tool->tool_v2,
+	                                  ev->seat_client->client))
+		return;
+	wlr_cursor_set_surface(self->wlr_cursor, ev->surface,
+	                       ev->hotspot_x, ev->hotspot_y);
+}
+
+gboolean
+gowl_tablet_tool_owns_cursor(
+	struct wlr_tablet_v2_tablet_tool *tool_v2,
+	struct wl_client                 *client
+){
+	if (tool_v2 == NULL || client == NULL
+	    || tool_v2->focused_surface == NULL
+	    || tool_v2->focused_surface->resource == NULL)
+		return FALSE;
+	return wl_resource_get_client(tool_v2->focused_surface->resource)
+	       == client;
+}
+
+void
+gowl_tablet_end_strokes(GowlCompositor *self, guint32 time_msec)
+{
+	GowlTabletTool *tool;
+
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	if (self->tablet_tools.next == NULL)   /* never initialised */
+		return;
+	if (time_msec == 0)
+		time_msec = tablet_now_msec();
+	wl_list_for_each(tool, &self->tablet_tools, link) {
+		gint i;
+
+		if (tool->tip_route != GOWL_TABLET_ROUTE_NONE)
+			tablet_tip_release(tool, time_msec);
+		for (i = 0; i < GOWL_TABLET_BARREL_BUTTONS; i++)
+			tablet_button_release(tool, barrel_buttons[i],
+			                      time_msec);
+		/* Out of the window it was over, so the next motion is
+		 * routed afresh -- to the lock surface, the only thing the
+		 * hit test finds while locked. */
+		if (tool->tool_v2 != NULL)
+			wlr_tablet_v2_tablet_tool_notify_proximity_out(
+				tool->tool_v2);
+	}
 }
 
 /**
@@ -602,6 +717,11 @@ gowl_tablet_new_device(GowlCompositor *self, struct wlr_input_device *device)
 		wl_signal_add(&device->events.destroy, &tablet->destroy);
 
 		wl_list_insert(&self->tablets, &tablet->link);
+		/* The `input:' section reaches tablets as it does mice and
+		 * keyboards (class `tablet', or the device's name): a
+		 * left-handed pen user's `left-handed'/`rotation', or
+		 * `enabled: false', did nothing before. */
+		gowl_input_config_track_device(self, device);
 
 		g_message("gowl: tablet '%s' attached (%.0fx%.0f mm)",
 		          device->name ? device->name : "(unnamed)",
@@ -627,6 +747,7 @@ gowl_tablet_new_device(GowlCompositor *self, struct wlr_input_device *device)
 		pad->destroy.notify = on_pad_destroy;
 		wl_signal_add(&device->events.destroy, &pad->destroy);
 		wl_list_insert(&self->tablet_pads, &pad->link);
+		gowl_input_config_track_device(self, device);
 
 		g_debug("gowl_tablet: pad '%s' attached",
 		        device->name ? device->name : "(unnamed)");
@@ -651,7 +772,7 @@ gowl_tablet_finish(GowlCompositor *self)
 	wl_list_for_each_safe(tablet, tablet_tmp, &self->tablets, link)
 		on_tablet_destroy(&tablet->destroy, NULL);
 	wl_list_for_each_safe(tool, tool_tmp, &self->tablet_tools, link)
-		on_tool_destroy(&tool->destroy, NULL);
+		tool_free(tool);
 	wl_list_for_each_safe(pad, pad_tmp, &self->tablet_pads, link)
 		on_pad_destroy(&pad->destroy, NULL);
 }

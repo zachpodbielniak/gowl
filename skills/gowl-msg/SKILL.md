@@ -27,7 +27,7 @@ gowl listens on a Unix socket that any program can use to control it: list windo
 
 ## Instructions
 
-1. **Find the socket and check it answers.** Use `$GOWL_SOCKET` when set; otherwise `$XDG_RUNTIME_DIR/gowl.sock`.
+1. **Find the socket and check it answers.** Use `$GOWL_SOCKET` when set; otherwise `$XDG_RUNTIME_DIR/gowl.sock`. A gowl nested inside another session listens on `$XDG_RUNTIME_DIR/gowl-<WAYLAND_DISPLAY>.sock` and exports that as `GOWL_SOCKET` to its children; from outside it, name that path.
    ```bash
    gowl-msg -c rpc.ping            # "pong"; exit 3 means nothing answered
    ```

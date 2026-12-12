@@ -1019,7 +1019,9 @@ leaves_finish(GowlSceneEffect *effect, GowlCompositor *self)
 	 * was away.  Forget where it was rather than hand the next advance a
 	 * gap of however long the GPU reset took. */
 	mod->last_tick_us = 0;
-	g_weak_ref_set(&mod->compositor, NULL);
+	/* The compositor weak ref is KEPT: this runs on a GPU reset too,
+	 * after which a cleared ref sent deactivate down its branch that
+	 * skips the per-window cleanup.  See modules/blur's finish. */
 }
 
 static void

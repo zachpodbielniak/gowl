@@ -56,6 +56,10 @@
 #include "boxed/gowl-input-barrier.h"
 #include "boxed/gowl-input-zone.h"
 #include "interfaces/gowl-mouse-handler.h"
+#include "interfaces/gowl-lock-handler.h"
+#include "core/gowl-cursor.h"
+#include <wlr/interfaces/wlr_pointer.h>
+#include <wlr/types/wlr_tablet_v2.h>
 #include "module/gowl-module-manager.h"
 
 /* ── A module that watches the pointer ───────────────────────────── */
@@ -1520,6 +1524,434 @@ test_pen_moves_a_tablet_window(void)
 	rig_down(&r);
 }
 
+/* ── Hunt 3: pointer ─────────────────────────────────────────────── */
+
+/*
+ * A lock module that only counts the activity it is told about: what
+ * the screenlock module re-arms its auto-lock timer on.  Registered by
+ * the one case that needs it, after the rig is up, so no other case
+ * runs with a lock handler.
+ */
+#define TEST_TYPE_LOCK_ACT (test_lock_act_get_type())
+G_DECLARE_FINAL_TYPE(TestLockAct, test_lock_act, TEST, LOCK_ACT, GowlModule)
+
+struct _TestLockAct {
+	GowlModule parent_instance;
+	gint       activity;
+};
+
+static void test_lock_act_iface_init(GowlLockHandlerInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE(TestLockAct, test_lock_act, GOWL_TYPE_MODULE,
+	G_IMPLEMENT_INTERFACE(GOWL_TYPE_LOCK_HANDLER, test_lock_act_iface_init))
+
+static void
+lock_act_on_activity(GowlLockHandler *h)
+{
+	TEST_LOCK_ACT(h)->activity++;
+}
+
+static void
+test_lock_act_iface_init(GowlLockHandlerInterface *iface)
+{
+	iface->on_activity = lock_act_on_activity;
+}
+
+static gboolean
+test_lock_act_activate(GowlModule *mod)
+{
+	(void)mod;
+	return TRUE;
+}
+
+static const gchar *
+test_lock_act_get_name(GowlModule *mod)
+{
+	(void)mod;
+	return "test-lock-act";
+}
+
+static void
+test_lock_act_class_init(TestLockActClass *klass)
+{
+	GowlModuleClass *mod_class = GOWL_MODULE_CLASS(klass);
+
+	mod_class->activate = test_lock_act_activate;
+	mod_class->get_name = test_lock_act_get_name;
+}
+
+static void
+test_lock_act_init(TestLockAct *self)
+{
+	(void)self;
+}
+
+/*
+ * Moving the mouse is activity.  Only keys, buttons and the wheel used
+ * to be: a mouse move did not wake outputs dpms had switched off,
+ * ext-idle-notify clients saw a seat in use as idle, and the screenlock
+ * module's auto-lock -- re-armed from the key path alone -- locked the
+ * session on someone reading and scrolling.  A pen is activity too.
+ */
+static void
+test_motion_is_activity(void)
+{
+	Rig r;
+	Pen pen;
+	TestLockAct *lock;
+
+	RIG_OR_SKIP(&r, FALSE);
+	g_assert_true(gowl_module_manager_register(r.modules,
+	                                           TEST_TYPE_LOCK_ACT, NULL));
+	gowl_module_manager_activate_all(r.modules);
+	lock = TEST_LOCK_ACT(gowl_module_manager_find_module(r.modules,
+	                                                     "test-lock-act"));
+	g_assert_nonnull(lock);
+	g_assert_nonnull(r.compositor->idle_mgr);
+
+	/* The seat has gone idle; the mouse moves (the real motion path:
+	 * a remapped stick ends where a mouse's motion does). */
+	r.compositor->idle_mgr->state = 1;
+	gowl_compositor_remap_handle_motion(r.compositor, 5, 5, 1);
+	pump(&r, 20);
+	g_assert_cmpint(r.compositor->idle_mgr->state, ==, 0);
+	g_assert_cmpint(lock->activity, >, 0);
+
+	/* A program's injected input is not someone at the machine: an
+	 * agent driving the desktop must not keep it from locking, nor
+	 * wake it -- moves, clicks or keys. */
+	r.compositor->idle_mgr->state = 1;
+	lock->activity = 0;
+	gowl_compositor_inject_pointer_warp(r.compositor, 220, 220);
+	gowl_compositor_inject_pointer_motion_absolute(r.compositor, 0.3, 0.3);
+	gowl_compositor_inject_button(r.compositor, BTN_RIGHT, TRUE);
+	gowl_compositor_inject_button(r.compositor, BTN_RIGHT, FALSE);
+	gowl_compositor_inject_key(r.compositor, KEY_LEFTSHIFT, TRUE);
+	gowl_compositor_inject_key(r.compositor, KEY_LEFTSHIFT, FALSE);
+	pump(&r, 20);
+	g_assert_cmpint(r.compositor->idle_mgr->state, ==, 1);
+	g_assert_cmpint(lock->activity, ==, 0);
+	g_assert_cmpuint(r.compositor->inject_depth, ==, 0);
+
+	/* The RemoteDesktop/KVM ingress is a person, and says so. */
+	gowl_compositor_note_remote_presence(r.compositor);
+	g_assert_cmpint(r.compositor->idle_mgr->state, ==, 0);
+	g_assert_cmpint(lock->activity, >, 0);
+
+	/* And a pen. */
+	pen_up(&r, &pen);
+	r.compositor->idle_mgr->state = 1;
+	lock->activity = 0;
+	pen_move(&r, &pen, 230, 230);
+	g_assert_cmpint(r.compositor->idle_mgr->state, ==, 0);
+	g_assert_cmpint(lock->activity, >, 0);
+
+	/* While locked the auto-lock is not re-armed (it has fired). */
+	gowl_compositor_set_locked(r.compositor, TRUE);
+	pump(&r, 20);
+	lock->activity = 0;
+	gowl_compositor_remap_handle_motion(r.compositor, 5, 5, 1);
+	pump(&r, 20);
+	g_assert_cmpint(lock->activity, ==, 0);
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	pump(&r, 20);
+
+	pen_down(&r, &pen);
+	rig_down(&r);
+}
+
+/*
+ * The pen goes away -- tablet unplugged -- with its tip down on A, where
+ * it is a mouse.  No tip-up or proximity-out ever comes, and the seat
+ * held BTN_LEFT for good: every later left press from any device was
+ * dropped as a repeat.  Now A gets its release and the seat holds
+ * nothing.
+ */
+static void
+test_pen_unplugged_mid_stroke(void)
+{
+	Rig r;
+	Pen pen;
+
+	RIG_OR_SKIP(&r, FALSE);
+	pen_up(&r, &pen);
+
+	pen_move(&r, &pen, 200, 200);
+	pen_tip(&r, &pen, TRUE);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 1);
+
+	pen_down(&r, &pen);
+	pump(&r, 30);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 1);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+	g_assert_cmpuint(r.compositor->held_count, ==, 0);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+
+	/* A click still clicks. */
+	gowl_compositor_inject_pointer_warp(r.compositor, 210, 210);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	pump(&r, 30);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 2);
+
+	rig_down(&r);
+}
+
+/* The same for a mouse unplugged with a button down. */
+static const struct wlr_pointer_impl fake_mouse_impl = {
+	.name = "test-mouse-device",
+};
+
+static void
+test_mouse_unplugged_mid_press(void)
+{
+	Rig r;
+	struct wlr_pointer mouse;
+
+	RIG_OR_SKIP(&r, FALSE);
+	memset(&mouse, 0, sizeof mouse);
+	wlr_pointer_init(&mouse, &fake_mouse_impl, "test-mouse-device");
+	gowl_input_config_track_device(r.compositor, &mouse.base);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 20);
+	/* What on_cursor_button does with a real press. */
+	gowl_input_config_note_button(r.compositor, &mouse.base, BTN_LEFT,
+	                              TRUE);
+	gowl_compositor_handle_pointer_button(r.compositor, BTN_LEFT,
+		WL_POINTER_BUTTON_STATE_PRESSED, 1);
+	pump(&r, 30);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.presses), ==, 1);
+	g_assert_cmpint(r.compositor->cursor_mode, ==,
+	                GOWL_CURSOR_MODE_PRESSED);
+
+	wlr_pointer_finish(&mouse);
+	pump(&r, 30);
+	g_assert_cmpint(client_count(&r.ca, &r.ca.releases), ==, 1);
+	g_assert_cmpuint(r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+
+	rig_down(&r);
+}
+
+/*
+ * A pen stroke on B (ink) when the lock comes up.  The implicit tool
+ * grab kept every pen motion going to B behind the lock until the pen
+ * was lifted; now the stroke ends and the tool leaves B at once, and
+ * moving over B again does not reach it.
+ */
+static void
+test_lock_ends_a_pen_stroke(void)
+{
+	Rig r;
+	Pen pen;
+	GowlTabletTool *tool;
+
+	RIG_OR_SKIP(&r, FALSE);
+	pen_up(&r, &pen);
+
+	pen_move(&r, &pen, 700, 200);
+	pen_tip(&r, &pen, TRUE);
+	g_assert_cmpint(client_count(&r.cb, &r.cb.tool_downs), ==, 1);
+	tool = (GowlTabletTool *)pen.tool.data;
+	g_assert_nonnull(tool);
+	g_assert_true(tool->tool_v2->is_down);
+
+	gowl_compositor_set_locked(r.compositor, TRUE);
+	pump(&r, 30);
+	g_assert_false(tool->tool_v2->is_down);
+	g_assert_null(tool->tool_v2->focused_surface);
+	g_assert_cmpint(tool->tip_route, ==, GOWL_TABLET_ROUTE_NONE);
+
+	pen_move(&r, &pen, 720, 220);
+	g_assert_null(tool->tool_v2->focused_surface);
+
+	pen_tip(&r, &pen, FALSE);
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	pump(&r, 20);
+	pen_down(&r, &pen);
+	rig_down(&r);
+}
+
+/*
+ * A window that goes fullscreen, or is embedded, in the middle of a
+ * move lets go of it: the grab went on dragging a fullscreen window off
+ * its output until the button came up.
+ */
+static void
+test_fullscreen_or_embed_ends_a_move(void)
+{
+	Rig r;
+
+	RIG_OR_SKIP(&r, FALSE);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 30);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, r.a));
+	gowl_compositor_set_client_fullscreen(r.compositor, r.a, TRUE);
+	pump(&r, 30);
+	g_assert_cmpint(r.compositor->cursor_mode, !=, GOWL_CURSOR_MODE_MOVE);
+	g_assert_null(r.compositor->grabbed_client);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	gowl_compositor_set_client_fullscreen(r.compositor, r.a, FALSE);
+	pump(&r, 30);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 700, 200);
+	pump(&r, 30);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, TRUE);
+	pump(&r, 30);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, r.b));
+	gowl_client_set_embedded(r.b, TRUE);
+	g_assert_cmpint(r.compositor->cursor_mode, !=, GOWL_CURSOR_MODE_MOVE);
+	g_assert_null(r.compositor->grabbed_client);
+	gowl_compositor_inject_button(r.compositor, BTN_LEFT, FALSE);
+	gowl_client_set_embedded(r.b, FALSE);
+	pump(&r, 30);
+
+	rig_down(&r);
+}
+
+static void
+on_cursor_motion_count(GowlCursor *cursor, gdouble x, gdouble y,
+                       gpointer data)
+{
+	(void)cursor;
+	(void)x;
+	(void)y;
+	(*(gint *)data)++;
+}
+
+static void
+on_cursor_button_count(GowlCursor *cursor, guint button, guint state,
+                       gpointer data)
+{
+	(void)cursor;
+	(void)button;
+	(void)state;
+	(*(gint *)data)++;
+}
+
+/*
+ * GowlCursor was a dead object: nothing emitted its signals, its mode
+ * read 0 in the middle of a drag, and setting it changed nothing.  Its
+ * signals are the person's pointer: not a program's injected input, and
+ * nothing at all while locked.  set_mode(NORMAL) may come from any
+ * thread, so it is a request the next pointer event acts on.
+ */
+static void
+test_cursor_object_is_live(void)
+{
+	Rig r;
+	GowlCursor *cursor;
+	gint motions = 0;
+	gint buttons = 0;
+	gint mode = -1;
+
+	RIG_OR_SKIP(&r, FALSE);
+	cursor = gowl_compositor_get_cursor(r.compositor);
+	g_assert_nonnull(cursor);
+	g_signal_connect(cursor, "motion",
+	                 G_CALLBACK(on_cursor_motion_count), &motions);
+	g_signal_connect(cursor, "button",
+	                 G_CALLBACK(on_cursor_button_count), &buttons);
+
+	/* Injected: silent. */
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	gowl_compositor_inject_button(r.compositor, BTN_RIGHT, TRUE);
+	gowl_compositor_inject_button(r.compositor, BTN_RIGHT, FALSE);
+	pump(&r, 20);
+	g_assert_cmpint(motions, ==, 0);
+	g_assert_cmpint(buttons, ==, 0);
+
+	/* The person's: heard. */
+	gowl_compositor_remap_handle_motion(r.compositor, 3, 3, 1);
+	pump(&r, 20);
+	g_assert_cmpint(motions, >, 0);
+	gowl_compositor_handle_pointer_button(r.compositor, BTN_LEFT,
+		WL_POINTER_BUTTON_STATE_PRESSED, 1);
+	pump(&r, 20);
+	g_assert_cmpint(buttons, ==, 1);
+	g_assert_true(gowl_compositor_begin_move(r.compositor, r.a));
+	g_assert_cmpint(gowl_cursor_get_mode(cursor), ==,
+	                GOWL_CURSOR_MODE_MOVE);
+	g_object_get(cursor, "mode", &mode, NULL);
+	g_assert_cmpint(mode, ==, GOWL_CURSOR_MODE_MOVE);
+
+	/* Normal is the one mode that can be set: it ends the move -- at
+	 * once as far as the getter goes, and for the compositor at the
+	 * next pointer event, before that event moves the window. */
+	gowl_cursor_set_mode(cursor, GOWL_CURSOR_MODE_NORMAL);
+	g_assert_cmpint(gowl_cursor_get_mode(cursor), ==,
+	                GOWL_CURSOR_MODE_NORMAL);
+	gowl_compositor_remap_handle_motion(r.compositor, 4, 4, 2);
+	g_assert_cmpint(r.compositor->cursor_mode, ==, GOWL_CURSOR_MODE_NORMAL);
+	g_assert_null(r.compositor->grabbed_client);
+	g_assert_cmpint(g_atomic_int_get(
+		&r.compositor->cursor_abandon_request), ==, 0);
+
+	gowl_compositor_handle_pointer_button(r.compositor, BTN_LEFT,
+		WL_POINTER_BUTTON_STATE_RELEASED, 3);
+	pump(&r, 20);
+	g_assert_cmpint(buttons, ==, 2);
+
+	/* Locked: nothing, real or not. */
+	gowl_compositor_set_locked(r.compositor, TRUE);
+	pump(&r, 20);
+	motions = 0;
+	buttons = 0;
+	gowl_compositor_remap_handle_motion(r.compositor, 6, 6, 4);
+	gowl_compositor_handle_pointer_button(r.compositor, BTN_LEFT,
+		WL_POINTER_BUTTON_STATE_PRESSED, 5);
+	gowl_compositor_handle_pointer_button(r.compositor, BTN_LEFT,
+		WL_POINTER_BUTTON_STATE_RELEASED, 6);
+	pump(&r, 20);
+	g_assert_cmpint(motions, ==, 0);
+	g_assert_cmpint(buttons, ==, 0);
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	pump(&r, 20);
+
+	g_signal_handlers_disconnect_by_data(cursor, &motions);
+	g_signal_handlers_disconnect_by_data(cursor, &buttons);
+
+	/* A reference kept past the compositor -- (gowl-cursor) in cmacs
+	 * does this -- reads and writes nothing that went with it. */
+	g_object_ref(cursor);
+	rig_down(&r);
+	g_assert_null(cursor->compositor);
+	g_assert_null(cursor->wlr_cursor);
+	g_assert_null(cursor->xcursor_manager);
+	g_assert_cmpint(gowl_cursor_get_mode(cursor), ==,
+	                GOWL_CURSOR_MODE_NORMAL);
+	gowl_cursor_set_mode(cursor, GOWL_CURSOR_MODE_NORMAL);
+	g_object_unref(cursor);
+}
+
+/*
+ * A tablet is an input device like any other: the `input:' section
+ * reaches it, which needs the device tracked.
+ */
+static void
+test_tablet_is_tracked_by_input_config(void)
+{
+	Rig r;
+	Pen pen;
+	guint before;
+
+	RIG_OR_SKIP(&r, FALSE);
+	before = g_list_length(r.compositor->input_devices);
+	pen_up(&r, &pen);
+	g_assert_cmpuint(g_list_length(r.compositor->input_devices), ==,
+	                 before + 1);
+	pen_down(&r, &pen);
+	g_assert_cmpuint(g_list_length(r.compositor->input_devices), ==,
+	                 before);
+	rig_down(&r);
+}
+
 /* Waits for @kind to own the clipboard (or primary). */
 static GowlSelectionOwnerKind
 await_owner(Rig *r, gboolean primary, GowlSelectionOwnerKind kind,
@@ -1642,6 +2074,20 @@ main(int argc, char *argv[])
 	                test_selection_owners);
 	g_test_add_func("/pointer-grab/pen-ink-stays-ink",
 	                test_pen_ink_stays_ink);
+	g_test_add_func("/pointer-grab/motion-is-activity",
+	                test_motion_is_activity);
+	g_test_add_func("/pointer-grab/pen-unplugged-mid-stroke",
+	                test_pen_unplugged_mid_stroke);
+	g_test_add_func("/pointer-grab/mouse-unplugged-mid-press",
+	                test_mouse_unplugged_mid_press);
+	g_test_add_func("/pointer-grab/lock-ends-a-pen-stroke",
+	                test_lock_ends_a_pen_stroke);
+	g_test_add_func("/pointer-grab/fullscreen-or-embed-ends-a-move",
+	                test_fullscreen_or_embed_ends_a_move);
+	g_test_add_func("/pointer-grab/cursor-object-is-live",
+	                test_cursor_object_is_live);
+	g_test_add_func("/pointer-grab/tablet-tracked-by-input-config",
+	                test_tablet_is_tracked_by_input_config);
 
 	return g_test_run();
 }

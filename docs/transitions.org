@@ -92,6 +92,8 @@ Every transition watches every tag switch on its own, and only one may animate i
 - =tag-transition= *selects* one.
 - For each switch, every module asks =gowl_compositor_tag_transition_is(compositor, output, "slide")=; only the one named runs. The answer comes from =gowl_compositor_tag_transition_pick()=, which is decided *once per output per tag set*: for =random= that is what makes every module hear the same name about the same switch, and the next switch a new draw.
 
+- An effect that animates a switch *itself* claims it first: =gowl_compositor_tag_transition_claim(compositor, output, tags)= before =gowl_compositor_view_tags()=, and no transition runs for that switch. The overview does, so picking a tile is its zoom and nothing else --- before, the selected transition ran after the zoom had landed, between two pictures of the overview grid. The claim lasts until the output's next different tag set, and a registry change does not undo it.
+
 The registry lives in the compositor rather than in a "host" module because modules are separate shared objects and cannot call each other.
 
 The tour order is written out in =canonical_order[]= rather than taken from registration order, which is whatever order the modules loaded in and would make Super+: a different tour on every machine. A third-party transition not in the list follows it, in registration order.

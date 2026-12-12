@@ -334,12 +334,35 @@ test_reverse_is_idempotent(void)
 	                  <, 1e-9);
 }
 
+/*
+ * A swipe never turns towards a tag that does not exist.  With
+ * `tag-count: 5' the cube used to accept a swipe forward from tag 5 --
+ * only its own nine faces bounded it -- turn to a sixth face, have the
+ * view refused, and spin straight back.
+ */
+static void
+test_swipe_target_stays_within_tag_count(void)
+{
+	guint32 five = (1u << 5) - 1;
+	guint32 nine = (1u << 9) - 1;
+
+	g_assert_cmpint(gowl_cube_swipe_target(4, 1, five), ==, -1);
+	g_assert_cmpint(gowl_cube_swipe_target(3, 1, five), ==, 4);
+	g_assert_cmpint(gowl_cube_swipe_target(4, -1, five), ==, 3);
+	g_assert_cmpint(gowl_cube_swipe_target(0, -1, five), ==, -1);
+	g_assert_cmpint(gowl_cube_swipe_target(4, 1, nine), ==, 5);
+	g_assert_cmpint(gowl_cube_swipe_target(8, 1, nine), ==, -1);
+	g_assert_cmpint(gowl_cube_swipe_target(-1, 1, nine), ==, -1);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/cube/tag-index", test_tag_index);
+	g_test_add_func("/cube/swipe-target",
+	                test_swipe_target_stays_within_tag_count);
 	g_test_add_func("/cube/itinerary", test_step_count_and_itinerary);
 	g_test_add_func("/cube/no-wraparound", test_no_wraparound);
 	g_test_add_func("/cube/refusals", test_refusals);

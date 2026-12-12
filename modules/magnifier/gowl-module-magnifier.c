@@ -251,6 +251,53 @@ magnifier_clamp_centre(GowlMagnifierState *state, gdouble zoom)
 	                         (gdouble)state->monitor->m.height - half_h);
 }
 
+/*
+ * Centre the view so that the output point under the pointer shows the
+ * very thing that is there, whatever the zoom.
+ *
+ * Screen point p shows layout point cx + (p - W/2) / zoom.  Input is not
+ * transformed -- a click lands on what is really at p -- so p must show
+ * p: cx = p - (p - W/2) / zoom.  The view used to be centred ON the
+ * pointer (cx = p), which showed p + (p - W/2) / zoom under it: at 2x on
+ * a 1920-pixel output, a pointer at x=1150 sat over content from about
+ * x=1245, and a click hit something 95 pixels away from what it was on.
+ * This mapping is also what zooming towards the pointer means (the point
+ * under it stays put), and it can never pan past an edge: p=0 gives the
+ * leftmost view, p=W the rightmost.
+ *
+ * gowl_module_magnifier_track_point() is that mapping as numbers, the
+ * centre for a pointer at (@px, @py) on a @width x @height output at
+ * @zoom; exported for tests/test-magnifier-mapping.c.
+ */
+G_MODULE_EXPORT void gowl_module_magnifier_track_point(gdouble  width,
+                                                       gdouble  height,
+                                                       gdouble  zoom,
+                                                       gdouble  px,
+                                                       gdouble  py,
+                                                       gdouble *cx,
+                                                       gdouble *cy);
+G_MODULE_EXPORT void
+gowl_module_magnifier_track_point(gdouble width, gdouble height, gdouble zoom,
+                                   gdouble px, gdouble py,
+                                   gdouble *cx, gdouble *cy)
+{
+	gdouble z = MAX(1.0, zoom);
+
+	*cx = px - (px - width * 0.5) / z;
+	*cy = py - (py - height * 0.5) / z;
+}
+
+static void
+magnifier_track_pointer(GowlMagnifierState *state, gdouble px, gdouble py,
+                         gdouble zoom)
+{
+	gowl_module_magnifier_track_point((gdouble)state->monitor->m.width,
+	                                  (gdouble)state->monitor->m.height,
+	                                  zoom, px, py,
+	                                  &state->target_cx, &state->target_cy);
+	magnifier_clamp_centre(state, zoom);
+}
+
 static gboolean
 magnifier_zoom_by(GowlModuleMagnifier *mod, GowlCompositor *self,
                    gdouble factor, gboolean absolute)
@@ -274,11 +321,13 @@ magnifier_zoom_by(GowlModuleMagnifier *mod, GowlCompositor *self,
 	 * pointing at sliding off the edge as they zoom in, which is the
 	 * difference between a magnifier and a nuisance.
 	 */
-	if (self->wlr_cursor != NULL) {
-		state->target_cx = self->wlr_cursor->x - (gdouble)state->monitor->m.x;
-		state->target_cy = self->wlr_cursor->y - (gdouble)state->monitor->m.y;
-	}
-	magnifier_clamp_centre(state, state->target_zoom);
+	if (self->wlr_cursor != NULL)
+		magnifier_track_pointer(state,
+			self->wlr_cursor->x - (gdouble)state->monitor->m.x,
+			self->wlr_cursor->y - (gdouble)state->monitor->m.y,
+			state->target_zoom);
+	else
+		magnifier_clamp_centre(state, state->target_zoom);
 
 	if (state->monitor->wlr_output != NULL)
 		wlr_output_schedule_frame(state->monitor->wlr_output);
@@ -346,9 +395,9 @@ magnifier_handle_motion(GowlMouseHandler *handler, gdouble x, gdouble y)
 	if (state == NULL)
 		return FALSE;
 
-	state->target_cx = x - (gdouble)state->monitor->m.x;
-	state->target_cy = y - (gdouble)state->monitor->m.y;
-	magnifier_clamp_centre(state, state->target_zoom);
+	magnifier_track_pointer(state, x - (gdouble)state->monitor->m.x,
+	                        y - (gdouble)state->monitor->m.y,
+	                        state->target_zoom);
 
 	if (state->monitor->wlr_output != NULL)
 		wlr_output_schedule_frame(state->monitor->wlr_output);
@@ -456,7 +505,8 @@ magnifier_draw(GowlModuleMagnifier *mod, GowlCompositor *self,
 		return FALSE;
 
 	/*
-	 * The visible window is 1/zoom of the output, centred on the pointer.
+	 * The visible window is 1/zoom of the output, around the centre
+	 * magnifier_track_pointer() chose.
 	 * Expressed in texture coordinates because that is all a magnifier
 	 * is: the same quad, sampling a smaller part of the same picture.
 	 */

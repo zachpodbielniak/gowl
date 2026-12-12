@@ -237,7 +237,10 @@ struct _Job {
 	gboolean            injecting;    /* steps queued */
 	gboolean            finished;
 	gboolean            have_saved;
-	gchar              *saved_clipboard;
+	/* The person's clipboard, every form of it and whether it was
+	   transient: a text-only save lost a copied image or file outright,
+	   and put a password manager's copy back as an ordinary one */
+	GowlSeatClipboardSnapshot *saved_clipboard;
 	gint64              started_us;
 	struct wl_event_source *timeout;
 	struct wl_event_source *pending_timer; /* the "still waiting" toast */
@@ -1869,9 +1872,19 @@ typedef void (*ReadDone) (GowlModuleGabbrev *self,
                           gboolean           resume,
                           gpointer           data);
 
+/* A snapshot read's @done: as #ReadDone, with the snapshot (or %NULL) */
+typedef void (*SnapshotDone) (GowlModuleGabbrev         *self,
+                              Job                       *job,
+                              GowlSeatClipboardSnapshot *snap,
+                              gboolean                   cancelled,
+                              gboolean                   resume);
+
 typedef struct {
 	GowlModuleGabbrev     *self;
 	GowlSeatClipboardRead *handle;
+	/* or, for a whole-clipboard save, these two instead */
+	GowlSeatClipboardSnapshotRead *snap_handle;
+	SnapshotDone           snap_done;
 	Job                   *job;      /* a reference, or NULL */
 	ReadDone               done;
 	gpointer               data;
@@ -1952,8 +1965,13 @@ cancel_reads(
 		if (job != NULL && pr->job != job)
 			continue;
 		g_ptr_array_remove_index(self->reads, i);
-		gowl_seat_clipboard_read_cancel(pr->handle);
-		pr->done(self, pr->job, NULL, TRUE, resume, pr->data);
+		if (pr->snap_handle != NULL) {
+			gowl_seat_clipboard_snapshot_read_cancel(pr->snap_handle);
+			pr->snap_done(self, pr->job, NULL, TRUE, resume);
+		} else {
+			gowl_seat_clipboard_read_cancel(pr->handle);
+			pr->done(self, pr->job, NULL, TRUE, resume, pr->data);
+		}
 		job_unref(pr->job);
 		g_free(pr);
 	}
@@ -1968,23 +1986,73 @@ saved_on_loop(
 	resume_steps(self);
 }
 
+static void
+on_pending_snapshot(
+	GowlSeatClipboardSnapshot *snap,
+	gpointer                   data
+){
+	PendingRead *pr = data;
+
+	g_ptr_array_remove(pr->self->reads, pr);
+	pr->snap_done(pr->self, pr->job, snap, FALSE, TRUE);
+	job_unref(pr->job);
+	g_free(pr);
+}
+
+/*
+ * start_snapshot:
+ *
+ * start_read() for every form of the clipboard (see
+ * gowl_seat_snapshot_clipboard_start()).
+ *
+ * Returns: %FALSE when there is no clipboard; @done is then not called
+ */
+static gboolean
+start_snapshot(
+	GowlModuleGabbrev *self,
+	GowlSeat          *seat,
+	Job               *job,
+	SnapshotDone       done
+){
+	struct wl_event_loop *loop;
+	PendingRead *pr;
+
+	if (seat == NULL || self->compositor == NULL)
+		return FALSE;
+	loop = gowl_compositor_get_event_loop(self->compositor);
+	if (loop == NULL)
+		return FALSE;
+	pr = g_new0(PendingRead, 1);
+	pr->self = self;
+	pr->job = job != NULL ? job_ref(job) : NULL;
+	pr->snap_done = done;
+	pr->snap_handle = gowl_seat_snapshot_clipboard_start(seat, loop, 0, 0,
+		on_pending_snapshot, pr);
+	if (pr->snap_handle == NULL) {
+		job_unref(pr->job);
+		g_free(pr);
+		return FALSE;
+	}
+	g_ptr_array_add(self->reads, pr);
+	return TRUE;
+}
+
 /* The user's clipboard, kept to be put back after the paste.  A read
-   cancelled kept nothing, so nothing is put back. */
+   cancelled kept nothing, so nothing is put back; nor does a clipboard
+   none of whose forms could be read (the seat says so in the log). */
 static void
 on_clipboard_saved(
-	GowlModuleGabbrev *self,
-	Job               *job,
-	gchar             *text,
-	gboolean           cancelled,
-	gboolean           resume,
-	gpointer           data
+	GowlModuleGabbrev         *self,
+	Job                       *job,
+	GowlSeatClipboardSnapshot *snap,
+	gboolean                   cancelled,
+	gboolean                   resume
 ){
-	(void)data;
 	if (!cancelled) {
-		job->saved_clipboard = text;
+		job->saved_clipboard = snap;
 		job->have_saved = TRUE;
 	} else {
-		g_free(text);
+		gowl_seat_clipboard_snapshot_free(snap);
 	}
 	/* Back on the loop through the post queue, never re-entering the
 	   player from inside a read callback */
@@ -2152,8 +2220,7 @@ play_one(
 
 		if (job == NULL || job->have_saved || seat == NULL)
 			return TRUE;
-		if (!start_read(self, seat, FALSE, job, on_clipboard_saved,
-		                NULL)) {
+		if (!start_snapshot(self, seat, job, on_clipboard_saved)) {
 			/* Nothing on the clipboard: nothing to put back */
 			job->have_saved = TRUE;
 			return TRUE;
@@ -2163,14 +2230,14 @@ play_one(
 	case STEP_RESTORE_CLIPBOARD: {
 		GowlSeat *seat = seat_of(self);
 
-		/* The user's own clipboard, back: it is in the history already,
-		   so putting it back must not add it a second time */
-		if (job != NULL && job->saved_clipboard != NULL && seat != NULL) {
-			if (self->clipboard_history)
-				gowl_seat_set_clipboard(seat, job->saved_clipboard);
-			else
-				gowl_seat_set_clipboard_transient(seat, job->saved_clipboard);
-		}
+		/* The user's own clipboard, back, every form of it.  Marked as
+		   the expansion was (clipboard-history), and transient
+		   regardless when it was transient to begin with: a password
+		   manager's copy must not come back as one the history and
+		   cmacs's kill ring keep */
+		if (job != NULL && job->saved_clipboard != NULL && seat != NULL)
+			gowl_seat_set_clipboard_snapshot(seat, job->saved_clipboard,
+			                                 !self->clipboard_history);
 		return TRUE;
 	}
 	case STEP_COMMIT: {
@@ -2293,7 +2360,7 @@ job_unref(Job *job)
 	if (job->fields != NULL)
 		g_hash_table_unref(job->fields);
 	gabbrev_options_clear(&job->opts);
-	g_free(job->saved_clipboard);
+	gowl_seat_clipboard_snapshot_free(job->saved_clipboard);
 	g_free(job->render_id);
 	g_free(job->custom_form);
 	g_free(job);

@@ -21,11 +21,15 @@
 /**
  * GowlCursor:
  *
- * Wraps the wlroots cursor and xcursor manager.  Tracks the current
- * interaction mode (normal, move, resize), the grabbed client, and
- * the grab origin so the compositor can compute deltas during
- * interactive move/resize operations.
- * The struct definition lives in gowl-core-private.h.
+ * Wraps the wlroots cursor and xcursor manager for the GObject side:
+ * the ::motion, ::button and ::axis signals and the read-only #GowlCursor:mode
+ * property.  The interaction mode itself is the compositor's (it is
+ * what move and resize run on); this object reads it, it does not keep
+ * a copy.  The struct definition lives in gowl-core-private.h.
+ *
+ * Until 2026-12 nothing emitted the signals and nothing wrote the
+ * mode, so a handler connected to ::motion never ran and the mode read
+ * 0 (normal) in the middle of a drag.
  */
 
 G_DEFINE_FINAL_TYPE(GowlCursor, gowl_cursor, G_TYPE_OBJECT)
@@ -36,6 +40,12 @@ enum {
 	SIGNAL_BUTTON,
 	SIGNAL_AXIS,
 	N_SIGNALS
+};
+
+enum {
+	PROP_0,
+	PROP_MODE,
+	N_PROPS
 };
 
 static guint cursor_signals[N_SIGNALS] = { 0, };
@@ -62,14 +72,46 @@ gowl_cursor_finalize(GObject *object)
 /* --- class / instance init --- */
 
 static void
+gowl_cursor_get_property(GObject    *object,
+                         guint       prop_id,
+                         GValue     *value,
+                         GParamSpec *pspec)
+{
+	GowlCursor *self = GOWL_CURSOR(object);
+
+	switch (prop_id) {
+	case PROP_MODE:
+		g_value_set_int(value, gowl_cursor_get_mode(self));
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+		break;
+	}
+}
+
+static void
 gowl_cursor_class_init(GowlCursorClass *klass)
 {
 	GObjectClass *object_class;
 
 	object_class = G_OBJECT_CLASS(klass);
 
-	object_class->dispose  = gowl_cursor_dispose;
-	object_class->finalize = gowl_cursor_finalize;
+	object_class->dispose      = gowl_cursor_dispose;
+	object_class->finalize     = gowl_cursor_finalize;
+	object_class->get_property = gowl_cursor_get_property;
+
+	/**
+	 * GowlCursor:mode:
+	 *
+	 * The interaction mode the compositor is in: 0 normal, 1 pressed
+	 * (a button held over a window), 2 move, 3 resize -- see
+	 * #GowlCursorMode.  Read-only.
+	 */
+	g_object_class_install_property(object_class, PROP_MODE,
+		g_param_spec_int("mode", "Mode",
+		                 "The compositor's pointer interaction mode",
+		                 0, G_MAXINT, 0,
+		                 G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
 
 	/**
 	 * GowlCursor::motion:
@@ -77,7 +119,10 @@ gowl_cursor_class_init(GowlCursorClass *klass)
 	 * @x: the absolute x coordinate
 	 * @y: the absolute y coordinate
 	 *
-	 * Emitted when the cursor moves.
+	 * Emitted when the cursor moves -- a mouse's or a pen's motion.  Not
+	 * while the session is locked, and not for motion a program injected
+	 * (gowl_compositor_inject_pointer_motion() and friends): a handler
+	 * could not tell that apart from the person's.
 	 */
 	cursor_signals[SIGNAL_MOTION] =
 		g_signal_new("motion",
@@ -97,7 +142,8 @@ gowl_cursor_class_init(GowlCursorClass *klass)
 	 * @button: the button code
 	 * @state: the button state (pressed / released)
 	 *
-	 * Emitted when a mouse button event occurs.
+	 * Emitted when a physical mouse button is pressed or released.  Not
+	 * while the session is locked, and not for an injected button.
 	 */
 	cursor_signals[SIGNAL_BUTTON] =
 		g_signal_new("button",
@@ -117,7 +163,9 @@ gowl_cursor_class_init(GowlCursorClass *klass)
 	 * @orientation: the scroll axis (vertical / horizontal)
 	 * @delta: the scroll amount
 	 *
-	 * Emitted when a scroll / axis event occurs.
+	 * Emitted when a scroll / axis event occurs (a real wheel or a
+	 * remapped stick; injected scroll goes straight to the client).  Not
+	 * while the session is locked.
 	 */
 	cursor_signals[SIGNAL_AXIS] =
 		g_signal_new("axis",
@@ -164,31 +212,113 @@ gowl_cursor_new(void)
  * gowl_cursor_get_mode:
  * @self: a #GowlCursor
  *
- * Returns the current cursor interaction mode.
+ * The compositor's current pointer interaction mode (#GowlCursorMode:
+ * normal, pressed, move, resize).
  *
  * Returns: the mode value
  */
 gint
 gowl_cursor_get_mode(GowlCursor *self)
 {
+	GowlCompositor *comp;
+	gint            mode;
+
 	g_return_val_if_fail(GOWL_IS_CURSOR(self), 0);
 
-	return self->mode;
+	/* compositor is NULLed by the compositor's finalize, so a cursor
+	 * someone kept a reference to answers from its own field after. */
+	comp = (GowlCompositor *)self->compositor;
+	if (comp == NULL)
+		return self->mode;
+	mode = comp->cursor_mode;
+	/* A set_mode(NORMAL) not yet acted on (it waits for the next
+	 * pointer event on the compositor's thread) has already ended the
+	 * drag as far as the caller is concerned. */
+	if (g_atomic_int_get(&comp->cursor_abandon_request) != 0
+	    && (mode == GOWL_CURSOR_MODE_MOVE
+	        || mode == GOWL_CURSOR_MODE_RESIZE))
+		return GOWL_CURSOR_MODE_NORMAL;
+	return mode;
 }
 
 /**
  * gowl_cursor_set_mode:
  * @self: a #GowlCursor
- * @mode: the new cursor interaction mode
+ * @mode: %GOWL_CURSOR_MODE_NORMAL
  *
- * Sets the cursor interaction mode (e.g. normal, move, resize).
+ * Ends a window move or resize in progress where it is, as letting go
+ * of the button would not (the window stays where it was dragged; the
+ * buttons still down come up normally).  The only mode that can be set:
+ * a move or resize needs a window and a button that starts it (a
+ * mousebind, the window's own request), and the pressed mode belongs to
+ * a button that is actually down.  Any other @mode is ignored with a
+ * warning.
+ *
+ * Safe from any thread, with or without an embedder's lock: it only
+ * records the request, and the compositor's own thread ends the drag
+ * at the next pointer motion or button -- before that event could move
+ * the window any further, so the window stays where it is.  From then
+ * on gowl_cursor_get_mode() reports normal.  A no-op once the
+ * compositor is gone.
  */
 void
 gowl_cursor_set_mode(
 	GowlCursor *self,
 	gint        mode
 ){
+	GowlCompositor *comp;
+
 	g_return_if_fail(GOWL_IS_CURSOR(self));
 
-	self->mode = mode;
+	if (mode != GOWL_CURSOR_MODE_NORMAL) {
+		g_warning("gowl_cursor_set_mode: only GOWL_CURSOR_MODE_NORMAL "
+		          "can be set (ends a move or resize); %d ignored",
+		          mode);
+		return;
+	}
+	comp = (GowlCompositor *)self->compositor;
+	if (comp == NULL)
+		return;
+	/* Not gowl_compositor_abandon_interactive() here: this is reachable
+	 * through GI from a thread that holds no lock on the compositor,
+	 * and the drag is the dispatch thread's state.  It picks the
+	 * request up in gowl_compositor_service_cursor_request(). */
+	g_atomic_int_set(&comp->cursor_abandon_request, 1);
+}
+
+/*
+ * The emitters, called by the compositor's input funnels.  Plain
+ * g_signal_emit: with nothing connected it costs a lookup, which is
+ * why motion can afford it.  Handlers run on the compositor's thread.
+ */
+void
+gowl_cursor_emit_motion(GowlCursor *self, gdouble x, gdouble y)
+{
+	g_return_if_fail(GOWL_IS_CURSOR(self));
+
+	/* motionnotify also runs to re-resolve focus with the cursor
+	 * where it was; ::motion means the cursor moved. */
+	if (self->have_last && self->last_x == x && self->last_y == y)
+		return;
+	self->have_last = TRUE;
+	self->last_x = x;
+	self->last_y = y;
+	g_signal_emit(self, cursor_signals[SIGNAL_MOTION], 0, x, y);
+}
+
+void
+gowl_cursor_emit_button(GowlCursor *self, guint button, guint state)
+{
+	g_return_if_fail(GOWL_IS_CURSOR(self));
+
+	g_signal_emit(self, cursor_signals[SIGNAL_BUTTON], 0, button, state);
+}
+
+void
+gowl_cursor_emit_axis(GowlCursor *self, guint orientation, gdouble delta)
+{
+	g_return_if_fail(GOWL_IS_CURSOR(self));
+
+	g_signal_emit(self, cursor_signals[SIGNAL_AXIS], 0,
+	              orientation, delta);
 }

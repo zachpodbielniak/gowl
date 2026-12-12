@@ -39,6 +39,7 @@
 
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <limits.h>
 #include <string.h>
@@ -255,6 +256,86 @@ test_no_bus(void)
 	g_assert_cmpuint(fake.started, ==, 0);
 }
 
+/* gowl_file_transfer_stop_all(), on a thread, so a hang shows. */
+static gpointer
+stop_all_thread(gpointer data)
+{
+	gowl_file_transfer_stop_all();
+	g_atomic_int_set((gint *)data, TRUE);
+	return NULL;
+}
+
+/*
+ * test_stalled_bus:
+ *
+ * A bus that accepts the connection and never answers it (a stalled
+ * dbus-broker): the connect gives up after its deadline, and
+ * gowl_file_transfer_stop_all() -- called on the compositor thread when
+ * the stickers module stops -- does not wait on it meanwhile.  The
+ * connect used to run with no deadline while holding the lock
+ * stop_all() takes, which froze the session behind a wedged bus.
+ */
+static void
+test_stalled_bus(void)
+{
+	g_autofree gchar *saved_addr = g_strdup(g_getenv("DBUS_SESSION_BUS_ADDRESS"));
+	g_autofree gchar *dir = g_dir_make_tmp("gowl-ft-stall-XXXXXX", NULL);
+	g_autofree gchar *sock_path = g_build_filename(dir, "bus", NULL);
+	g_autofree gchar *addr = g_strdup_printf("unix:path=%s", sock_path);
+	g_autofree gchar *file = make_file("c.webp");
+	g_autoptr(GSocketAddress) sa = NULL;
+	g_autoptr(GSocket) listener = NULL;
+	g_autoptr(GError) err = NULL;
+	StartCall c;
+	GThread *t;
+	GThread *stopper;
+	gint stopped = FALSE;
+	gint64 t0;
+	gint64 end;
+	const gchar *paths[2];
+
+	/* Listening, never accepting: connect() succeeds on the backlog
+	   and the authentication waits for an answer that never comes */
+	listener = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+	                        G_SOCKET_PROTOCOL_DEFAULT, &err);
+	g_assert_no_error(err);
+	sa = g_unix_socket_address_new(sock_path);
+	g_assert_true(g_socket_bind(listener, sa, TRUE, &err));
+	g_assert_true(g_socket_listen(listener, &err));
+
+	paths[0] = file;
+	paths[1] = NULL;
+	g_setenv("DBUS_SESSION_BUS_ADDRESS", addr, TRUE);
+	memset(&c, 0, sizeof(c));
+	c.paths = paths;
+	t0 = g_get_monotonic_time();
+	t = g_thread_new("ft-stall", start_thread, &c);
+	g_usleep(300 * 1000);      /* well into the connect */
+
+	stopper = g_thread_new("ft-stop", stop_all_thread, &stopped);
+	end = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+	while (!g_atomic_int_get(&stopped) && g_get_monotonic_time() < end)
+		g_usleep(10 * 1000);
+	g_assert_true(g_atomic_int_get(&stopped));
+	g_thread_join(stopper);
+
+	/* The connect itself gives up, with an error, not never */
+	end = t0 + 10 * G_TIME_SPAN_SECOND;
+	while (!g_atomic_int_get(&c.done) && g_get_monotonic_time() < end)
+		g_usleep(10 * 1000);
+	g_assert_true(g_atomic_int_get(&c.done));
+	g_thread_join(t);
+	g_assert_null(c.key);
+	g_assert_nonnull(c.error);
+	g_clear_error(&c.error);
+
+	g_setenv("DBUS_SESSION_BUS_ADDRESS", saved_addr, TRUE);
+	g_socket_close(listener, NULL);
+	g_unlink(sock_path);
+	g_rmdir(dir);
+	g_assert_cmpuint(fake.started, ==, 0);
+}
+
 /*
  * test_start:
  *
@@ -334,6 +415,49 @@ test_keep_and_stop_all(void)
 	g_assert_cmpstr(g_ptr_array_index(fake.stopped, 1), ==, "key-2");
 }
 
+/*
+ * test_reconnect_frees_the_dead_connection:
+ *
+ * The bus connection drops; the next transfer makes a new one, and the
+ * old one is let go.  GDBus queued its "closed" emission, holding a
+ * reference, on the private context it was built under -- a context
+ * nothing turned again -- so every dropped connection stayed alive.
+ */
+static void
+test_reconnect_frees_the_dead_connection(void)
+{
+	g_autofree gchar *file = make_file("d.webp");
+	g_autoptr(GError) err = NULL;
+	g_autofree gchar *key1 = NULL;
+	g_autofree gchar *key2 = NULL;
+	GDBusConnection *old;
+	gpointer weak = NULL;
+	const gchar *paths[2];
+
+	paths[0] = file;
+	paths[1] = NULL;
+	key1 = start(paths, &err);
+	g_assert_no_error(err);
+	old = gowl_file_transfer_peek_connection();
+	g_assert_nonnull(old);
+	weak = old;
+	g_object_add_weak_pointer(G_OBJECT(old), &weak);
+
+	g_assert_true(g_dbus_connection_close_sync(old, NULL, &err));
+	g_assert_no_error(err);
+	g_assert_true(g_dbus_connection_is_closed(old));
+
+	key2 = start(paths, &err);
+	g_assert_no_error(err);
+	g_assert_nonnull(key2);
+	/* Freed -- which is also why its address may come back as the new
+	 * connection's, so that is not compared. */
+	g_assert_null(weak);
+	g_assert_nonnull(gowl_file_transfer_peek_connection());
+	g_assert_false(g_dbus_connection_is_closed(
+		gowl_file_transfer_peek_connection()));
+}
+
 gint
 main(
 	gint   argc,
@@ -377,9 +501,12 @@ main(
 	}
 
 	g_test_add_func("/file-transfer/no-bus", test_no_bus);
+	g_test_add_func("/file-transfer/stalled-bus", test_stalled_bus);
 	g_test_add_func("/file-transfer/start", test_start);
 	g_test_add_func("/file-transfer/missing-file", test_missing_file);
 	g_test_add_func("/file-transfer/keep-and-stop-all", test_keep_and_stop_all);
+	g_test_add_func("/file-transfer/reconnect-frees-the-dead-connection",
+	                test_reconnect_frees_the_dead_connection);
 	rc = g_test_run();
 
 	gowl_file_transfer_stop_all();

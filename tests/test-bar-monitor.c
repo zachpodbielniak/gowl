@@ -40,6 +40,7 @@
 
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_output.h>
 
 #include "gowl.h"
 #include "core/gowl-core-private.h"
@@ -62,6 +63,7 @@ static const gchar *probe_source =
 	"#include <gowl/barkit/gowl-bar-plugin.h>\n"
 	"#include <gowl/barkit/gowl-bar-plugin-proxy.h>\n"
 	"#include <gowl/barkit/gowl-bar-registry.h>\n"
+	"#include <gowl/barkit/gowl-bar-host.h>\n"
 	"#include <gowl/core/gowl-monitor.h>\n"
 	"\n"
 	"#include <stdio.h>\n"
@@ -127,9 +129,182 @@ static const gchar *probe_source =
 	"\tNULL\n"
 	"};\n"
 	"\n"
+	"/* Faults in its draw: the most frequent plugin call there is. */\n"
+	"static void\n"
+	"crashdraw_draw(GowlBarPlugin *plugin, gpointer data, cairo_t *cr,\n"
+	"               PangoLayout *layout, const GowlBarTheme *theme,\n"
+	"               gint x, gint y, gint width, gint height,\n"
+	"               gboolean hovered, gboolean panel_open)\n"
+	"{\n"
+	"\t(void)data; (void)cr; (void)layout; (void)theme; (void)x;\n"
+	"\t(void)y; (void)width; (void)height; (void)hovered;\n"
+	"\t(void)panel_open;\n"
+	"\tprobe_note(\"crashdraw\", plugin);\n"
+	"\traise(SIGSEGV);\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginVTable crashdraw_vtable = {\n"
+	"\tsizeof(GowlBarPluginVTable),\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL, NULL,\n"
+	"\tprobe_interval, probe_poll, NULL,\n"
+	"\tNULL, crashdraw_draw,\n"
+	"};\n"
+	"\n"
+	"/* Faults in every poll. */\n"
+	"static void\n"
+	"crashpoll_poll(GowlBarPlugin *plugin, gpointer data)\n"
+	"{\n"
+	"\t(void)data;\n"
+	"\tprobe_note(\"crashpoll\", plugin);\n"
+	"\tgowl_bar_plugin_set_label(plugin, \"x\");\n"
+	"\traise(SIGSEGV);\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginVTable crashpoll_vtable = {\n"
+	"\tsizeof(GowlBarPluginVTable),\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL, NULL,\n"
+	"\tprobe_interval, crashpoll_poll, NULL,\n"
+	"};\n"
+	"\n"
+	"/* Has a panel, and says when it is told the panel closed. */\n"
+	"static GowlBarPanel *\n"
+	"panelprobe_panel(GowlBarPlugin *plugin, gpointer data)\n"
+	"{\n"
+	"\tGowlBarPanel *panel = gowl_bar_panel_new();\n"
+	"\n"
+	"\t(void)data;\n"
+	"\tprobe_note(\"panel\", plugin);\n"
+	"\tgowl_bar_panel_add_label(panel, \"a row\");\n"
+	"\treturn panel;\n"
+	"}\n"
+	"\n"
+	"static void\n"
+	"panelprobe_closed(GowlBarPlugin *plugin, gpointer data)\n"
+	"{\n"
+	"\t(void)data;\n"
+	"\tprobe_note(\"closed\", plugin);\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginVTable panelprobe_vtable = {\n"
+	"\tsizeof(GowlBarPluginVTable),\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL, NULL,\n"
+	"\tprobe_interval, probe_poll, NULL,\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL,\n"
+	"\tpanelprobe_panel, NULL,\n"
+	"\tNULL, panelprobe_closed,\n"
+	"};\n"
+	"\n"
+	"/* Faults in its poll while holding its own lock; its destroy\n"
+	" * clears that lock, which GLib aborts on while it is held. */\n"
+	"typedef struct { GMutex lock; } LockDie;\n"
+	"\n"
+	"static gpointer\n"
+	"lockdie_create(GowlBarPlugin *plugin)\n"
+	"{\n"
+	"\tLockDie *d = g_new0(LockDie, 1);\n"
+	"\n"
+	"\t(void)plugin;\n"
+	"\tg_mutex_init(&d->lock);\n"
+	"\treturn d;\n"
+	"}\n"
+	"\n"
+	"static void\n"
+	"lockdie_destroy(GowlBarPlugin *plugin, gpointer data)\n"
+	"{\n"
+	"\tLockDie *d = data;\n"
+	"\n"
+	"\tprobe_note(\"lockdie-destroy\", plugin);\n"
+	"\tg_mutex_clear(&d->lock);\n"
+	"\tg_free(d);\n"
+	"}\n"
+	"\n"
+	"static void\n"
+	"lockdie_poll(GowlBarPlugin *plugin, gpointer data)\n"
+	"{\n"
+	"\tLockDie *d = data;\n"
+	"\n"
+	"\tprobe_note(\"lockdie\", plugin);\n"
+	"\tgowl_bar_plugin_set_label(plugin, \"x\");\n"
+	"\tg_mutex_lock(&d->lock);\n"
+	"\traise(SIGSEGV);\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginVTable lockdie_vtable = {\n"
+	"\tsizeof(GowlBarPluginVTable),\n"
+	"\tlockdie_create, lockdie_destroy,\n"
+	"\tNULL, NULL, NULL,\n"
+	"\tprobe_interval, lockdie_poll, NULL,\n"
+	"};\n"
+	"\n"
+	"/* A panel action that opens ANOTHER plugin's panel, from inside\n"
+	" * its own guarded call. */\n"
+	"static void\n"
+	"opener_action(GowlBarPlugin *plugin, gpointer data,\n"
+	"              const gchar *item_id, gint index, gdouble value,\n"
+	"              guint button)\n"
+	"{\n"
+	"\t(void)data; (void)item_id; (void)index; (void)value;\n"
+	"\t(void)button;\n"
+	"\tprobe_note(\"opener\", plugin);\n"
+	"\tgowl_bar_host_open_panel(gowl_bar_plugin_get_host(plugin),\n"
+	"\t                         \"nestcrash\");\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginVTable opener_vtable = {\n"
+	"\tsizeof(GowlBarPluginVTable),\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL, NULL,\n"
+	"\tprobe_interval, probe_poll, NULL,\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, opener_action,\n"
+	"};\n"
+	"\n"
+	"/* Faults building its panel. */\n"
+	"static GowlBarPanel *\n"
+	"nestcrash_panel(GowlBarPlugin *plugin, gpointer data)\n"
+	"{\n"
+	"\t(void)data;\n"
+	"\tprobe_note(\"nestcrash\", plugin);\n"
+	"\traise(SIGSEGV);\n"
+	"\treturn NULL;\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginVTable nestcrash_vtable = {\n"
+	"\tsizeof(GowlBarPluginVTable),\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL, NULL,\n"
+	"\tprobe_interval, probe_poll, NULL,\n"
+	"\tNULL, NULL,\n"
+	"\tNULL, NULL,\n"
+	"\tnestcrash_panel, NULL,\n"
+	"};\n"
+	"\n"
 	"static const GowlBarPluginDesc descs[] = {\n"
 	"\t{ GOWL_BAR_PLUGIN_ABI, \"probe\", \"Probe\",\n"
 	"\t  \"Records the output it is served\", \"1.0.0\", &probe_vtable,\n"
+	"\t  NULL, { NULL, NULL, NULL, NULL } },\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"crashdraw\", \"Crash draw\",\n"
+	"\t  \"Faults drawing\", \"1.0.0\", &crashdraw_vtable,\n"
+	"\t  NULL, { NULL, NULL, NULL, NULL } },\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"crashpoll\", \"Crash poll\",\n"
+	"\t  \"Faults polling\", \"1.0.0\", &crashpoll_vtable,\n"
+	"\t  NULL, { NULL, NULL, NULL, NULL } },\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"panelprobe\", \"Panel probe\",\n"
+	"\t  \"Has a panel\", \"1.0.0\", &panelprobe_vtable,\n"
+	"\t  NULL, { NULL, NULL, NULL, NULL } },\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"lockdie\", \"Lock die\",\n"
+	"\t  \"Faults holding its lock\", \"1.0.0\", &lockdie_vtable,\n"
+	"\t  NULL, { NULL, NULL, NULL, NULL } },\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"opener\", \"Opener\",\n"
+	"\t  \"Opens another panel\", \"1.0.0\", &opener_vtable,\n"
+	"\t  NULL, { NULL, NULL, NULL, NULL } },\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"nestcrash\", \"Nest crash\",\n"
+	"\t  \"Faults building its panel\", \"1.0.0\", &nestcrash_vtable,\n"
 	"\t  NULL, { NULL, NULL, NULL, NULL } }\n"
 	"};\n"
 	"\n"
@@ -553,9 +728,310 @@ test_each_bar_shows_its_own_tags(void)
 	rig_down(&r);
 }
 
+/* ── Faults, unplugs ──────────────────────────────────────────────── */
+
+/* A command's reply, as a string the caller frees. */
+static gchar *
+run(Rig *r, const gchar *line)
+{
+	gchar *reply = gowl_compositor_run_command(r->compositor, line);
+
+	return (reply != NULL) ? reply : g_strdup("");
+}
+
+/* Is a widget with this spec on the bar? */
+static gboolean
+bar_has_widget(Rig *r, const gchar *spec)
+{
+	g_autofree gchar *widgets = run(r, "bar-widgets");
+	g_auto(GStrv) lines = g_strsplit(widgets, "\n", -1);
+	gint i;
+
+	for (i = 0; lines[i] != NULL; i++) {
+		/* `  REGION SPEC MARKLABEL': the spec is the second word. */
+		g_auto(GStrv) cols = g_strsplit_set(lines[i], " \t", -1);
+		gint c, word = 0;
+
+		for (c = 0; cols[c] != NULL; c++) {
+			if (cols[c][0] == '\0')
+				continue;
+			if (++word == 2 && strcmp(cols[c], spec) == 0)
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* How many lines of the log start with @what (any output). */
+static gint
+count_prefix(const gchar *log, const gchar *what)
+{
+	g_autofree gchar *body = NULL;
+	g_auto(GStrv) lines = NULL;
+	g_autofree gchar *want = g_strdup_printf("%s ", what);
+	gint i, found = 0;
+
+	if (!g_file_get_contents(log, &body, NULL, NULL))
+		return 0;
+	lines = g_strsplit(body, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		if (g_str_has_prefix(lines[i], want))
+			found++;
+	}
+	return found;
+}
+
+/* Buffer nodes directly in one scene layer. */
+static guint
+layer_buffers(Rig *r, GowlSceneLayer layer)
+{
+	struct wlr_scene_tree *tree;
+	struct wlr_scene_node *n;
+	guint count = 0;
+
+	tree = gowl_compositor_get_scene_layer(r->compositor, layer);
+	if (tree == NULL)
+		return 0;
+	wl_list_for_each(n, &tree->children, link) {
+		if (n->type == WLR_SCENE_NODE_BUFFER && n->enabled)
+			count++;
+	}
+	return count;
+}
+
+/*
+ * A widget that faults in its draw.
+ *
+ * Draw ran outside the guard, so this was the end of the session (here:
+ * of the test process).  Now the fault is caught, the plugin
+ * quarantined, the widget taken off the bar, and it is drawn exactly
+ * once -- not again on every repaint -- while the probe beside it goes
+ * on drawing.
+ */
+static void
+test_a_faulting_draw_is_dropped(void)
+{
+	Rig r;
+	gint draws;
+
+	if (!rig_up(&r, "probe crashdraw")) {
+		rig_down(&r);
+		return;
+	}
+	if (count_prefix(r.log, "poll") == 0) {
+		g_test_skip("the probe plugin never ran; no plugin build here");
+		rig_down(&r);
+		return;
+	}
+
+	settle(&r, 2500);
+	draws = count_prefix(r.log, "crashdraw");
+	g_assert_cmpint(draws, >=, 1);
+	g_assert_false(bar_has_widget(&r, "crashdraw"));
+	g_assert_true(bar_has_widget(&r, "probe"));
+	{
+		g_autofree gchar *held = run(&r, "bar-quarantined");
+
+		g_assert_nonnull(strstr(held, "crashdraw"));
+	}
+
+	/* Nothing calls into it again. */
+	settle(&r, 2500);
+	g_assert_cmpint(count_prefix(r.log, "crashdraw"), ==, draws);
+
+	g_free(run(&r, "bar-plugin-clear crashdraw"));
+	rig_down(&r);
+}
+
+/*
+ * A widget whose poll faults every time.
+ *
+ * The poll was guarded, and quarantined -- and then left on the bar, so
+ * it was polled again every tick: a fault, a journal rewrite and a
+ * toast per second, and a frozen desktop if the fault had left the
+ * plugin's own lock held.  Now it is polled once.
+ */
+static void
+test_a_faulting_poll_is_polled_once(void)
+{
+	Rig r;
+
+	if (!rig_up(&r, "probe crashpoll")) {
+		rig_down(&r);
+		return;
+	}
+	if (count_prefix(r.log, "poll") == 0) {
+		g_test_skip("the probe plugin never ran; no plugin build here");
+		rig_down(&r);
+		return;
+	}
+
+	settle(&r, 3000);
+	g_assert_cmpint(count_prefix(r.log, "crashpoll"), ==, 1);
+	g_assert_false(bar_has_widget(&r, "crashpoll"));
+	g_assert_true(bar_has_widget(&r, "probe"));
+
+	g_free(run(&r, "bar-plugin-clear crashpoll"));
+	rig_down(&r);
+}
+
+/*
+ * A plugin that faults while holding its own lock is dropped at the
+ * next tick -- and its destroy is NEVER run.
+ *
+ * The drop released the item's reference, which was the last one, so
+ * the proxy was finalized and ran the plugin's destroy: a
+ * g_mutex_clear() on the mutex the fault left held, which GLib answers
+ * with abort().  Here that was the end of the test process; under
+ * cmacs --gowl, of the session.  The faulted plugin is now leaked on
+ * purpose.
+ */
+static void
+test_a_faulted_plugin_is_never_destroyed(void)
+{
+	Rig r;
+
+	if (!rig_up(&r, "probe lockdie")) {
+		rig_down(&r);
+		return;
+	}
+	if (count_prefix(r.log, "poll") == 0) {
+		g_test_skip("the probe plugin never ran; no plugin build here");
+		rig_down(&r);
+		return;
+	}
+
+	settle(&r, 3000);
+	g_assert_cmpint(count_prefix(r.log, "lockdie"), ==, 1);
+	g_assert_false(bar_has_widget(&r, "lockdie"));
+	g_assert_true(bar_has_widget(&r, "probe"));
+	g_assert_cmpint(count_prefix(r.log, "lockdie-destroy"), ==, 0);
+
+	/* Not on a reconfigure either. */
+	g_free(run(&r, "bar-plugin-clear lockdie"));
+	settle(&r, 500);
+	g_assert_cmpint(count_prefix(r.log, "lockdie-destroy"), ==, 0);
+	rig_down(&r);
+}
+
+/*
+ * A fault in one plugin's code, run from inside ANOTHER plugin's
+ * guarded call, is blamed on the plugin whose code faulted.
+ *
+ * Guards do not nest: `opener's action opens `nestcrash's panel, and
+ * nestcrash's panel build runs under opener's guard, so its fault
+ * unwound to opener's call -- and opener was quarantined for good while
+ * nestcrash stayed on the bar to fault again.
+ */
+static void
+test_a_nested_fault_blames_the_inner_plugin(void)
+{
+	Rig r;
+
+	if (!rig_up(&r, "probe opener nestcrash")) {
+		rig_down(&r);
+		return;
+	}
+	if (count_prefix(r.log, "poll") == 0) {
+		g_test_skip("the probe plugin never ran; no plugin build here");
+		rig_down(&r);
+		return;
+	}
+	g_assert_true(bar_has_widget(&r, "opener"));
+	g_assert_true(bar_has_widget(&r, "nestcrash"));
+
+	g_free(run(&r, "bar-widget-action opener go"));
+	settle(&r, 2500);
+	g_assert_cmpint(count_prefix(r.log, "opener"), ==, 1);
+	g_assert_cmpint(count_prefix(r.log, "nestcrash"), ==, 1);
+	{
+		g_autofree gchar *held = run(&r, "bar-quarantined");
+
+		g_assert_nonnull(strstr(held, "nestcrash"));
+		g_assert_null(strstr(held, "opener"));
+	}
+	g_assert_false(bar_has_widget(&r, "nestcrash"));
+	g_assert_true(bar_has_widget(&r, "opener"));
+
+	g_free(run(&r, "bar-plugin-clear nestcrash"));
+	rig_down(&r);
+}
+
+/*
+ * An output goes with a dropdown open on it.
+ *
+ * The bar never heard about an unplug: the panel stayed open against a
+ * GowlMonitor the compositor had just let go of (standalone, freed on
+ * the spot), and the gone screen's bar stayed in the scene for good.
+ * Now the panel closes -- and its plugin is told -- and only the
+ * surviving screen has a bar.
+ */
+static void
+test_an_unplug_takes_its_panel_and_bar(void)
+{
+	Rig r;
+	GowlMonitor *going;
+	g_autofree gchar *reply = NULL;
+	guint bars;
+
+	if (!rig_up(&r, "probe panelprobe")) {
+		rig_down(&r);
+		return;
+	}
+	if (count_prefix(r.log, "poll") == 0) {
+		g_test_skip("the probe plugin never ran; no plugin build here");
+		rig_down(&r);
+		return;
+	}
+	g_assert_cmpuint(g_list_length(
+		gowl_compositor_get_monitors(r.compositor)), ==, 2);
+	/* One bar surface per bar per output (the shipped layout has a
+	   bottom bar as well as the top one). */
+	bars = layer_buffers(&r, GOWL_SCENE_LAYER_TOP);
+	g_assert_cmpuint(bars % 2, ==, 0);
+	g_assert_cmpuint(bars, >=, 2);
+
+	/* Opened on the selected output, which is the one that goes. */
+	reply = run(&r, "bar-panel panelprobe");
+	settle(&r, 200);
+	g_assert_cmpint(count_prefix(r.log, "panel"), >=, 1);
+	g_assert_cmpuint(layer_buffers(&r, GOWL_SCENE_LAYER_OVERLAY), ==, 1);
+
+	going = gowl_compositor_get_selected_monitor(r.compositor);
+	g_assert_nonnull(going);
+	wlr_output_destroy(going->wlr_output);
+	settle(&r, 2500);
+
+	g_assert_cmpuint(g_list_length(
+		gowl_compositor_get_monitors(r.compositor)), ==, 1);
+	g_assert_cmpint(count_prefix(r.log, "closed"), ==, 1);
+	g_assert_cmpuint(layer_buffers(&r, GOWL_SCENE_LAYER_OVERLAY), ==, 0);
+	g_assert_cmpuint(layer_buffers(&r, GOWL_SCENE_LAYER_TOP), ==, bars / 2);
+
+	/* And a refresh of the widget's panel now builds nothing. */
+	g_free(run(&r, "bar-widget-action panelprobe row"));
+	settle(&r, 1500);
+	g_assert_cmpuint(layer_buffers(&r, GOWL_SCENE_LAYER_OVERLAY), ==, 0);
+
+	rig_down(&r);
+}
+
 int
 main(int argc, char **argv)
 {
+	g_autofree gchar *state = NULL;
+
+	/*
+	 * A state dir of the test's own, before anything asks GLib for
+	 * one (it caches the answer): the fault cases quarantine plugins,
+	 * and the registry writes that to `$XDG_STATE_HOME/gowl'.  Left
+	 * alone it would land in the developer's real journal.
+	 */
+	state = g_build_filename(g_get_tmp_dir(), "gowl-bar-mon-state-XXXXXX",
+	                         NULL);
+	g_assert_nonnull(g_mkdtemp_full(state, 0700));
+	g_setenv("XDG_STATE_HOME", state, TRUE);
+
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/bar-monitor/draw-is-served-its-own-output",
 	                test_the_draw_is_served_its_own_output);
@@ -563,5 +1039,22 @@ main(int argc, char **argv)
 	                test_a_poll_is_served_no_output);
 	g_test_add_func("/bar-monitor/each-bar-shows-its-own-tags",
 	                test_each_bar_shows_its_own_tags);
-	return g_test_run();
+	g_test_add_func("/bar-monitor/a-faulting-draw-is-dropped",
+	                test_a_faulting_draw_is_dropped);
+	g_test_add_func("/bar-monitor/a-faulting-poll-is-polled-once",
+	                test_a_faulting_poll_is_polled_once);
+	g_test_add_func("/bar-monitor/a-faulted-plugin-is-never-destroyed",
+	                test_a_faulted_plugin_is_never_destroyed);
+	g_test_add_func("/bar-monitor/a-nested-fault-blames-the-inner-plugin",
+	                test_a_nested_fault_blames_the_inner_plugin);
+	g_test_add_func("/bar-monitor/an-unplug-takes-its-panel-and-bar",
+	                test_an_unplug_takes_its_panel_and_bar);
+	{
+		gint rc = g_test_run();
+		g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", state);
+
+		if (system(cmd) != 0)
+			g_printerr("could not remove %s\n", state);
+		return rc;
+	}
 }

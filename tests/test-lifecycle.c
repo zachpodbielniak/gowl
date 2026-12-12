@@ -78,6 +78,11 @@
 #include "ipc/gowl-ipc.h"
 #include "core/gowl-cairo-embed-renderer.h"
 #include "interfaces/gowl-embed-renderer.h"
+#include "interfaces/gowl-mouse-handler.h"
+#include "module/gowl-module-manager.h"
+#include "core/gowl-layout-registry.h"
+#include <linux/input-event-codes.h>
+#include <wlr/types/wlr_cursor.h>
 
 /* ── The client ─────────────────────────────────────────────────── */
 
@@ -1039,6 +1044,229 @@ test_geometry_cannot_overflow(void)
 	rig_down(&r);
 }
 
+/*
+ * The box a floating window goes back to when it leaves fullscreen.  It
+ * was overwritten with the fullscreen box by any repeated fullscreen
+ * request and by any move to another output while fullscreen, so the
+ * window came out of fullscreen still covering the whole output.
+ */
+static void
+test_fullscreen_restore_box(void)
+{
+	Rig r;
+	GowlClient *w;
+	GowlMonitor *from, *to;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	xdg_map(&r, "fsbox");
+	w = client_titled(&r, "fsbox");
+	g_assert_nonnull(w);
+	from = w->mon;
+	to = r.comp->monitors->data == from && r.comp->monitors->next != NULL
+		? r.comp->monitors->next->data : r.comp->monitors->data;
+	g_assert_true(to != from);
+	gowl_compositor_set_client_floating(r.comp, w, TRUE);
+	gowl_compositor_resize_client(r.comp, w, from->w.x + 40,
+	                              from->w.y + 30, 400, 300);
+	pump(&r, 30);
+
+	gowl_compositor_set_client_fullscreen(r.comp, w, TRUE);
+	gowl_compositor_set_client_fullscreen(r.comp, w, TRUE);
+	pump(&r, 30);
+	gowl_compositor_move_client(r.comp, w, to, 0);
+	pump(&r, 30);
+	g_assert_true(w->mon == to);
+	g_assert_true(w->isfullscreen);
+	gowl_compositor_set_client_fullscreen(r.comp, w, FALSE);
+	pump(&r, 30);
+	g_assert_cmpint(w->geom.width, ==, 400);
+	g_assert_cmpint(w->geom.height, ==, 300);
+	/* On the output it was moved to, at the same place on it. */
+	g_assert_cmpint(w->geom.x, ==, to->w.x + 40);
+	g_assert_cmpint(w->geom.y, ==, to->w.y + 30);
+	rig_down(&r);
+}
+
+/*
+ * A pinned (sticky floating) window is on every tag only while it is an
+ * ordinary window.  Minimized, it stayed drawn and was focused again at
+ * once; fullscreen, it and its black background followed every tag.
+ */
+static void
+test_pinned_minimize_and_fullscreen(void)
+{
+	Rig r;
+	GowlClient *w;
+	GowlMonitor *m;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	xdg_map(&r, "pin");
+	w = client_titled(&r, "pin");
+	g_assert_nonnull(w);
+	m = w->mon;
+	gowl_compositor_set_client_floating(r.comp, w, TRUE);
+	gowl_client_set_sticky(w, TRUE);
+	pump(&r, 30);
+	g_assert_true(gowl_client_is_pinned(w));
+
+	g_assert_true(gowl_compositor_minimize_client(r.comp, w));
+	pump(&r, 30);
+	g_assert_false(w->scene->node.enabled);
+	g_assert_true(r.comp->wlr_seat->keyboard_state.focused_surface
+	              != gowl_client_get_wlr_surface(w));
+	g_assert_true(gowl_compositor_unminimize_client(r.comp, w, NULL, 0));
+	pump(&r, 30);
+	g_assert_true(w->scene->node.enabled);
+
+	/* Pinned from tag 1, fullscreened while tag 2 is viewed: it stays
+	 * on tag 2 and is gone from tag 3. */
+	gowl_monitor_set_tags(m, 2);
+	pump(&r, 30);
+	g_assert_true(w->scene->node.enabled);
+	gowl_compositor_set_client_fullscreen(r.comp, w, TRUE);
+	pump(&r, 30);
+	g_assert_true(w->scene->node.enabled);
+	gowl_monitor_set_tags(m, 4);
+	gowl_compositor_arrange(r.comp, m);
+	pump(&r, 30);
+	g_assert_false(w->scene->node.enabled);
+	gowl_monitor_set_tags(m, 2);
+	gowl_compositor_arrange(r.comp, m);
+	pump(&r, 30);
+	g_assert_true(w->scene->node.enabled);
+	rig_down(&r);
+}
+
+/*
+ * A layout allowed to overflow the output (scrolling) skips
+ * applybounds, and with it the minimum size: a column narrower than
+ * its own borders made the xdg configure width negative.
+ */
+static void
+test_overflow_layout_min_size(void)
+{
+	Rig r;
+	GowlClient *w;
+	GowlMonitor *m;
+	GError *error = NULL;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	g_assert_true(gowl_module_manager_load_module(r.modules,
+		GOWL_TEST_MODULE_DIR "/scrolling.so", &error));
+	g_assert_no_error(error);
+	gowl_module_manager_activate_all(r.modules);
+	gowl_module_manager_dispatch_startup(r.modules, r.comp);
+	gowl_layout_adopt_providers(r.comp);
+	xdg_map(&r, "narrow");
+	w = client_titled(&r, "narrow");
+	g_assert_nonnull(w);
+	m = w->mon;
+	g_assert_true(gowl_layout_set(r.comp, m, "scrolling"));
+	gowl_compositor_arrange(r.comp, m);
+	pump(&r, 30);
+	g_assert_true(gowl_layout_allows_overflow(r.comp, m));
+	g_assert_cmpuint(w->bw, >, 0);
+
+	gowl_compositor_place_client(r.comp, w, m->w.x, m->w.y, 1, 1);
+	g_assert_cmpint(w->geom.width, >=, 1 + 2 * (gint)w->bw);
+	g_assert_cmpint(w->geom.height, >=, 1 + 2 * (gint)w->bw);
+	g_assert_cmpint(w->xdg_toplevel->scheduled.width, >=, 1);
+	g_assert_cmpint(w->xdg_toplevel->scheduled.height, >=, 1);
+	pump(&r, 30);
+	rig_down(&r);
+}
+
+/* ── The tabbed layout's strip ─────────────────────────────────── */
+
+/* Buffers that are direct children of the tiling layer: the tabbed
+ * strips, shown or hidden, one per output that has had one (a window is
+ * a tree, never a bare buffer in that layer). */
+static gint
+tile_layer_buffers(Rig *r)
+{
+	struct wlr_scene_node *n;
+	gint count = 0;
+
+	wl_list_for_each(n, &r->comp->layers[GOWL_SCENE_LAYER_TILE]->children,
+	                 link)
+		if (n->type == WLR_SCENE_NODE_BUFFER)
+			count++;
+	return count;
+}
+
+/*
+ * The strip is in the TILE layer and its click handler runs before the
+ * compositor's hit test.  A click on a floating window drawn over the
+ * strip focused a tile behind it; and unplugging the output left the
+ * strip drawn in the scene (it was never the output's to take along).
+ */
+static void
+test_tabbed_strip(void)
+{
+	Rig r;
+	GowlClient *a, *b;
+	GowlMonitor *m;
+	GowlModule *mod;
+	GError *error = NULL;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	g_assert_true(gowl_module_manager_load_module(r.modules,
+		GOWL_TEST_MODULE_DIR "/tabbed.so", &error));
+	g_assert_no_error(error);
+	gowl_module_manager_activate_all(r.modules);
+	gowl_module_manager_dispatch_startup(r.modules, r.comp);
+	gowl_layout_adopt_providers(r.comp);
+	mod = gowl_module_manager_find_module(r.modules, "tabbed");
+	g_assert_nonnull(mod);
+
+	xdg_map(&r, "tab-a");
+	xdg_map(&r, "tab-b");
+	a = client_titled(&r, "tab-a");
+	b = client_titled(&r, "tab-b");
+	g_assert_nonnull(a);
+	g_assert_nonnull(b);
+	m = a->mon;
+	g_assert_true(b->mon == m);
+	g_assert_true(gowl_layout_set(r.comp, m, "tabbed"));
+	gowl_compositor_arrange(r.comp, m);
+	pump(&r, 30);
+	/* One strip: the other output (tabbed is the only layout loaded,
+	 * so it is that one's too) has no windows, so it draws none. */
+	g_assert_cmpint(tile_layer_buffers(&r), ==, 1);
+
+	/* Nothing over the strip: the click is the strip's. */
+	wlr_cursor_warp_closest(r.comp->wlr_cursor, NULL,
+	                        m->w.x + 20, m->w.y + 10);
+	g_assert_true(gowl_mouse_handler_handle_button(
+		GOWL_MOUSE_HANDLER(mod), BTN_LEFT, 1, 0));
+
+	/* A floating window over it: the click is the window's. */
+	gowl_compositor_set_client_floating(r.comp, b, TRUE);
+	gowl_compositor_resize_client(r.comp, b, m->w.x, m->w.y, 300, 150);
+	pump(&r, 30);
+	g_assert_false(gowl_mouse_handler_handle_button(
+		GOWL_MOUSE_HANDLER(mod), BTN_LEFT, 1, 0));
+
+	/* The output goes, and its strip with it: the one strip left is
+	 * the remaining output's, which the windows moved to. */
+	wlr_output_destroy(m->wlr_output);
+	pump(&r, 100);
+	g_assert_cmpint(tile_layer_buffers(&r), ==, 1);
+	rig_down(&r);
+}
+
 /* ── The lock ───────────────────────────────────────────────────── */
 
 /*
@@ -1220,6 +1448,93 @@ test_unlock_regrants_launcher(void)
 }
 
 /*
+ * A window's own buffer in a format that is not 4 bytes a pixel.  A
+ * wl_shm client may attach RGB565; the window screenshot copied its
+ * bytes verbatim and reported the buffer's width, so every consumer --
+ * the PNG writer, the IPC result, the recorder -- read width * 4 bytes
+ * a row out of a buffer half that size: a heap over-read, into a PNG
+ * handed to a model.  The screenshot is now always packed ARGB8888.
+ */
+static void
+test_window_shot_of_rgb565_is_packed(void)
+{
+	Rig r;
+	Cl *c;
+	GowlClient *gc;
+	struct wl_shm_pool *pool;
+	struct wl_buffer *buf;
+	g_autoptr(GBytes) shot = NULL;
+	gint fd, w = 0, h = 0;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	xdg_map(&r, "rgb565");
+	gc = client_titled(&r, "rgb565");
+	g_assert_nonnull(gc);
+
+	/* 64x32 at 2 bytes a pixel, all 0xffff (white). */
+	fd = memfd_create("gowl-rgb565", MFD_CLOEXEC);
+	g_assert_cmpint(fd, >=, 0);
+	g_assert_cmpint(ftruncate(fd, 64 * 2 * 32), ==, 0);
+	{
+		guint8 *map = mmap(NULL, 64 * 2 * 32, PROT_WRITE, MAP_SHARED,
+		                   fd, 0);
+
+		g_assert_true(map != MAP_FAILED);
+		memset(map, 0xff, 64 * 2 * 32);
+		munmap(map, 64 * 2 * 32);
+	}
+	pool = wl_shm_create_pool(c->shm, fd, 64 * 2 * 32);
+	buf = wl_shm_pool_create_buffer(pool, 0, 64, 32, 64 * 2,
+	                                WL_SHM_FORMAT_RGB565);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	wl_surface_attach(c->surface, buf, 0, 0);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+
+	shot = gowl_compositor_screenshot_client(r.comp, gc, &w, &h, NULL);
+	g_assert_nonnull(shot);
+	g_assert_cmpint(w, ==, 64);
+	g_assert_cmpint(h, ==, 32);
+	g_assert_cmpuint(g_bytes_get_size(shot), ==, (gsize)64 * 4 * 32);
+	/* And it is the picture: white, opaque. */
+	{
+		const guint8 *p = g_bytes_get_data(shot, NULL);
+
+		g_assert_cmpuint(p[0], >, 200);
+		g_assert_cmpuint(p[1], >, 200);
+		g_assert_cmpuint(p[2], >, 200);
+		g_assert_cmpuint(p[3], ==, 0xff);
+	}
+
+	xdg_unmap(&r);
+	rig_down(&r);
+}
+
+/*
+ * Pushes a lock frame the size of @m's layout box, as the screensaver
+ * does: a frame only counts as covering an output it is as big as.
+ */
+static void
+push_full_lock_frame(
+	Rig         *r,
+	GowlMonitor *m
+){
+	g_autofree guint8 *px = NULL;
+
+	g_assert_cmpint(m->m.width, >, 0);
+	g_assert_cmpint(m->m.height, >, 0);
+	px = g_malloc0((gsize)m->m.width * 4 * (gsize)m->m.height);
+	gowl_compositor_push_lock_frame(r->comp, gowl_monitor_get_name(m),
+	                                px, m->m.width, m->m.height,
+	                                m->m.width * 4);
+}
+
+/*
  * The solid lock backdrop stays until EVERY output has an animated lock
  * frame.  It went as soon as any one did, and the lock client draws
  * transparently over the animation: the other monitors showed the
@@ -1231,7 +1546,6 @@ test_lock_cover_waits_for_every_output(void)
 {
 	Rig r;
 	GowlMonitor *a, *b;
-	guint8 px[16 * 16 * 4];
 
 	if (!rig_up(&r, "2")) {
 		rig_down(&r);
@@ -1240,20 +1554,17 @@ test_lock_cover_waits_for_every_output(void)
 	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 2);
 	a = r.comp->monitors->data;
 	b = r.comp->monitors->next->data;
-	memset(px, 0x40, sizeof px);
 
 	gowl_compositor_set_locked(r.comp, TRUE);
 	pump(&r, 20);
 	g_assert_true(r.comp->locked_bg->node.enabled);
 
 	/* One output's frame: the other is still uncovered. */
-	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(a),
-	                                px, 16, 16, 16 * 4);
+	push_full_lock_frame(&r, a);
 	g_assert_true(r.comp->locked_bg->node.enabled);
 
 	/* Both: the animation shows. */
-	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(b),
-	                                px, 16, 16, 16 * 4);
+	push_full_lock_frame(&r, b);
 	g_assert_false(r.comp->locked_bg->node.enabled);
 
 	/* One cleared (a mode change does that): covered again. */
@@ -1261,8 +1572,7 @@ test_lock_cover_waits_for_every_output(void)
 	g_assert_true(r.comp->locked_bg->node.enabled);
 
 	/* A third output plugged in mid-lock has no frame yet. */
-	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(a),
-	                                px, 16, 16, 16 * 4);
+	push_full_lock_frame(&r, a);
 	g_assert_false(r.comp->locked_bg->node.enabled);
 	plug_output(&r);
 	g_assert_true(r.comp->locked_bg->node.enabled);
@@ -1271,6 +1581,51 @@ test_lock_cover_waits_for_every_output(void)
 	gowl_compositor_set_locked(r.comp, FALSE);
 	pump(&r, 20);
 	g_assert_false(r.comp->locked_bg->node.enabled);
+	rig_down(&r);
+}
+
+/*
+ * A lock frame covers its output only where it was pushed.  The cover
+ * used to be "a frame exists under that output's name", so rotating,
+ * rescaling or moving an output while locked left the backdrop off and
+ * the newly exposed part of the screen showed the desktop until the
+ * producer (a timer on Emacs's main thread) pushed a frame of the new
+ * size.  The compositor now brings the backdrop back on the resize.
+ */
+static void
+test_lock_cover_follows_output_resize(void)
+{
+	Rig r;
+	GowlMonitor *a, *b;
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	a = r.comp->monitors->data;
+	b = r.comp->monitors->next->data;
+
+	gowl_compositor_set_locked(r.comp, TRUE);
+	pump(&r, 20);
+	push_full_lock_frame(&r, a);
+	push_full_lock_frame(&r, b);
+	g_assert_false(r.comp->locked_bg->node.enabled);
+
+	/* A quarter turn: the frame is the old shape, so part of the
+	 * output is uncovered and the backdrop must come back now. */
+	g_assert_true(gowl_monitor_set_transform(a, 1));
+	pump(&r, 20);
+	g_assert_cmpint(a->m.width, <, a->m.height);
+	g_assert_true(r.comp->locked_bg->node.enabled);
+
+	/* A frame of the new shape covers it again. */
+	push_full_lock_frame(&r, a);
+	push_full_lock_frame(&r, b);
+	g_assert_false(r.comp->locked_bg->node.enabled);
+
+	gowl_compositor_clear_lock_frame(r.comp, NULL);
+	gowl_compositor_set_locked(r.comp, FALSE);
+	pump(&r, 20);
 	rig_down(&r);
 }
 
@@ -1285,7 +1640,6 @@ test_lock_cover_skips_powered_off(void)
 {
 	Rig r;
 	GowlMonitor *a, *b;
-	guint8 px[16 * 16 * 4];
 
 	if (!rig_up(&r, "2")) {
 		rig_down(&r);
@@ -1294,7 +1648,6 @@ test_lock_cover_skips_powered_off(void)
 	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 2);
 	a = r.comp->monitors->data;
 	b = r.comp->monitors->next->data;
-	memset(px, 0x40, sizeof px);
 
 	gowl_compositor_set_monitor_powered(r.comp, b, FALSE);
 	pump(&r, 20);
@@ -1308,8 +1661,7 @@ test_lock_cover_skips_powered_off(void)
 	g_assert_true(r.comp->locked_bg->node.enabled);
 
 	/* The one lit output's frame is all there is to wait for. */
-	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(a),
-	                                px, 16, 16, 16 * 4);
+	push_full_lock_frame(&r, a);
 	g_assert_false(r.comp->locked_bg->node.enabled);
 
 	gowl_compositor_clear_lock_frame(r.comp, NULL);
@@ -1437,6 +1789,13 @@ main(int argc, char *argv[])
 	g_test_add_func("/lifecycle/minimized-on-unplug",
 	                test_minimized_on_unplug);
 	g_test_add_func("/lifecycle/minimized-remap", test_minimized_remap);
+	g_test_add_func("/lifecycle/fullscreen-restore-box",
+	                test_fullscreen_restore_box);
+	g_test_add_func("/lifecycle/pinned-minimize-and-fullscreen",
+	                test_pinned_minimize_and_fullscreen);
+	g_test_add_func("/lifecycle/tabbed-strip", test_tabbed_strip);
+	g_test_add_func("/lifecycle/overflow-layout-min-size",
+	                test_overflow_layout_min_size);
 	g_test_add_func("/lifecycle/mirror-outlives-surface",
 	                test_mirror_outlives_surface);
 	g_test_add_func("/lifecycle/geometry-cannot-overflow",
@@ -1453,6 +1812,10 @@ main(int argc, char *argv[])
 	                test_lock_clears_popup_grab);
 	g_test_add_func("/lifecycle/lock-cover-waits-for-every-output",
 	                test_lock_cover_waits_for_every_output);
+	g_test_add_func("/lifecycle/lock-cover-follows-output-resize",
+	                test_lock_cover_follows_output_resize);
+	g_test_add_func("/lifecycle/window-shot-of-rgb565-is-packed",
+	                test_window_shot_of_rgb565_is_packed);
 	g_test_add_func("/lifecycle/teardown-while-locked",
 	                test_teardown_while_locked);
 

@@ -137,6 +137,9 @@ struct _GowlFrameSink {
 	struct wlr_scene_tree *layer;          /* borrowed */
 	GHashTable            *buffers;         /* name -> struct wlr_scene_buffer* */
 	GHashTable            *blank;           /* set: names whose frame is gone */
+	GHashTable            *boxes;           /* name -> struct wlr_box*: where
+	                                           each frame was put, and how
+	                                           big it is */
 	gboolean               keep_at_bottom;
 };
 
@@ -164,6 +167,8 @@ gowl_frame_sink_new(struct wlr_scene_tree *layer, gboolean keep_at_bottom)
 	                                       g_free, sink_value_destroy);
 	self->blank = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                     g_free, NULL);
+	self->boxes = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                     g_free, g_free);
 	return self;
 }
 
@@ -206,6 +211,15 @@ gowl_frame_sink_push(
 	if (self->keep_at_bottom)
 		wlr_scene_node_lower_to_bottom(&sb->node);
 	g_hash_table_remove(self->blank, mon_name);
+	{
+		struct wlr_box *box = g_new0(struct wlr_box, 1);
+
+		box->x = x;
+		box->y = y;
+		box->width = width;
+		box->height = height;
+		g_hash_table_replace(self->boxes, g_strdup(mon_name), box);
+	}
 	return TRUE;
 }
 
@@ -217,6 +231,7 @@ gowl_frame_sink_clear(GowlFrameSink *self, const gchar *mon_name)
 	/* The value-destroy func tears down the scene node. */
 	g_hash_table_remove(self->buffers, mon_name);
 	g_hash_table_remove(self->blank, mon_name);
+	g_hash_table_remove(self->boxes, mon_name);
 }
 
 void
@@ -226,6 +241,7 @@ gowl_frame_sink_clear_all(GowlFrameSink *self)
 		return;
 	g_hash_table_remove_all(self->buffers);
 	g_hash_table_remove_all(self->blank);
+	g_hash_table_remove_all(self->boxes);
 }
 
 gboolean
@@ -270,6 +286,31 @@ gowl_frame_sink_has_frame(GowlFrameSink *self, const gchar *mon_name)
 	       && !g_hash_table_contains(self->blank, mon_name);
 }
 
+gboolean
+gowl_frame_sink_covers(
+	GowlFrameSink *self,
+	const gchar   *mon_name,
+	gint           x,
+	gint           y,
+	gint           width,
+	gint           height
+){
+	const struct wlr_box *box;
+
+	/* A frame keeps the position and size of its last push.  An
+	 * output that was resized, rescaled, rotated or moved since is
+	 * not covered by it, however recently it was pushed: what is
+	 * outside the old box is whatever lies below the frame. */
+	if (!gowl_frame_sink_has_frame(self, mon_name))
+		return FALSE;
+	box = g_hash_table_lookup(self->boxes, mon_name);
+	if (box == NULL)
+		return FALSE;
+	return box->x <= x && box->y <= y
+	       && (gint64)box->x + box->width >= (gint64)x + width
+	       && (gint64)box->y + box->height >= (gint64)y + height;
+}
+
 void
 gowl_frame_sink_free(GowlFrameSink *self)
 {
@@ -277,5 +318,6 @@ gowl_frame_sink_free(GowlFrameSink *self)
 		return;
 	g_hash_table_destroy(self->buffers);
 	g_hash_table_destroy(self->blank);
+	g_hash_table_destroy(self->boxes);
 	g_free(self);
 }

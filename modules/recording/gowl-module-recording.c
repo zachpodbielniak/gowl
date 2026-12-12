@@ -73,7 +73,6 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <wordexp.h>
 
 #include <wayland-server-core.h>
 #include <wlr/types/wlr_output.h>
@@ -113,6 +112,9 @@ struct _GowlModuleRecording {
 	guint64     frames_dropped;    /* this recording's, for the stop line */
 	gulong      frame_rendered_id; /* signal handler id */
 	gulong      client_removed_id; /* window mode: the window going away */
+	gulong      monitor_removed_id; /* desktop mode: the output going away */
+	gint        frame_w;           /* the size ffmpeg was told, fixed */
+	gint        frame_h;
 	gint64      last_frame_us;     /* for FPS throttling */
 	gint64      frame_interval_us;
 
@@ -169,18 +171,24 @@ G_DEFINE_TYPE_WITH_CODE(GowlModuleRecording, gowl_module_recording,
  * Helpers
  * ---------------------------------------------------------------- */
 
+/*
+ * expand_path:
+ *
+ * A leading "~" or "~/" becomes the home directory; nothing else in
+ * @path is touched.  This was wordexp(), which field-splits: a path
+ * with a space in it ("~/My Videos/a.mp4") came back as its first word
+ * ("~/My") and the recording went there, and a path that expanded to
+ * no words at all handed ffmpeg a NULL in the middle of its argv.  A
+ * file name is not a shell word.
+ */
 static gchar *
 expand_path(const gchar *path)
 {
-	wordexp_t we;
-	gchar *result;
-
-	if (wordexp(path, &we, WRDE_NOCMD) != 0)
-		return g_strdup(path);
-
-	result = g_strdup(we.we_wordv[0]);
-	wordfree(&we);
-	return result;
+	if (path == NULL)
+		return g_strdup("");
+	if (path[0] == '~' && (path[1] == '\0' || path[1] == '/'))
+		return g_build_filename(g_get_home_dir(), path + 1, NULL);
+	return g_strdup(path);
 }
 
 static gchar *
@@ -612,7 +620,70 @@ on_client_removed(GowlCompositor *compositor, GObject *client,
 		recording_end_early(self, "the recorded window closed");
 }
 
-/* Lets go of the recorded window: its weak pointer and the handler. */
+/* Desktop mode: the recorded output is going away.  Without this the
+ * recording ran on with no frames at all (the capture of a gone output
+ * is NULL, skipped in silence) and the indicator said it was still
+ * recording until stopped by hand. */
+static void
+on_monitor_removed(GowlCompositor *compositor, GObject *monitor,
+                   gpointer user_data)
+{
+	GowlModuleRecording *self = GOWL_MODULE_RECORDING(user_data);
+
+	(void)compositor;
+	if (self->mode == GOWL_CAPTURE_MODE_DESKTOP && monitor != NULL
+	    && self->output_name != NULL
+	    && g_strcmp0(gowl_monitor_get_name(GOWL_MONITOR(monitor)),
+	                 self->output_name) == 0)
+		recording_end_early(self, "the recorded output is gone");
+}
+
+/*
+ * recording_fit_frame:
+ *
+ * ffmpeg is told the frame size once and reads raw bytes against it
+ * for the rest of the stream, so a frame of any other size shears
+ * every frame after it.  Sizes do change mid-recording -- a recorded
+ * window re-tiled or resized, an output's mode, scale or rotation
+ * changed, a monitor plugged in while recording all of them -- so a
+ * frame of another size is cropped or padded (black) to the size
+ * ffmpeg expects, anchored at its top-left corner.
+ *
+ * Returns: (transfer full): @frame itself when it already fits, else
+ *   a new frame of the fixed size; @frame is consumed either way
+ */
+static GBytes *
+recording_fit_frame(GowlModuleRecording *self, GBytes *frame,
+                    gint w, gint h)
+{
+	const guint8 *src;
+	guint8 *dst;
+	gsize size, row;
+	gint y, copy_w, copy_h;
+
+	src = g_bytes_get_data(frame, &size);
+	if (w == self->frame_w && h == self->frame_h
+	    && size == (gsize)w * 4 * (gsize)h)
+		return frame;
+
+	row = (gsize)self->frame_w * 4;
+	dst = g_malloc0(row * (gsize)self->frame_h);
+	copy_w = MIN(w, self->frame_w);
+	copy_h = MIN(h, self->frame_h);
+	/* Frames are packed ARGB8888; one that is not (it would have to
+	 * be smaller than it says) contributes nothing rather than an
+	 * over-read. */
+	if (copy_w > 0 && copy_h > 0 && size >= (gsize)w * 4 * (gsize)h)
+		for (y = 0; y < copy_h; y++)
+			memcpy(dst + (gsize)y * row,
+			       src + (gsize)y * (gsize)w * 4,
+			       (gsize)copy_w * 4);
+	g_bytes_unref(frame);
+	return g_bytes_new_take(dst, row * (gsize)self->frame_h);
+}
+
+/* Lets go of the recorded window and output: the window's weak pointer
+ * and the handlers that watch either go away. */
 static void
 recording_forget_target(GowlModuleRecording *self)
 {
@@ -620,6 +691,10 @@ recording_forget_target(GowlModuleRecording *self)
 		g_signal_handler_disconnect(self->compositor,
 		                            self->client_removed_id);
 	self->client_removed_id = 0;
+	if (self->monitor_removed_id != 0 && self->compositor != NULL)
+		g_signal_handler_disconnect(self->compositor,
+		                            self->monitor_removed_id);
+	self->monitor_removed_id = 0;
 	if (self->target_client != NULL)
 		g_object_remove_weak_pointer(G_OBJECT(self->target_client),
 		                             (gpointer *)&self->target_client);
@@ -700,6 +775,7 @@ on_frame_rendered(GowlCompositor *compositor, GObject *monitor,
 
 	if (frame == NULL)
 		return;
+	frame = recording_fit_frame(self, frame, w, h);
 
 	/* Into the writer's queue, never a write() here. */
 	if (rec_writer_push(self->writer, frame) == REC_PUSH_DROPPED) {
@@ -814,10 +890,29 @@ do_start(GowlModuleRecording *self,
 		return FALSE;
 	}
 
-	/* Store capture params */
+	/* Store capture params.  A desktop recording with no output named
+	 * records the output focused NOW: the name is resolved once, here.
+	 * Left NULL it meant "the focused monitor" at every frame, so the
+	 * video jumped from screen to screen as focus moved (and sheared
+	 * when the two differed in size). */
 	self->mode = mode;
 	g_free(self->output_name);
+	if (mode == GOWL_CAPTURE_MODE_DESKTOP
+	    && (output_name == NULL || output_name[0] == '\0')) {
+		GowlMonitor *sel;
+
+		sel = gowl_compositor_get_selected_monitor(self->compositor);
+		output_name = sel != NULL ? gowl_monitor_get_name(sel) : NULL;
+		if (output_name == NULL) {
+			self->output_name = NULL;
+			g_set_error_literal(error, G_IO_ERROR,
+			                    G_IO_ERROR_NOT_FOUND,
+			                    "No output to record");
+			return FALSE;
+		}
+	}
 	self->output_name = g_strdup(output_name);
+	output_name = self->output_name;
 	/* Weak: a window closing mid-recording clears it rather than
 	 * leaving the next frame to capture freed memory. */
 	recording_forget_target(self);
@@ -885,6 +980,8 @@ do_start(GowlModuleRecording *self,
 		return FALSE;
 	}
 	g_bytes_unref(probe);
+	self->frame_w = pw;
+	self->frame_h = ph;
 
 	/* Generate output path */
 	if (output_path != NULL && output_path[0] != '\0') {
@@ -1018,6 +1115,10 @@ do_start(GowlModuleRecording *self,
 		self->client_removed_id = g_signal_connect(
 		    self->compositor, "client-removed",
 		    G_CALLBACK(on_client_removed), self);
+	if (mode == GOWL_CAPTURE_MODE_DESKTOP)
+		self->monitor_removed_id = g_signal_connect(
+		    self->compositor, "monitor-removed",
+		    G_CALLBACK(on_monitor_removed), self);
 
 	/* And start the stream: an unchanging screen sends no frames until
 	 * something asks for one, and on_frame_rendered() only asks once it
@@ -1493,6 +1594,7 @@ gowl_module_recording_init(GowlModuleRecording *self)
 	self->writer           = NULL;
 	self->frames_dropped   = 0;
 	self->client_removed_id = 0;
+	self->monitor_removed_id = 0;
 	self->frame_rendered_id = 0;
 	self->last_frame_us    = 0;
 	self->frame_interval_us = 0;

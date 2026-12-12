@@ -938,7 +938,12 @@ water_finish(GowlSceneEffect *effect, GowlCompositor *self)
 	 * was away.  Forget where it was rather than hand the next advance a
 	 * gap of however long the GPU reset took. */
 	mod->last_tick_us = 0;
-	g_weak_ref_set(&mod->compositor, NULL);
+	/* The compositor weak ref is KEPT.  This runs on a GPU reset as well
+	 * as at teardown, and across a reset the compositor lives on: a
+	 * cleared ref sent a later deactivate down its no-compositor branch,
+	 * which skips the per-window cleanup, until some hook happened to
+	 * bind again.  A weak ref keeps nothing alive, and the dispatch is
+	 * closed at teardown, so nothing re-binds a dying compositor. */
 }
 
 static void

@@ -118,7 +118,7 @@ The layout registry remembers a layout per view, and the mode registers =desktop
 :PROPERTIES:
 :CUSTOM_ID: floatdesk-persistence
 :END:
-Every change is saved at once to =$XDG_STATE_HOME/gowl/floatdesk.yaml= (=~/.local/state/gowl/floatdesk.yaml=; =$GOWL_FLOATDESK_STATE= or the =state-file= setting point it elsewhere) and read back at startup, when every output is arranged so the modes are back before the first key press.
+Every change is saved at once to =$XDG_STATE_HOME/gowl/floatdesk.yaml= (=~/.local/state/gowl/floatdesk.yaml=; =$GOWL_FLOATDESK_STATE= or the =state-file= setting point it elsewhere) and read back at startup, when every output is arranged so the modes are back before the first key press.  A file that cannot be used is never saved over, and a toast says why. One that is there but *unparsable* (bad YAML, a value of the wrong shape) is moved aside to =floatdesk.yaml.bad-<unix time>= and the session starts tiled with a fresh file; if it cannot even be moved, nothing is saved that session. One written by a *newer* gowl, or one that cannot be read right now (permissions, an I/O error), is left exactly where it is and nothing is saved that session --- moving those aside stranded a good file, so running an older image once (a rollback) took the newer gowl's floating workspaces away from it.  App ids written into it (dock pins) are escaped, so a client's odd app id --- a control character, broken UTF-8 --- cannot make the file unreadable.
 
 #+begin_src yaml
 # gowl floating desktop -- written by the floatdesk module; edits are
@@ -142,7 +142,7 @@ dock:
 - Only what was set is written: an unset tag is omitted, so changing the default later still reaches it.
 - =previous-layout= is where the tag goes back to when it stops floating.
 - =dock:= holds what was changed from the dock or its commands at run time; the config's dock settings are the starting point and these win once set.
-- A file that cannot be read --- bad YAML, a =mode= that is neither =floating= nor =tiled=, a =tag= outside 1--32, a newer =version= --- is reported (a warning and a toast) and left alone: the whole load fails, the running state is unchanged, and nothing is written over the file until you change something.
+- A file that cannot be read --- bad YAML, a =mode= that is neither =floating= nor =tiled=, a =tag= outside 1--32, a newer =version= --- is reported (a warning and a toast): the whole load fails and the running state is unchanged.  An unparsable one is then moved aside (=.bad-<time>=); a newer one, or one that could not be read at all, stays where it is and is not saved over this session (=gowl_floatdesk_state_error_is_unparsable()= tells the two apart).
 - A save that fails is reported the same way, loudly; the mode still applies for this session, and the command's reply says =(not saved)=.
 
 The config's =default-floating=, when given, outranks the saved default at every start.  Leave it out to have the run-time switch (=floatdesk-default=) persist.

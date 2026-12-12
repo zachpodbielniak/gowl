@@ -102,7 +102,7 @@ static const gchar *const privileged[] = {
 	"ext_foreign_toplevel_list_v1",
 	"ext_workspace_manager_v1",
 	"zwlr_layer_shell_v1",
-	"gowl_input_capture_manager_v1",
+	"zgowl_input_capture_manager_v1",
 	"wl_drm",
 	NULL
 };

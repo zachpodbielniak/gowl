@@ -49,22 +49,73 @@ G_DEFINE_TYPE_WITH_CODE(GowlSessionDefault,
  * rule-providers can consume it directly.
  * ----------------------------------------------------------- */
 
+/*
+ * yaml_printable:
+ * @ch: a Unicode code point
+ *
+ * Whether libyaml's reader accepts @ch as it is.  Anything else in the
+ * stream -- a C0 control, DEL, a C1 control, U+FFFE/U+FFFF -- makes the
+ * WHOLE document fail to parse ("control characters are not allowed"),
+ * so one window title carrying an escape byte used to lose every window
+ * and every monitor on restore.  NEL (U+0085) is printable to libyaml
+ * but is a line break inside a scalar, so it is escaped too.
+ */
+static gboolean
+yaml_printable(gunichar ch)
+{
+	if (ch == 0x09)
+		return TRUE;
+	if (ch >= 0x20 && ch <= 0x7E)
+		return TRUE;
+	if (ch >= 0xA0 && ch <= 0xD7FF)
+		return TRUE;
+	if (ch >= 0xE000 && ch <= 0xFFFD)
+		return TRUE;
+	if (ch >= 0x10000 && ch <= 0x10FFFF)
+		return TRUE;
+	return FALSE;
+}
+
+/*
+ * append_escaped_yaml_string:
+ * @out: the document being written
+ * @s: (nullable): any bytes -- a title is whatever the client sent
+ *
+ * Appends @s as a YAML double-quoted scalar the loader can always read
+ * back.  Invalid UTF-8 (Wayland does not validate titles, Xwayland's are
+ * arbitrary bytes) is made valid first; backslash and quote are escaped,
+ * and so is every character libyaml would refuse, as \xNN, \uNNNN or
+ * \UNNNNNNNN, which its parser turns back into the character.
+ */
 static void
 append_escaped_yaml_string(GString *out, const gchar *s)
 {
-	guint i;
+	g_autofree gchar *valid = NULL;
+	const gchar *p;
 
 	if (s == NULL) {
 		g_string_append(out, "\"\"");
 		return;
 	}
 
+	valid = g_utf8_make_valid(s, -1);
 	g_string_append_c(out, '"');
-	for (i = 0; s[i] != '\0'; i++) {
-		gchar c = s[i];
-		if (c == '\\' || c == '"')
+	for (p = valid; *p != '\0'; p = g_utf8_next_char(p)) {
+		gunichar ch = g_utf8_get_char(p);
+
+		if (ch == '\\' || ch == '"') {
 			g_string_append_c(out, '\\');
-		g_string_append_c(out, c);
+			g_string_append_c(out, (gchar)ch);
+		} else if (yaml_printable(ch)) {
+			g_string_append_len(out, p,
+			                    g_utf8_next_char(p) - p);
+		} else if (ch <= 0xFF) {
+			g_string_append_printf(out, "\\x%02X", (guint)ch);
+		} else if (ch <= 0xFFFF) {
+			g_string_append_printf(out, "\\u%04X", (guint)ch);
+		} else {
+			g_string_append_printf(out, "\\U%08X", (guint)ch);
+		}
 	}
 	g_string_append_c(out, '"');
 }
@@ -124,6 +175,13 @@ gowl_session_default_save_impl(GowlSessionProvider *provider,
 		 * them back itself.  Saved here they would return as rules
 		 * floating every window of that app at the overlay's size. */
 		if (c->isoverlay)
+			continue;
+		/* The same for a staged window (an agent's, on no tag, at the
+		 * stage's size, floating -- none of it a placement anyone
+		 * chose, and its title is the agent's business, not the
+		 * session file's) and an embedded one (Emacs owns its place,
+		 * not rules). */
+		if (c->isstaged || c->isembedded)
 			continue;
 
 		app_id = gowl_client_get_app_id(c);

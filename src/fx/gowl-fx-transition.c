@@ -276,6 +276,10 @@ capture_desktop(GowlFxTransitionHost *host, GowlCompositor *self,
 			gowl_fx_vis_set(vis, &self->rec_indicator[i]->node, FALSE);
 	}
 	gowl_fx_vis_show_tags(vis, self, m, tags);
+	/* Every effect sheet parked in the scene too: a sheet is a sibling
+	 * of the layers, opaque and on top, so the overview's grid, another
+	 * transition or a magnifier would otherwise BE the picture. */
+	gowl_fx_vis_hide_sheets(vis);
 
 	ok = gowl_fx_capture(host->gl, self, m, out, divisor);
 

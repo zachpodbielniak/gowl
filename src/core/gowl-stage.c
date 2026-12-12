@@ -65,10 +65,16 @@
 #include <wlr/backend/headless.h>
 #include <wlr/backend/multi.h>
 #include <wlr/types/wlr_scene.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 /* Where the stage cells start, how big one is, and how many fit in a
  * row.  Seven rows of fourteen cells stay inside [-30000, 27344) x
@@ -126,21 +132,37 @@ typedef struct {
 	gchar                   *note;
 
 	/* The pid of the every-window entry that staged it, or 0: presenting
-	 * the window, or the program's last staged window going away, takes
+	 * the window, or the program's process exiting, takes
 	 * that entry back (see gowl_compositor_stage_pid_full()). */
 	pid_t                    every_pid;
 } GowlStage;
 
 /*
- * A pid whose next window is to be staged, and at what size.  An
- * @every entry stages each window the program maps, not only the first,
- * until it is taken back.
+ * Watches the process of an every-window entry: when it exits, its
+ * entry goes, so a process that later reuses the pid is not staged.
+ * A pidfd names the process itself, not the number, so a reuse can
+ * never be mistaken for the program.  Heap-allocated because the
+ * entry it serves moves inside its GArray.
  */
 typedef struct {
-	pid_t    pid;
-	gint     width;
-	gint     height;
-	gboolean every;
+	GowlCompositor          *compositor;
+	pid_t                    pid;
+	gint                     pidfd;
+	struct wl_event_source  *source;
+} GowlStagePidWatch;
+
+/*
+ * A pid whose next window is to be staged, and at what size.  An
+ * @every entry stages each window the program maps, not only the first,
+ * until it is taken back, one of its windows is presented, or the
+ * process exits (@watch).
+ */
+typedef struct {
+	pid_t               pid;
+	gint                width;
+	gint                height;
+	gboolean            every;
+	GowlStagePidWatch  *watch;
 } GowlStagePidEntry;
 
 /* ------------------------------------------------------------------ */
@@ -187,6 +209,90 @@ stage_parent_pid(pid_t pid)
 	if (sscanf(close_paren + 1, " %*c %d", &ppid) != 1)
 		return 0;
 	return (pid_t)ppid;
+}
+
+/* Whether @pid names a live process (a zombie counts as gone only
+ * once it is reaped; the pidfd watch sees the exit itself). */
+static gboolean
+stage_pid_alive(pid_t pid)
+{
+	if (pid <= 0)
+		return FALSE;
+	return kill(pid, 0) == 0 || errno != ESRCH;
+}
+
+static gboolean stage_drop_every(GowlCompositor *self, pid_t pid);
+
+/* The watched process exited: its every-window entry goes. */
+static gint
+stage_pid_exited(gint fd, guint32 mask, gpointer data)
+{
+	GowlStagePidWatch *w = (GowlStagePidWatch *)data;
+
+	(void)fd;
+	(void)mask;
+	g_debug("gowl: staged pid %d exited; its every-window entry goes",
+	        (gint)w->pid);
+	/* Frees @w and removes this source, which libwayland allows from
+	 * the source's own callback (it is destroyed after dispatch). */
+	stage_drop_every(w->compositor, w->pid);
+	return 0;
+}
+
+/*
+ * Starts watching @pid for its exit on the compositor's wl_event_loop
+ * (never GLib's default context: under cmacs that is Emacs's thread).
+ * NULL where there is no pidfd (not Linux, a kernel before 5.3, or the
+ * process already gone): the entry then lasts until it is taken back,
+ * a window is presented, or its last window unmaps after the process
+ * has gone (gowl_stage_client_unmapped()).
+ */
+static GowlStagePidWatch *
+stage_pid_watch_new(GowlCompositor *self, pid_t pid)
+{
+#if defined(__linux__) && defined(SYS_pidfd_open)
+	GowlStagePidWatch *w;
+	gint fd;
+
+	if (self->event_loop == NULL)
+		return NULL;
+	fd = (gint)syscall(SYS_pidfd_open, pid, 0);
+	if (fd < 0)
+		return NULL;
+	w = g_new0(GowlStagePidWatch, 1);
+	w->compositor = self;
+	w->pid = pid;
+	w->pidfd = fd;
+	w->source = wl_event_loop_add_fd(self->event_loop, fd,
+		WL_EVENT_READABLE, stage_pid_exited, w);
+	if (w->source == NULL) {
+		close(fd);
+		g_free(w);
+		return NULL;
+	}
+	return w;
+#else
+	(void)self;
+	(void)pid;
+	return NULL;
+#endif
+}
+
+/* GArray clear func: an entry that goes takes its watch with it. */
+static void
+stage_pid_entry_clear(gpointer data)
+{
+	GowlStagePidEntry *e = (GowlStagePidEntry *)data;
+	GowlStagePidWatch *w = e->watch;
+
+	e->watch = NULL;
+	if (w == NULL)
+		return;
+	if (w->source != NULL)
+		wl_event_source_remove(w->source);
+	if (w->pidfd >= 0)
+		close(w->pidfd);
+	g_free(w);
 }
 
 /* The client of @self whose staging state is @st, for the listeners. */
@@ -434,6 +540,7 @@ gowl_stage_init(GowlCompositor *self)
 	self->stage_max = GOWL_STAGE_DEFAULT_MAX;
 	self->stage_refresh_mhz = GOWL_STAGE_DEFAULT_REFRESH_MHZ;
 	self->stage_pids = g_array_new(FALSE, FALSE, sizeof(GowlStagePidEntry));
+	g_array_set_clear_func(self->stage_pids, stage_pid_entry_clear);
 
 	if (env != NULL && g_strcmp0(env, "0") == 0) {
 		g_debug("gowl: staging is off (GOWL_STAGE=0)");
@@ -754,10 +861,16 @@ gowl_stage_client_unmapped(GowlCompositor *self, GowlClient *c)
 		return;
 	stage_event(self, c, "closed");
 	gowl_compositor_emit_stage_changed(self, c, "closed", NULL);
-	/* The program's last staged window is gone (it quit, or it moved
-	 * to another compositor): its every-window entry goes too, so a
-	 * process that later reuses the pid is not staged by it. */
-	if (st->every_pid > 0 && !stage_every_left(self, st->every_pid, st))
+	/* The entry lives as long as the PROCESS, not its windows: a
+	 * splash that gives way to the main window, or a toplevel hidden
+	 * and shown again, unmaps the program's last staged window while
+	 * it carries on -- dropping the entry here put its next window on
+	 * the person's screen with the keyboard.  The pidfd watch takes the
+	 * entry back when the process exits; without one (no pidfd), it
+	 * goes here once the last window is gone AND the process with it,
+	 * so a process that later reuses the pid is not staged by it. */
+	if (st->every_pid > 0 && !stage_every_left(self, st->every_pid, st)
+	    && !stage_pid_alive(st->every_pid))
 		stage_drop_every(self, st->every_pid);
 	self->stages = g_list_remove(self->stages, st);
 	c->stage = NULL;
@@ -842,10 +955,12 @@ gowl_compositor_stage_pid(
  *
  * An @every entry is for a program moved in from another compositor
  * (gowl-hop), whose windows all map at once and which may open more
- * while it is staged.  It is taken back when one of its windows is
- * presented, when its last staged window goes away, or by
- * gowl_compositor_forget_stage_pid().  A second @every entry for the
- * same pid replaces the first.
+ * while it is staged, and for an agent's program (cmacs stage_spawn).
+ * It is taken back when one of its windows is presented, when the
+ * process @pid exits, or by gowl_compositor_forget_stage_pid() -- NOT
+ * when its last staged window unmaps, since a program whose splash or
+ * hidden toplevel goes away maps its next window soon after.  A second
+ * @every entry for the same pid replaces the first.
  */
 void
 gowl_compositor_stage_pid_full(
@@ -868,6 +983,7 @@ gowl_compositor_stage_pid_full(
 	e.width = width;
 	e.height = height;
 	e.every = every ? TRUE : FALSE;
+	e.watch = every ? stage_pid_watch_new(self, pid) : NULL;
 	g_array_append_val(self->stage_pids, e);
 }
 

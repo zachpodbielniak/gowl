@@ -36,6 +36,7 @@
 #define _GNU_SOURCE 1
 
 #include "portal-capture.h"
+#include "portal-transform.h"
 
 #include <wayland-client.h>
 #include <string.h>
@@ -102,8 +103,10 @@ struct _PortalCaptureStream {
 	gboolean stopped;
 	gboolean frame_done;     /* a `ready' since the last submit */
 	gboolean frame_failed;   /* a `failed' since the last submit */
+	guint32  transform;      /* the last frame's, a wl_output_transform */
 
 	PortalCaptureSizeFunc    on_size;
+	PortalCaptureFailedFunc  on_failed;
 	PortalCaptureReadyFunc   on_ready;
 	PortalCaptureStoppedFunc on_stopped;
 	gpointer                 user_data;
@@ -541,11 +544,19 @@ portal_capture_list_sources(PortalCapture *self, gboolean want_windows,
  * Frames
  * --------------------------------------------------------------- */
 
+/* The frame's content is in the source's buffer orientation: for an
+ * output, its native one, with the output's transform still to be
+ * applied to show it upright.  Kept for the cast (passed on to
+ * PipeWire as SPA_META_VideoTransform) and the screenshot (undone
+ * before the image is handed out). */
 static void
 frame_transform(void *data, struct ext_image_copy_capture_frame_v1 *frame,
                 uint32_t transform)
 {
-	(void)data; (void)frame; (void)transform;
+	PortalCaptureStream *self = data;
+
+	(void)frame;
+	self->transform = transform & 7u;
 }
 
 static void
@@ -592,6 +603,12 @@ frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *frame,
 	 */
 	if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
 		g_debug("capture: buffer constraints changed mid-frame");
+		/* The consumer lent a buffer for this frame and has to have
+		 * it back: nothing else returns it when the constraints come
+		 * back to what they were (a window resized there and back)
+		 * and no renegotiation follows. */
+		if (self->on_failed != NULL)
+			self->on_failed(self, self->user_data);
 		return;
 	}
 	g_warning("capture: frame failed (reason %u)", reason);
@@ -802,6 +819,20 @@ portal_capture_stream_get_format(PortalCaptureStream *stream)
 	return stream != NULL ? stream->format : 0;
 }
 
+guint32
+portal_capture_stream_get_transform(PortalCaptureStream *stream)
+{
+	return stream != NULL ? stream->transform : 0;
+}
+
+void
+portal_capture_stream_set_failed_func(PortalCaptureStream     *stream,
+                                      PortalCaptureFailedFunc  on_failed)
+{
+	if (stream != NULL)
+		stream->on_failed = on_failed;
+}
+
 void
 portal_capture_stream_get_geometry(PortalCaptureStream *stream,
                                    guint32 *width, guint32 *height)
@@ -1007,11 +1038,41 @@ portal_capture_grab(PortalCapture *self, const PortalCaptureSource *source,
 		goto out;
 	}
 	image = g_new0(PortalCaptureImage, 1);
-	image->width = stream->width;
-	image->height = stream->height;
-	image->stride = stream->width * 4u;
 	image->format = stream->format;
-	image->data = g_memdup2(map, size);
+	if (stream->transform == 0) {
+		image->width = stream->width;
+		image->height = stream->height;
+		image->stride = stream->width * 4u;
+		image->data = g_memdup2(map, size);
+	} else {
+		/* A rotated or flipped output's frame is in its native
+		 * orientation: a portrait monitor's shot came out sideways,
+		 * and an area picked in layout coordinates was cut from the
+		 * wrong place.  Undone here, once. */
+		const guint32 *src = (const guint32 *)map;
+		guint32 *dst;
+		guint32 bw = stream->width;
+		guint32 bh = stream->height;
+		guint32 lw = (stream->transform & 1u) ? bh : bw;
+		guint32 lh = (stream->transform & 1u) ? bw : bh;
+		guint32 x, y;
+
+		dst = g_malloc((gsize)lw * 4u * lh);
+		for (y = 0; y < lh; y++)
+			for (x = 0; x < lw; x++) {
+				gint64 nx, ny;
+
+				portal_transform_upright_pixel(stream->transform,
+					x, y, lw, lh, &nx, &ny);
+				dst[(gsize)y * lw + x] =
+					(nx >= 0 && ny >= 0 && nx < bw && ny < bh)
+					? src[(gsize)ny * bw + (gsize)nx] : 0u;
+			}
+		image->width = lw;
+		image->height = lh;
+		image->stride = lw * 4u;
+		image->data = (guint8 *)dst;
+	}
 
 out:
 	if (map != NULL)

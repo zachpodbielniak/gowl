@@ -1203,6 +1203,18 @@ m_window_focus(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		            "it", c->id);
 		return NULL;
 	}
+	/* A swallowed terminal is hidden behind the program it launched
+	 * until that program goes; focusing it put the keyboard into a
+	 * shell nobody could see. */
+	if (c->isswallowed) {
+		GowlClient *by = gowl_compositor_get_swallowed_by(self, c);
+
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+		            "window %u is swallowed by window %u; focus that",
+		            c->id, by != NULL ? by->id : 0);
+		g_clear_object(&by);
+		return NULL;
+	}
 	/* What the method promises (docs/ipc.org): switch to the window's
 	 * tag and output, restore it if minimized, focus it.  It went
 	 * through activation, whose default `smart' policy only marks a
@@ -2621,6 +2633,13 @@ m_monitor_focus(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	m = param_monitor(self, p, "monitor", error);
 	if (m == NULL)
 		return NULL;
+	/* A dark output (switched off, lid shut) as the selection takes
+	 * every new window onto a screen that shows nothing. */
+	if (!gowl_monitor_is_usable(m)) {
+		g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+		                    "the output is off or out of the layout");
+		return NULL;
+	}
 	self->selmon = m;
 	gowl_compositor_focus_client(self, focustop_public(self, m), TRUE);
 	if (json_object_get_boolean_member_with_default(p, "warp", FALSE))
@@ -3139,8 +3158,11 @@ m_spawn(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		return NULL;
 	}
 
-	/* env: added to (or replacing) the compositor's environment. */
-	envp = g_get_environ();
+	/* env: added to (or replacing) the compositor's environment.  An
+	 * activation token first, so that re-launching a program already
+	 * running brings it up -- and so that a caller's own env can still
+	 * replace or unset it. */
+	envp = gowl_compositor_launch_environ(self, g_get_environ());
 	if (json_object_has_member(p, "env")) {
 		JsonObject *env = json_object_get_object_member(p, "env");
 		JsonObjectIter iter;

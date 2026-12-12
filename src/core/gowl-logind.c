@@ -44,11 +44,12 @@
 #define LOCK_WAIT_US     (G_USEC_PER_SEC * 4)
 #define LOCK_POLL_US     (10 * 1000)
 
-/* What the bus thread asks the compositor thread to do.  A bitmask
- * rather than a queue: the only two requests are idempotent, and
- * collapsing a burst of them is the right answer anyway. */
-#define REQ_LOCK   (1u << 0)
-#define REQ_UNLOCK (1u << 1)
+/* What the bus thread asks the compositor thread to do.  At most one
+ * is pending: a newer request replaces an older one (see
+ * gowl_logind_merge_request()), because the two are opposites and only
+ * the last one asked for means anything. */
+#define REQ_LOCK   GOWL_LOGIND_REQ_LOCK
+#define REQ_UNLOCK GOWL_LOGIND_REQ_UNLOCK
 
 struct _GowlLogind {
 	GObject         parent_instance;
@@ -62,7 +63,8 @@ struct _GowlLogind {
 	GDBusConnection *conn;
 	gchar          *session_path;  /* our own login session object */
 	gboolean        own_session;   /* ... and whether it is ours to report on */
-	gboolean        inhibit_sleep;
+	gint            inhibit_sleep; /* atomic: set on the compositor
+	                                * thread, read on the bus thread */
 	gint            inhibit_fd;
 	guint           sleep_sub;
 	guint           lock_sub;
@@ -110,14 +112,36 @@ on_wake(int fd, uint32_t mask, void *data)
 	if (self->compositor == NULL)
 		return 0;
 
-	/* Unlock first when both arrived in one burst: a suspend that is
-	 * cancelled sends PrepareForSleep(false) with no unlock, so the only
-	 * way to see both is lock-then-unlock, and the last one wins. */
+	/* One request at most: post_request() keeps only the newest, so a
+	 * burst of opposite requests ends in whichever came last.  Running
+	 * LOCK then UNLOCK for a burst, as this used to, turned
+	 * `loginctl unlock-session' followed by a suspend's lock into an
+	 * open desktop going to sleep. */
 	if ((requests & REQ_LOCK) != 0)
 		gowl_compositor_lock_session(self->compositor);
-	if ((requests & REQ_UNLOCK) != 0)
+	else if ((requests & REQ_UNLOCK) != 0)
 		gowl_compositor_unlock_session(self->compositor);
 	return 0;
+}
+
+/**
+ * gowl_logind_merge_request:
+ * @pending: the request bits still waiting for the compositor thread
+ * @request: a new %GOWL_LOGIND_REQ_LOCK or %GOWL_LOGIND_REQ_UNLOCK
+ *
+ * The pending set after @request arrives: the newer of two opposite
+ * requests replaces the older, because lock and unlock are opposites
+ * and the session should end in the state asked for last.
+ *
+ * Returns: the new pending bits
+ */
+guint
+gowl_logind_merge_request(guint pending, guint request)
+{
+	if ((request & (REQ_LOCK | REQ_UNLOCK)) == 0)
+		return pending;
+	return (pending & ~(guint)(REQ_LOCK | REQ_UNLOCK))
+	       | (request & (REQ_LOCK | REQ_UNLOCK));
 }
 
 /* Ask the compositor thread for something, from the bus thread. */
@@ -128,7 +152,7 @@ post_request(GowlLogind *self, guint bits)
 	ssize_t w;
 
 	g_mutex_lock(&self->mutex);
-	self->requests |= bits;
+	self->requests = gowl_logind_merge_request(self->requests, bits);
 	g_mutex_unlock(&self->mutex);
 
 	if (self->wake_fd < 0)
@@ -189,7 +213,8 @@ take_inhibitor(GowlLogind *self)
 	GError       *error = NULL;
 	gint          handle = -1;
 
-	if (!self->inhibit_sleep || self->conn == NULL || self->inhibit_fd >= 0)
+	if (!g_atomic_int_get(&self->inhibit_sleep) || self->conn == NULL
+	    || self->inhibit_fd >= 0)
 		return;
 
 	reply = g_dbus_connection_call_with_unix_fd_list_sync(
@@ -394,6 +419,58 @@ bus_thread(gpointer data)
 	return NULL;
 }
 
+/* Runs on the bus thread: take or drop the inhibitor to match the
+ * setting gowl_logind_set_inhibit_sleep() stored. */
+static gboolean
+apply_inhibit(gpointer data)
+{
+	GowlLogind *self = (GowlLogind *)data;
+
+	/* Run by the shutdown drain after the loop quit: the inhibitor has
+	 * just been dropped for good, and one taken now would never be
+	 * closed. */
+	if (g_atomic_int_get(&self->stopping))
+		return G_SOURCE_REMOVE;
+	if (g_atomic_int_get(&self->inhibit_sleep))
+		take_inhibitor(self);
+	else
+		drop_inhibitor(self);
+	return G_SOURCE_REMOVE;
+}
+
+void
+gowl_logind_set_inhibit_sleep(GowlLogind *self, gboolean inhibit_sleep)
+{
+	GSource *idle;
+
+	g_return_if_fail(GOWL_IS_LOGIND(self));
+
+	inhibit_sleep = inhibit_sleep ? 1 : 0;
+	if (g_atomic_int_get(&self->inhibit_sleep) == inhibit_sleep)
+		return;
+	g_atomic_int_set(&self->inhibit_sleep, inhibit_sleep);
+
+	/* Not running: start() reads the setting.  Running: the bus
+	 * thread changes the inhibitor itself, when it next turns its
+	 * loop.  This used to be stop() + start(), and stop() JOINS the
+	 * bus thread -- which may be in its startup's synchronous bus
+	 * calls, or in a suspend's wait for a lock only this (blocked)
+	 * thread can put up.  Under cmacs that join ran under the gowl
+	 * lock and froze the whole desktop for as long.
+	 *
+	 * An idle source attached to the bus thread's own context, never
+	 * g_main_context_invoke(): before the loop runs nobody owns the
+	 * context, so invoke would acquire it and run the blocking
+	 * Inhibit call right here on the compositor thread. */
+	if (self->ctx == NULL)
+		return;
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, apply_inhibit, g_object_ref(self),
+	                      g_object_unref);
+	g_source_attach(idle, self->ctx);
+	g_source_unref(idle);
+}
+
 /* ------------------------------------------------------------------
  * Lifecycle
  * ------------------------------------------------------------------ */
@@ -434,7 +511,7 @@ gowl_logind_start(GowlLogind *self, gboolean inhibit_sleep)
 	}
 
 	g_atomic_int_set(&self->stopping, 0);
-	self->inhibit_sleep = inhibit_sleep;
+	g_atomic_int_set(&self->inhibit_sleep, inhibit_sleep ? 1 : 0);
 
 	self->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (self->wake_fd < 0) {

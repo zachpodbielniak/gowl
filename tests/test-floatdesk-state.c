@@ -331,6 +331,41 @@ test_round_trip_through_yaml(void)
 	gowl_floatdesk_state_free(b);
 }
 
+/* App ids are whatever a client sends.  A control character or broken
+ * UTF-8 in a pin was written raw, YAML refused the file at the next
+ * start, and the state it held was lost to the first save after. */
+static void
+test_odd_pins_still_load(void)
+{
+	GowlFloatdeskState *a = gowl_floatdesk_state_new();
+	GowlFloatdeskState *b = gowl_floatdesk_state_new();
+	g_autofree gchar   *text = NULL;
+	GError             *error = NULL;
+	const gchar *pins[] = { "esc\x1b[31mred", "bell\a\r\t", "bad\xff\xfeutf8",
+	                        "c1\xc2\x9b", "ok", NULL };
+	const gchar *const *got;
+
+	gowl_floatdesk_state_set_mode(a, 2, GOWL_FLOATDESK_MODE_FLOATING);
+	gowl_floatdesk_state_set_dock_pins(a, pins);
+	text = gowl_floatdesk_state_to_yaml(a);
+	g_assert_true(gowl_floatdesk_state_load_yaml(b, text, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(gowl_floatdesk_state_get_mode(b, 2), ==,
+	                GOWL_FLOATDESK_MODE_FLOATING);
+	got = gowl_floatdesk_state_get_dock_pins(b);
+	g_assert_nonnull(got);
+	/* Valid text comes back exactly; broken UTF-8 comes back valid. */
+	g_assert_cmpstr(got[0], ==, "esc\x1b[31mred");
+	g_assert_cmpstr(got[1], ==, "bell\a\r\t");
+	g_assert_true(g_utf8_validate(got[2], -1, NULL));
+	g_assert_true(g_str_has_prefix(got[2], "bad"));
+	g_assert_cmpstr(got[3], ==, "c1\xc2\x9b");
+	g_assert_cmpstr(got[4], ==, "ok");
+	g_assert_null(got[5]);
+	gowl_floatdesk_state_free(a);
+	gowl_floatdesk_state_free(b);
+}
+
 /* An empty pin list is a list the user emptied, not "not set". */
 static void
 test_empty_pins_survive(void)
@@ -375,6 +410,57 @@ test_a_bad_file_changes_nothing(void)
 
 	g_assert_cmpint(gowl_floatdesk_state_get_mode(s, 1), ==,
 	                GOWL_FLOATDESK_MODE_FLOATING);
+	gowl_floatdesk_state_free(s);
+}
+
+/* Which failures mean "this file is garbage" (it may be moved aside)
+ * and which do not: a file from a newer gowl is fine, and a read error
+ * says nothing about the file at all. */
+static void
+test_which_errors_are_unparsable(void)
+{
+	GowlFloatdeskState *s = gowl_floatdesk_state_new();
+	g_autofree gchar   *dir = g_dir_make_tmp("floatdesk-XXXXXX", NULL);
+	g_autofree gchar   *path = NULL;
+	GError             *error = NULL;
+
+	g_assert_false(gowl_floatdesk_state_error_is_unparsable(NULL));
+
+	g_assert_false(gowl_floatdesk_state_load_yaml(s, "version: 99\n",
+	                                              &error));
+	g_assert_false(gowl_floatdesk_state_error_is_unparsable(error));
+	g_clear_error(&error);
+
+	g_assert_false(gowl_floatdesk_state_load_yaml(s,
+		"version: 1\ntags:\n  - tag: 2\n    mode: sideways\n", &error));
+	g_assert_true(gowl_floatdesk_state_error_is_unparsable(error));
+	g_clear_error(&error);
+
+	g_assert_false(gowl_floatdesk_state_load_yaml(s, "- a\n- list\n",
+	                                              &error));
+	g_assert_true(gowl_floatdesk_state_error_is_unparsable(error));
+	g_clear_error(&error);
+
+	g_assert_false(gowl_floatdesk_state_load_yaml(s, "a: [unclosed\n",
+	                                              &error));
+	g_assert_true(gowl_floatdesk_state_error_is_unparsable(error));
+	g_clear_error(&error);
+
+	/* Through the file loader: the version error keeps its code under
+	 * the path prefix, and a directory where the file should be is a
+	 * read error. */
+	path = g_build_filename(dir, "floatdesk.yaml", NULL);
+	g_assert_true(g_file_set_contents(path, "version: 99\n", -1, NULL));
+	g_assert_false(gowl_floatdesk_state_load(s, path, &error));
+	g_assert_false(gowl_floatdesk_state_error_is_unparsable(error));
+	g_clear_error(&error);
+	g_unlink(path);
+	g_assert_cmpint(g_mkdir(path, 0700), ==, 0);
+	g_assert_false(gowl_floatdesk_state_load(s, path, &error));
+	g_assert_false(gowl_floatdesk_state_error_is_unparsable(error));
+	g_clear_error(&error);
+	g_rmdir(path);
+	g_rmdir(dir);
 	gowl_floatdesk_state_free(s);
 }
 
@@ -615,10 +701,14 @@ main(int argc, char *argv[])
 	                test_windows_the_mode_never_touches);
 	g_test_add_func("/floatdesk/file/round-trip",
 	                test_round_trip_through_yaml);
+	g_test_add_func("/floatdesk/state/odd-pins-still-load",
+	                test_odd_pins_still_load);
 	g_test_add_func("/floatdesk/file/empty-pins",
 	                test_empty_pins_survive);
 	g_test_add_func("/floatdesk/file/bad-file-changes-nothing",
 	                test_a_bad_file_changes_nothing);
+	g_test_add_func("/floatdesk/file/which-errors-are-unparsable",
+	                test_which_errors_are_unparsable);
 	g_test_add_func("/floatdesk/file/save-and-load",
 	                test_save_and_load_a_file);
 	g_test_add_func("/floatdesk/place/cascade",

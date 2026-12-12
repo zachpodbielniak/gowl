@@ -973,7 +973,12 @@ blur_finish(GowlSceneEffect *effect, GowlCompositor *self)
 	blur_drop_backdrops(mod);
 	g_clear_pointer(&mod->gl, gowl_fx_gl_free);
 	mod->gl_tried = FALSE;
-	g_weak_ref_set(&mod->compositor, NULL);
+	/* The compositor weak ref is KEPT.  This runs on a GPU reset as well
+	 * as at teardown, and across a reset the compositor lives on: a
+	 * cleared ref sent a later deactivate down its no-compositor branch,
+	 * which skips the per-window cleanup, until some hook happened to
+	 * bind again.  A weak ref keeps nothing alive, and the dispatch is
+	 * closed at teardown, so nothing re-binds a dying compositor. */
 }
 
 static void

@@ -119,6 +119,17 @@ gboolean gowl_frame_sink_has_blank (GowlFrameSink *self);
 gboolean gowl_frame_sink_has_frame (GowlFrameSink *self,
                                     const gchar   *mon_name);
 
+/* TRUE if MON_NAME has a frame showing (as has_frame) AND that frame,
+ * where and as big as it was last pushed, covers the layout box X, Y,
+ * WIDTH, HEIGHT.  A frame pushed before the output was resized, moved,
+ * rescaled or rotated does not. */
+gboolean gowl_frame_sink_covers    (GowlFrameSink *self,
+                                    const gchar   *mon_name,
+                                    gint           x,
+                                    gint           y,
+                                    gint           width,
+                                    gint           height);
+
 /* Destroy the sink and all its scene buffers. */
 void     gowl_frame_sink_free (GowlFrameSink *self);
 

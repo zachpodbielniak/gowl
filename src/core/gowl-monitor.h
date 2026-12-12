@@ -434,11 +434,27 @@ gboolean        gowl_monitor_set_enabled       (GowlMonitor *self,
 gdouble         gowl_monitor_get_scale         (GowlMonitor *self);
 
 /**
+ * GOWL_MONITOR_SCALE_MIN:
+ *
+ * The smallest output scale gowl_monitor_set_scale() accepts.
+ */
+#define GOWL_MONITOR_SCALE_MIN (0.25)
+
+/**
+ * GOWL_MONITOR_SCALE_MAX:
+ *
+ * The largest output scale gowl_monitor_set_scale() accepts.
+ */
+#define GOWL_MONITOR_SCALE_MAX (8.0)
+
+/**
  * gowl_monitor_set_scale:
  * @self: a #GowlMonitor
- * @scale: scale factor (e.g. 1.0, 1.5, 2.0)
+ * @scale: scale factor (e.g. 1.0, 1.5, 2.0), %GOWL_MONITOR_SCALE_MIN to
+ *   %GOWL_MONITOR_SCALE_MAX
  *
- * Sets the output scale factor.
+ * Sets the output scale factor.  A scale outside the range (or NaN) is
+ * refused.
  *
  * Returns: %TRUE on success
  */

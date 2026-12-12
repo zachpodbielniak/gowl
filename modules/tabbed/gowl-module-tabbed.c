@@ -87,6 +87,7 @@ struct _GowlModuleTabbed {
 	gulong           focus_id;
 	gulong           title_id;
 	gulong           layout_id;
+	gulong           removed_id;
 	struct wl_listener display_destroy;
 };
 
@@ -125,8 +126,12 @@ on_monitor_gone(gpointer data, GObject *where)
 	TabStrip *s = (TabStrip *)data;
 	(void)where;
 
-	/* The output took its scene nodes with it. */
-	s->node = NULL;
+	/* Normally on_monitor_removed() has dropped the strip already; this
+	 * is for a monitor that goes without being unplugged.  The strip is
+	 * a child of the compositor's TILE layer, not of anything the
+	 * output owns, so strip_free() destroys it.  The scene is still
+	 * there: on_display_destroy() empties the table (and so every weak
+	 * ref) before the scene goes. */
 	s->monitor = NULL;
 	g_hash_table_remove(s->self->strips, where);
 }
@@ -414,6 +419,71 @@ on_layout_changed(GowlCompositor *comp, GowlMonitor *m, const gchar *symbol,
 		strip_hide(s);
 }
 
+/*
+ * strip_covered:
+ *
+ * Whether something drawn above the tiling layer -- a floating or
+ * fullscreen window, a layer surface, an X11 menu -- is under the
+ * cursor at (@x, @y).  The mouse handlers run before the compositor's
+ * own hit test, and the strip lives in the TILE layer, below all of
+ * those: testing only the strip's rectangle took the click from the
+ * window drawn over it and focused a tile behind it.  The same rule
+ * as xytonode(): a surface, or a part of a visible client (its frame
+ * or a snapshot of it), counts; plain effect nodes do not.
+ */
+static gboolean
+strip_covered(GowlCompositor *comp, gdouble x, gdouble y)
+{
+	gint layer;
+
+	for (layer = GOWL_SCENE_LAYER_COUNT - 1;
+	     layer > GOWL_SCENE_LAYER_TILE; layer--) {
+		struct wlr_scene_node *node;
+		struct wlr_scene_node *pnode;
+		gdouble lx;
+		gdouble ly;
+
+		if (comp->layers[layer] == NULL)
+			continue;
+		node = wlr_scene_node_at(&comp->layers[layer]->node, x, y,
+		                         &lx, &ly);
+		if (node == NULL)
+			continue;
+		if (node->type == WLR_SCENE_NODE_BUFFER
+		    && wlr_scene_surface_try_from_buffer(
+		           wlr_scene_buffer_from_node(node)) != NULL)
+			return TRUE;
+		for (pnode = node; pnode != NULL;
+		     pnode = pnode->parent != NULL ? &pnode->parent->node : NULL) {
+			if (pnode->data != NULL && GOWL_IS_CLIENT(pnode->data)) {
+				GowlClient *c = (GowlClient *)pnode->data;
+
+				if (!c->isoverlay || c->overlay_visible)
+					return TRUE;
+				break;
+			}
+		}
+	}
+	return FALSE;
+}
+
+/*
+ * An output was unplugged.  Its strip is a child of the compositor's
+ * TILE layer, not of anything the output owns, so nothing takes it
+ * along: it stayed drawn at the old output's place, unclickable, one
+ * more per unplug.  Dropped here, while the scene is certainly alive --
+ * the monitor itself may be kept alive past this by a reference
+ * somewhere, so its finalization is too late to rely on.
+ */
+static void
+on_monitor_removed(GowlCompositor *comp, GowlMonitor *m, gpointer data)
+{
+	GowlModuleTabbed *self = GOWL_MODULE_TABBED(data);
+	(void)comp;
+
+	g_hash_table_remove(self->strips, m);
+}
+
 /* A left click on a tab focuses its window. */
 static gboolean
 handle_button(GowlMouseHandler *handler, guint button, guint state,
@@ -442,6 +512,9 @@ handle_button(GowlMouseHandler *handler, guint button, guint state,
 		if (cx < s->x || cx >= s->x + s->width || cy < s->y
 		    || cy >= s->y + s->height)
 			continue;
+		/* Strips do not overlap, so this is the only candidate. */
+		if (strip_covered(self->compositor, cx, cy))
+			return FALSE;
 		i = (guint)((cx - s->x) * s->tabs->len / s->width);
 		if (i >= s->tabs->len)
 			i = s->tabs->len - 1;
@@ -483,11 +556,14 @@ detach(GowlModuleTabbed *self)
 			g_signal_handler_disconnect(self->compositor, self->title_id);
 		if (self->layout_id != 0)
 			g_signal_handler_disconnect(self->compositor, self->layout_id);
+		if (self->removed_id != 0)
+			g_signal_handler_disconnect(self->compositor, self->removed_id);
 		g_object_remove_weak_pointer(G_OBJECT(self->compositor),
 		                             (gpointer *)&self->compositor);
 		self->compositor = NULL;
 	}
 	self->focus_id = self->title_id = self->layout_id = 0;
+	self->removed_id = 0;
 	g_hash_table_remove_all(self->strips);
 	wl_list_remove(&self->display_destroy.link);
 	wl_list_init(&self->display_destroy.link);
@@ -526,6 +602,8 @@ on_startup(GowlStartupHandler *handler, gpointer compositor)
 	                                  G_CALLBACK(on_focus_changed), self);
 	self->layout_id = g_signal_connect(compositor, "layout-changed",
 	                                   G_CALLBACK(on_layout_changed), self);
+	self->removed_id = g_signal_connect(compositor, "monitor-removed",
+	                                    G_CALLBACK(on_monitor_removed), self);
 	self->display_destroy.notify = on_display_destroy;
 	wl_display_add_destroy_listener(gowl_compositor_get_wl_display(compositor),
 	                                &self->display_destroy);

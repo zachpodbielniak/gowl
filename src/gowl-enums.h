@@ -297,7 +297,9 @@ GType gowl_client_state_get_type(void) G_GNUC_CONST;
  * @GOWL_ACTION_FOCUS_CLIENT: Find a window and jump to it: view its
  *   tags on its monitor, select that monitor and give it focus.  The
  *   argument is "app-id:GLOB" or "title:GLOB"; a bare GLOB is an
- *   app-id.  The first match in the client list wins.
+ *   app-id.  The first match in the client list wins.  "id:N" names one
+ *   window by its id, and is refused (the action reports it did not
+ *   run) for a staged, embedded, swallowed or hidden overlay window.
  * @GOWL_ACTION_TOGGLE_POINTER_CONFINE: Confine the pointer to the
  *   focused window, or let it go.  The argument may be "on", "off" or
  *   nothing, which toggles.  Compositor-initiated, so it works for a

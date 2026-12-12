@@ -35,6 +35,8 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/util/box.h>
 
@@ -229,6 +231,98 @@ test_late_map_after_switching_off(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(f->term->tags, ==, 1);
 }
 
+/* The terminal's exit is watched without a timer.  It used to be polled
+ * with waitpid() every 50 ms for as long as the terminal ran -- the
+ * whole session, for a dropdown -- so the compositor thread woke twenty
+ * times a second forever.  With a pidfd the loop sleeps until the exit:
+ * a dispatch with nothing to do waits out its whole timeout. */
+static void
+test_child_watch_does_not_poll(Fixture *f, gconstpointer data)
+{
+	struct wl_event_loop *loop;
+	gint64 start;
+	gint64 elapsed;
+	gint   i;
+
+	(void)data;
+	if (f->module == NULL)
+		return;
+	g_assert_true(gowl_dropdown_provider_toggle_by_name(
+		GOWL_DROPDOWN_PROVIDER(f->module), "term"));
+	f->pid = g_array_index(f->comp->prefloat_hints, HintMirror, 0).pid;
+	loop = wl_display_get_event_loop(f->display);
+
+	/* A kernel without pidfd_open() gets the fallback poll. */
+	{
+#ifdef SYS_pidfd_open
+		gint probe = (gint)syscall(SYS_pidfd_open, f->pid, 0);
+
+		if (probe < 0) {
+			g_test_skip("no pidfd_open(): the fallback poll is in use");
+			return;
+		}
+		close(probe);
+#else
+		g_test_skip("no pidfd_open(): the fallback poll is in use");
+		return;
+#endif
+	}
+
+	start = g_get_monotonic_time();
+	wl_event_loop_dispatch(loop, 300);
+	elapsed = g_get_monotonic_time() - start;
+	g_assert_cmpint(elapsed, >=, 250 * 1000);
+
+	/* And the exit is still seen: the hint is cancelled once it goes. */
+	kill(f->pid, SIGKILL);
+	for (i = 0; i < 50 && f->comp->prefloat_hints->len > 0; i++)
+		wl_event_loop_dispatch(loop, 100);
+	g_assert_cmpuint(f->comp->prefloat_hints->len, ==, 0);
+	/* Reaped by the module, so nothing is left for teardown to wait on. */
+	g_assert_cmpint(waitpid(f->pid, NULL, WNOHANG), ==, -1);
+	f->pid = 0;
+}
+
+/* Process state letter from /proc/PID/stat, or 0 when it is gone. */
+static gchar
+proc_state(pid_t pid)
+{
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *paren;
+
+	path = g_strdup_printf("/proc/%d/stat", (gint)pid);
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	paren = strrchr(text, ')');
+	if (paren == NULL || paren[1] == '\0' || paren[2] == '\0')
+		return 0;
+	return paren[2];
+}
+
+/* The module going away while its terminal runs leaves nobody to wait
+ * on the terminal: it was spawned G_SPAWN_DO_NOT_REAP_CHILD.  It used to
+ * stay a zombie for the life of the compositor. */
+static void
+test_freed_entry_reaps_its_child(Fixture *f, gconstpointer data)
+{
+	gint i;
+
+	(void)data;
+	if (f->module == NULL)
+		return;
+	g_assert_true(gowl_dropdown_provider_toggle_by_name(
+		GOWL_DROPDOWN_PROVIDER(f->module), "term"));
+	f->pid = g_array_index(f->comp->prefloat_hints, HintMirror, 0).pid;
+	g_clear_object(&f->module);
+
+	kill(f->pid, SIGKILL);
+	for (i = 0; i < 100 && proc_state(f->pid) != 0; i++)
+		g_usleep(20 * 1000);
+	g_assert_cmpint(proc_state(f->pid), ==, 0);
+	f->pid = 0;
+}
+
 #define ADD(path, fn) \
 	g_test_add("/dropdown-module/" path, Fixture, NULL, \
 	           fixture_setup, fn, fixture_teardown)
@@ -241,6 +335,8 @@ main(int argc, char **argv)
 	ADD("switching-off-gives-the-window-back",
 	    test_switching_off_gives_the_window_back);
 	ADD("late-map-after-switching-off", test_late_map_after_switching_off);
+	ADD("child-watch-does-not-poll", test_child_watch_does_not_poll);
+	ADD("freed-entry-reaps-its-child", test_freed_entry_reaps_its_child);
 
 	return g_test_run();
 }

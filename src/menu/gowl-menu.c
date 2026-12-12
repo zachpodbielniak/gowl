@@ -1351,16 +1351,30 @@ provider_windows(GPtrArray *out, GowlCompositor *comp)
 
 		if (c == NULL)
 			continue;
+		/* Only windows a row can take you to.  A staged (agent)
+		 * window is off every window list until the person presents
+		 * it (stage.org); an embedded one belongs to its host; a
+		 * hidden overlay is its module's to show; a swallowed
+		 * terminal hides behind the program it started.  They were
+		 * all listed, as rows that did nothing when chosen. */
+		if (c->isstaged || c->isembedded || c->isswallowed
+		    || (c->isoverlay && !c->overlay_visible))
+			continue;
 		title  = gowl_client_get_title(c);
 		app_id = gowl_client_get_app_id(c);
 		id     = g_strdup_printf("%u", gowl_client_get_id(c));
+		/* focus-client id:N is show_client(): its tags viewed, its
+		 * output selected, focus given, a minimized one restored.
+		 * The row ran `focus ID', which is a program's activation
+		 * request: under the default `smart' policy a window on
+		 * another tag or output was only marked urgent. */
 		provider_add(out, id, "\xf3\xb0\xa3\x86",
 		             title != NULL && *title != '\0'
 		                 ? title
 		                 : (app_id != NULL ? app_id : "window"),
 		             app_id, NULL, c == focused,
-		             GOWL_ACTION_IPC_COMMAND,
-		             g_strdup_printf("focus %s", id));
+		             GOWL_ACTION_FOCUS_CLIENT,
+		             g_strdup_printf("id:%s", id));
 	}
 }
 
@@ -3139,6 +3153,31 @@ history_save(GowlMenu *self)
 		                       route, rec->count, rec->last);
 	}
 	g_file_set_contents(path, out->str, -1, NULL);
+
+	/* The table in memory is bounded the same way.  Only the file was,
+	 * so every route ever chosen stayed in it, re-sorted on every
+	 * activation.  From the end: the routes are borrowed from the table
+	 * and the ones still to be read must stay alive. */
+	for (i = routes->len; i > GOWL_MENU_HISTORY_MAX; i--)
+		g_hash_table_remove(self->history,
+		                    g_ptr_array_index(routes, i - 1));
+}
+
+/*
+ * Providers whose row ids mean nothing in another session: a window id
+ * restarts from 1 with every session, a tray item's key names a bus
+ * connection, a clipboard row an entry of a history that moves.  A
+ * route through one of them is not remembered -- written to
+ * menu-recent.tsv it came back next session as a "Recent" row for
+ * whatever unrelated window now had that id -- and one already in the
+ * file is not shown.
+ */
+static gboolean
+provider_ids_are_session_local(const gchar *provider)
+{
+	return g_strcmp0(provider, "windows") == 0
+	       || g_strcmp0(provider, "tray") == 0
+	       || g_strcmp0(provider, "clipboard") == 0;
 }
 
 void
@@ -3239,7 +3278,8 @@ row_for_route(GowlMenu *self, GowlCompositor *comp, const gchar *route)
 		guint i;
 
 		if (parent == NULL || parent->provider == NULL || leaf == NULL
-		    || parent->is_private)
+		    || parent->is_private
+		    || provider_ids_are_session_local(parent->provider))
 			return NULL;
 		rows = provider_run(self, parent->provider, comp);
 		for (i = 0; rows != NULL && i < rows->len; i++) {
@@ -4006,14 +4046,27 @@ gowl_menu_activate(GowlMenu *self, GowlCompositor *comp, const gchar *route,
 		const gchar *leaf = strrchr(route != NULL ? route : "", '.');
 
 		if (parent != NULL && parent->provider != NULL && leaf != NULL) {
-			GowlMenuResult r = activate_provider_row(self, comp,
-			                                         parent, leaf + 1);
+			GowlMenuResult r;
+			/* Read and copied BEFORE the row runs, as the tree-entry
+			 * branch below does and for its reason: a provider row
+			 * can carry any action (the keybinds provider runs the
+			 * bind's own), one that reloads the menu frees `parent',
+			 * and @route may be a string the reload frees too.  The
+			 * flag was read after the run: a use-after-free in the
+			 * compositor process. */
+			gboolean remember = !parent->is_private
+				&& !provider_ids_are_session_local(parent->provider);
+			g_autofree gchar *used = g_strdup(route);
+			g_autofree gchar *row_id = g_strdup(leaf + 1);
+
+			r = activate_provider_row(self, comp, parent, row_id);
 
 			/* Not remembered for a private submenu: "recent" is on
 			 * the front page, and what was pasted from the
-			 * clipboard is not the front page's business. */
-			if (r != GOWL_MENU_RESULT_NONE && !parent->is_private)
-				gowl_menu_note_used(self, route);
+			 * clipboard is not the front page's business.  Nor for
+			 * a provider whose ids do not outlive the session. */
+			if (r != GOWL_MENU_RESULT_NONE && remember)
+				gowl_menu_note_used(self, used);
 			return r;
 		}
 		return GOWL_MENU_RESULT_NONE;

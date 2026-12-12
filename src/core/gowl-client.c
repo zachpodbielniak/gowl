@@ -395,7 +395,9 @@ gowl_client_get_tags(GowlClient *self)
  * @self: a #GowlClient
  * @tags: the new tag bitmask
  *
- * Sets the tag bitmask and emits "tags-changed" if it differs.
+ * Sets the tag bitmask and emits "tags-changed" if it differs.  A
+ * swallowed terminal or a minimized window stays on no tag: @tags
+ * become the tags it returns to when it comes back.
  */
 void
 gowl_client_set_tags(
@@ -414,6 +416,20 @@ gowl_client_set_tags(
 		tags &= gowl_compositor_get_tag_mask(self->compositor);
 		if (tags == 0)
 			return;
+	}
+
+	/* A swallowed terminal and a minimized window are hidden by being
+	 * on no tag, with the tags they come back to kept aside.  Writing
+	 * real tags here put them back on screen while still flagged
+	 * hidden -- a terminal beside the program in its place, still
+	 * "swallowed".  The tags asked for become the ones they return
+	 * to, the way setmon() treats them. */
+	if (tags != 0 && (self->isswallowed || self->isminimized)) {
+		if (self->isswallowed)
+			self->swallow_tags = tags;
+		else
+			self->minimized_tags = tags;
+		return;
 	}
 
 	old_tags = self->tags;
@@ -1198,6 +1214,11 @@ gowl_client_set_visible(
 ){
 	g_return_if_fail(GOWL_IS_CLIENT(self));
 
+	/* An effect sheet holding this window down takes the change over
+	 * and applies it when it goes (cmacs hiding an embedded window
+	 * mid-transition must stay hidden afterwards). */
+	if (gowl_fx_sheet_claim_visibility(self, visible))
+		return;
 	if (self->scene != NULL)
 		wlr_scene_node_set_enabled(&self->scene->node, visible);
 }
@@ -1225,6 +1246,14 @@ gowl_client_set_embedded(
 	g_return_if_fail(GOWL_IS_CLIENT(self));
 	was = self->isembedded;
 	self->isembedded = embedded ? TRUE : FALSE;
+
+	/* A move or resize in progress lets go: the window's place is
+	 * Emacs's from now on, and the grab would go on placing it until
+	 * the button came up and then setmon() it onto an output.
+	 * begin_interactive() refuses an embedded window; this is the same
+	 * rule for one embedded mid-drag. */
+	if (self->isembedded && !was && self->compositor != NULL)
+		gowl_compositor_abandon_interactive(self->compositor, self);
 
 	/* Embedding is usually decided after map (M-x gowl-embed-client,
 	 * an xwidget view), and unembedding always is.  An embedded window

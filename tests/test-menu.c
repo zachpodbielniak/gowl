@@ -1726,6 +1726,145 @@ test_recent_remembers_and_ranks(void)
 	g_object_unref(comp);
 }
 
+/* ── The windows provider ───────────────────────────────────────── */
+
+/*
+ * Windows > Focus a window lists only windows a row can take you to, and
+ * a row takes you there: the window's tag is viewed.  The row ran
+ * `focus ID', xdg-activation's policy, which under the default `smart'
+ * only marked a window on another tag urgent; and staged (agent),
+ * embedded, swallowed and hidden-overlay windows were listed as rows
+ * that did nothing.
+ */
+static void
+test_windows_rows_go_to_the_window(void)
+{
+	g_autoptr(GowlMenu) menu = gowl_menu_new();
+	GowlCompositor *comp = bare_compositor();
+	GowlMonitor    *mon = g_object_new(GOWL_TYPE_MONITOR, NULL);
+	GowlClient     *c[5];
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autofree gchar *route = NULL;
+	g_autofree gchar *staged_route = NULL;
+	guint i;
+
+	g_assert_true(gowl_menu_load_data(menu,
+		"menu:\n"
+		"  - {id: windows, label: Windows, provider: windows}\n",
+		FALSE, NULL));
+
+	mon->tagset[mon->seltags] = 1;
+	comp->selmon = mon;
+	comp->monitors = g_list_append(NULL, mon);
+	for (i = 0; i < G_N_ELEMENTS(c); i++) {
+		c[i] = gowl_client_new();
+		c[i]->mon = mon;
+		c[i]->tags = 1;
+		comp->clients = g_list_append(comp->clients, c[i]);
+		comp->fstack = g_list_append(comp->fstack, c[i]);
+	}
+	gowl_client_set_title(c[0], "Here");
+	gowl_client_set_title(c[1], "On tag two");
+	c[1]->tags = 2;
+	c[2]->isstaged = TRUE;          /* an agent's, never on a list */
+	c[2]->tags = 0;
+	c[3]->isoverlay = TRUE;         /* a stowed scratchpad */
+	c[3]->overlay_visible = FALSE;
+	c[3]->tags = 0;
+	c[4]->isswallowed = TRUE;
+	c[4]->tags = 0;
+
+	rows = gowl_menu_list(menu, comp, "windows");
+	g_assert_nonnull(rows);
+	g_assert_cmpuint(rows->len, ==, 2);
+	g_assert_nonnull(row_named(rows, "Here"));
+	g_assert_nonnull(row_named(rows, "On tag two"));
+
+	/* Chosen, it views the window's tag. */
+	route = g_strdup_printf("windows.%u", gowl_client_get_id(c[1]));
+	g_assert_cmpint(gowl_menu_activate(menu, comp, route, NULL), ==,
+	                GOWL_MENU_RESULT_RAN);
+	g_assert_cmpuint(mon->tagset[mon->seltags], ==, 2);
+
+	/* A staged window's route names nothing. */
+	staged_route = g_strdup_printf("windows.%u", gowl_client_get_id(c[2]));
+	g_assert_cmpint(gowl_menu_activate(menu, comp, staged_route, NULL), ==,
+	                GOWL_MENU_RESULT_NONE);
+
+	g_clear_pointer(&comp->fstack, g_list_free);
+	g_clear_pointer(&comp->clients, g_list_free);
+	g_clear_pointer(&comp->monitors, g_list_free);
+	comp->selmon = NULL;
+	for (i = 0; i < G_N_ELEMENTS(c); i++) {
+		c[i]->mon = NULL;
+		g_object_unref(c[i]);
+	}
+	g_object_unref(comp);
+	g_object_unref(mon);
+}
+
+/*
+ * A window id means nothing in the next session -- ids restart from 1 --
+ * so a windows route is neither recorded nor, if an older gowl wrote one
+ * into the file, shown as Recent: it came back as whichever unrelated
+ * window now had that id.  And the history in memory is bounded like the
+ * file; only the file was.
+ */
+static void
+test_recent_skips_session_local_rows(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("gowl-menu-hist-XXXXXX", NULL);
+	g_autofree gchar *file = g_build_filename(dir, "recent.tsv", NULL);
+	g_autofree gchar *body = NULL;
+	GowlCompositor *comp = bare_compositor();
+	GowlClient     *w = gowl_client_new();
+	g_autoptr(GowlMenu) menu = NULL;
+	g_autoptr(GPtrArray) recent = NULL;
+	guint i, kept;
+
+	g_unsetenv("GOWL_MENU_NO_HISTORY");
+	g_setenv("GOWL_MENU_HISTORY", file, TRUE);
+	comp->clients = g_list_append(NULL, w);
+	gowl_client_set_title(w, "Unrelated");
+
+	/* What an older gowl left behind: the route of window `w' now. */
+	body = g_strdup_printf("windows.%u\t3\t%" G_GINT64_FORMAT "\n",
+	                       gowl_client_get_id(w),
+	                       g_get_real_time() / G_USEC_PER_SEC);
+	g_assert_true(g_file_set_contents(file, body, -1, NULL));
+
+	menu = gowl_menu_new();
+	g_assert_true(gowl_menu_load_data(menu,
+		"menu:\n"
+		"  - {id: windows, label: Windows, provider: windows}\n",
+		FALSE, NULL));
+	recent = gowl_menu_recent(menu, comp, 5);
+	g_assert_cmpuint(recent->len, ==, 0);
+
+	/* Bounded in memory: of 210 routes, the 200 the file keeps. */
+	for (i = 0; i < 210; i++) {
+		g_autofree gchar *r = g_strdup_printf("x.r%u", i);
+
+		gowl_menu_note_used(menu, r);
+	}
+	kept = 0;
+	for (i = 0; i < 210; i++) {
+		g_autofree gchar *r = g_strdup_printf("x.r%u", i);
+
+		if (gowl_menu_get_uses(menu, r) > 0)
+			kept++;
+	}
+	g_assert_cmpuint(kept, <=, 200);
+
+	gowl_menu_forget_history(menu);
+	g_setenv("GOWL_MENU_NO_HISTORY", "1", TRUE);
+	g_unsetenv("GOWL_MENU_HISTORY");
+	g_rmdir(dir);
+	g_clear_pointer(&comp->clients, g_list_free);
+	g_object_unref(w);
+	g_object_unref(comp);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1810,6 +1949,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/menu/typed-rows-activate", test_typed_rows_activate);
 	g_test_add_func("/menu/recent-remembers-and-ranks",
 	                test_recent_remembers_and_ranks);
+	g_test_add_func("/menu/recent-skips-session-local-rows",
+	                test_recent_skips_session_local_rows);
+	g_test_add_func("/menu/windows-rows-go-to-the-window",
+	                test_windows_rows_go_to_the_window);
 	g_test_add_func("/menu/an-unknown-route-does-nothing",
 	                test_an_unknown_route_does_nothing);
 

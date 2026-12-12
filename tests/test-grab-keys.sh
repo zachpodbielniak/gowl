@@ -83,9 +83,11 @@ fi
 c="$root/src/menu/gowl-menu.c"
 grep -q 'c->provider != NULL && !c->is_private' "$c" \
 	|| say "search_walk no longer skips a private provider's rows"
-grep -q 'GOWL_MENU_RESULT_NONE && !parent->is_private' "$c" \
-	|| say "activating a private row is written to the menu history"
-grep -q '|| parent->is_private)' "$c" \
+if ! grep -q 'gboolean remember = !parent->is_private' "$c" ||
+   ! grep -q 'GOWL_MENU_RESULT_NONE && remember' "$c"; then
+	say "activating a private row is written to the menu history"
+fi
+grep -q '|| parent->is_private$' "$c" \
 	|| say "\"recent\" can show a private provider's row"
 
 # --- a private recording publishes no token ---

@@ -676,6 +676,24 @@ gowl_monitor_set_mode(
 		}
 	}
 
+	/*
+	 * An output that is off (lid, `wlr-randr --off', `enabled: false',
+	 * DPMS) is not switched on by a mode change: that lit it outside
+	 * the layout, holding no windows and showing a stale scene, and a
+	 * blanked one lit up while still marked powered off.  The mode is
+	 * kept for when it comes back -- gowl_monitor_set_enabled() and the
+	 * DPMS wake both restore it -- the way a position set while it is
+	 * away is.
+	 */
+	if (!self->wlr_output->enabled) {
+		self->power_mode = match;
+		self->power_width = match != NULL ? match->width : width;
+		self->power_height = match != NULL ? match->height : height;
+		self->power_refresh = match != NULL ? match->refresh
+		                                    : refresh_mhz;
+		return TRUE;
+	}
+
 	wlr_output_state_init(&state);
 
 	if (match != NULL)
@@ -685,7 +703,8 @@ gowl_monitor_set_mode(
 		                                 refresh_mhz);
 
 	/* The Wayland backend (nested compositors) requires enabled
-	 * to be set alongside mode changes for the commit to succeed. */
+	 * to be set alongside mode changes for the commit to succeed.
+	 * Only ever on an output that is already on: see above. */
 	wlr_output_state_set_enabled(&state, TRUE);
 
 	ok = wlr_output_commit_state(self->wlr_output, &state);
@@ -825,20 +844,46 @@ gowl_monitor_set_enabled(
 	if (self->wlr_output == NULL)
 		return FALSE;
 
+	/* What to come back to, kept like a DPMS power-off keeps it: only
+	 * from a running output, so one switched off twice (or blanked
+	 * first) keeps what the first time saved. */
+	if (!enabled && self->wlr_output->enabled) {
+		self->power_mode = self->wlr_output->current_mode;
+		self->power_width = self->wlr_output->width;
+		self->power_height = self->wlr_output->height;
+		self->power_refresh = self->wlr_output->refresh;
+	}
+
 	wlr_output_state_init(&state);
 	wlr_output_state_set_enabled(&state, enabled);
 
-	/* Powering an output back on needs a mode: the DRM backend rejects
+	/*
+	 * Powering an output back on needs a mode: the DRM backend rejects
 	 * an enable commit on a connector with no active mode (the case
-	 * after it was disabled, e.g. for a closed laptop lid).  Re-apply
-	 * the preferred mode; outputs with no mode list (nested Wayland)
-	 * keep the size from their first configure. */
-	if (enabled) {
+	 * after it was disabled, e.g. for a closed laptop lid).  The mode
+	 * it ran at when it went off, or one set while it was off
+	 * (gowl_monitor_set_mode() keeps it here); the preferred mode only
+	 * when nothing was kept.  Outputs with no mode list (nested
+	 * Wayland) keep the size from their first configure.
+	 *
+	 * An output that is already on gets no mode at all.  This used to
+	 * force the preferred mode on every enable, so `enabled: true'
+	 * beside `width/height' in `monitors:' set the mode and then
+	 * undid it in the same apply, and every IPC `enabled: true' reset
+	 * a mode somebody had chosen.
+	 */
+	if (enabled && !self->wlr_output->enabled) {
 		struct wlr_output_mode *mode;
 
-		mode = wlr_output_preferred_mode(self->wlr_output);
+		mode = self->power_mode != NULL ? self->power_mode
+		       : self->power_width > 0 ? NULL
+		       : wlr_output_preferred_mode(self->wlr_output);
 		if (mode != NULL)
 			wlr_output_state_set_mode(&state, mode);
+		else if (self->power_width > 0 && self->power_height > 0)
+			wlr_output_state_set_custom_mode(&state,
+				self->power_width, self->power_height,
+				self->power_refresh);
 	}
 
 	ok = wlr_output_commit_state(self->wlr_output, &state);
@@ -1082,6 +1127,7 @@ gowl_monitor_set_hdr(
 	guint32 chosen_format = 0;
 	gsize tested = 0;
 	gboolean ok;
+	gint want_bpc = 0;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
 	/* NULL once the output is unplugged: a gone monitor, not a bug. */
@@ -1109,7 +1155,12 @@ gowl_monitor_set_hdr(
 		if (self->hdr_enabled == enable
 		    && (!enable || want == self->hdr_bpc_committed))
 			return TRUE;
-		self->hdr_bpc_committed = enable ? want : 0;
+		/* Recorded only once the commit below succeeds: written here,
+		 * a refused re-commit at a new depth left the old depth on
+		 * screen while this said the new one, and every later call
+		 * took the early return above -- the setting could never be
+		 * applied again without toggling HDR off and on. */
+		want_bpc = enable ? want : 0;
 	}
 	if (enable && !gowl_monitor_supports_hdr(self)) {
 		g_message("%s cannot do HDR: the output advertises no "
@@ -1326,6 +1377,7 @@ gowl_monitor_set_hdr(
 	}
 
 	self->hdr_enabled = enable;
+	self->hdr_bpc_committed = want_bpc;
 	self->hdr_format = enable ? chosen_format : 0;
 	if (enable && chosen_format == 0)
 		g_warning("%s: HDR on, but only at 8 bits per channel -- the "
@@ -1403,6 +1455,19 @@ gowl_monitor_set_scale(
 	/* NULL once the output is unplugged: a gone monitor, not a bug. */
 	if (self->wlr_output == NULL)
 		return FALSE;
+
+	/* The IPC's bound, here so every caller has it: Lisp and D-Bus
+	 * passed any double, and 0, a negative, NaN or a tiny scale reached
+	 * output->scale, which the layout box divides by -- a garbage box
+	 * for the layout, the cursor clamp and every arrange.  Written so
+	 * NaN fails it too. */
+	if (!(scale >= GOWL_MONITOR_SCALE_MIN
+	      && scale <= GOWL_MONITOR_SCALE_MAX)) {
+		g_message("%s: scale %g refused (%g to %g)",
+		          gowl_monitor_get_name(self), scale,
+		          GOWL_MONITOR_SCALE_MIN, GOWL_MONITOR_SCALE_MAX);
+		return FALSE;
+	}
 
 	wlr_output_state_init(&state);
 	wlr_output_state_set_scale(&state, (float)scale);

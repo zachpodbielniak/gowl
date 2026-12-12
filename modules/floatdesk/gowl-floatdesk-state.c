@@ -392,17 +392,34 @@ yaml_quote(
 	GString     *out,
 	const gchar *text
 ){
+	g_autofree gchar *valid = NULL;
 	const gchar *p;
 
+	/* An app id is whatever string a client sent.  YAML refuses
+	 * invalid UTF-8 and every non-printable character, and a file
+	 * that does not parse is a file whose whole state is lost; so the
+	 * text is made valid and each non-printable character is written
+	 * as an escape, which the loader turns back into it. */
+	if (!g_utf8_validate(text, -1, NULL))
+		text = valid = g_utf8_make_valid(text, -1);
+
 	g_string_append_c(out, '"');
-	for (p = text; *p != '\0'; p++) {
-		if (*p == '"' || *p == '\\')
+	for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+		gunichar ch = g_utf8_get_char(p);
+
+		if (ch == '"' || ch == '\\') {
 			g_string_append_c(out, '\\');
-		if (*p == '\n') {
+			g_string_append_c(out, (gchar)ch);
+		} else if (ch == '\n') {
 			g_string_append(out, "\\n");
-			continue;
+		} else if (ch < 0x20 || ch == 0x7f
+		           || (ch >= 0x80 && ch <= 0x9f && ch != 0x85)) {
+			g_string_append_printf(out, "\\x%02x", (guint)ch);
+		} else if (ch == 0xfeff || ch == 0xfffe || ch == 0xffff) {
+			g_string_append_printf(out, "\\u%04x", (guint)ch);
+		} else {
+			g_string_append_len(out, p, g_utf8_next_char(p) - p);
 		}
-		g_string_append_c(out, *p);
 	}
 	g_string_append_c(out, '"');
 }
@@ -786,6 +803,21 @@ gowl_floatdesk_state_load(
 		g_propagate_prefixed_error(error, local, "%s: ", path);
 		return FALSE;
 	}
+	return TRUE;
+}
+
+gboolean
+gowl_floatdesk_state_error_is_unparsable(const GError *error)
+{
+	if (error == NULL)
+		return FALSE;
+	/* Reading the file failed: its content was never seen. */
+	if (error->domain == G_FILE_ERROR)
+		return FALSE;
+	if (error->domain == GOWL_FLOATDESK_STATE_ERROR)
+		return error->code == GOWL_FLOATDESK_STATE_ERROR_PARSE;
+	/* Anything else came out of the YAML parser, which only ever
+	 * sees the text: the text is the problem. */
 	return TRUE;
 }
 

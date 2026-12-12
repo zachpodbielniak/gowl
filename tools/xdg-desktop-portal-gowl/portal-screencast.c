@@ -95,6 +95,7 @@ typedef struct {
 	/* A Start waiting on the chooser, withdrawn if the session goes
 	 * first.  Not owned: the pick's StartOp owns it. */
 	PortalRequest    *pending;
+	guint             ended_idle;   /* the close for an ended stream */
 } ScreenCastSession;
 
 struct _PortalScreenCast {
@@ -105,6 +106,7 @@ struct _PortalScreenCast {
 	PortalRestore   *restore;
 	gboolean         can_window;
 	GHashTable      *sessions;   /* handle -> ScreenCastSession* */
+	guint            owner_sub;  /* NameOwnerChanged, for mode-1 grants */
 };
 
 static GDBusNodeInfo *sc_node_info;
@@ -202,6 +204,10 @@ session_destroy(gpointer data)
 
 	if (session == NULL)
 		return;
+	/* A close already on its way for an ended stream: this is it, or
+	 * the session went first by another road. */
+	if (session->ended_idle != 0)
+		g_source_remove(session->ended_idle);
 	/* A Start still choosing for this session is withdrawn; its
 	 * completion finds the session gone and answers cancelled. */
 	if (session->pending != NULL)
@@ -221,6 +227,36 @@ session_destroy(gpointer data)
 	g_free(session->app_id);
 	g_free(session->restore_token);
 	g_free(session);
+}
+
+/*
+ * The source of a running cast went away -- the window closed, the
+ * output was unplugged, the compositor refused it.  The stream will
+ * never produce another frame, so the session is closed, which emits
+ * Closed: the application learns its cast is over instead of showing
+ * the last frame for ever.  Deferred to an idle: this runs inside the
+ * stream's own callback, and closing the session frees the stream.
+ */
+static gboolean
+close_ended_session(gpointer data)
+{
+	ScreenCastSession *session = data;
+
+	session->ended_idle = 0;   /* this source is done; nothing to remove */
+	g_message("screencast: the source of %s went away; closing it",
+	          session->handle);
+	g_hash_table_remove(session->portal->sessions, session->handle);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_stream_ended(PortalPwStream *stream, gpointer data)
+{
+	ScreenCastSession *session = data;
+
+	(void)stream;
+	if (session->ended_idle == 0)
+		session->ended_idle = g_idle_add(close_ended_session, session);
 }
 
 /* ---------------------------------------------------------------
@@ -369,6 +405,9 @@ typedef struct {
 	GPtrArray             *sources;
 	gchar                 *old_token;   /* a grant being restored */
 	gchar                 *stream_id;
+	gchar                 *sender;      /* who called: the frontend's
+	                                       connection, for every app;
+	                                       mode-1 grants are tied to it */
 	PortalRequest         *request;
 } StartOp;
 
@@ -389,6 +428,7 @@ start_op_free(StartOp *op)
 	g_clear_pointer(&op->sources, g_ptr_array_unref);
 	g_free(op->old_token);
 	g_free(op->stream_id);
+	g_free(op->sender);
 	portal_request_free(op->request);
 	g_free(op);
 }
@@ -448,6 +488,8 @@ start_with(StartOp *op, const PortalCaptureSource *chosen)
 		start_reply(op, PORTAL_RESPONSE_OTHER, NULL);
 		return;
 	}
+	portal_pw_stream_set_ended_func(session->stream, on_stream_ended,
+	                                session);
 	node_id = portal_pw_stream_node_id(session->stream);
 	serial = portal_pw_stream_serial(session->stream);
 	portal_pw_stream_get_size(session->stream, &w, &h);
@@ -462,7 +504,7 @@ start_with(StartOp *op, const PortalCaptureSource *chosen)
 	if (session->persist_mode > 0)
 		grant = portal_restore_add(self->restore, op->app_id,
 		                           session->persist_mode, chosen,
-		                           op->stream_id);
+		                           op->stream_id, op->sender);
 
 	/*
 	 * One stream, as (node_id, properties).  `size' and `source_type'
@@ -572,6 +614,7 @@ handle_start(PortalScreenCast *self, GVariant *params,
 	op->invocation = invocation;
 	op->session_handle = g_strdup(session_handle);
 	op->app_id = g_strdup(app_id);
+	op->sender = g_strdup(g_dbus_method_invocation_get_sender(invocation));
 	op->sources = portal_capture_list_sources(self->capture,
 		(session->source_types & SOURCE_TYPE_WINDOW) != 0,
 		(session->source_types & SOURCE_TYPE_MONITOR) != 0);
@@ -589,7 +632,7 @@ handle_start(PortalScreenCast *self, GVariant *params,
 	 */
 	if (session->restore_token != NULL) {
 		const PortalGrant *grant = portal_restore_lookup(self->restore,
-			session->restore_token, app_id);
+			session->restore_token, app_id, op->sender);
 
 		if (grant != NULL)
 			chosen = portal_restore_match(grant, op->sources);
@@ -672,6 +715,36 @@ static const GDBusInterfaceVTable sc_vtable = {
  * Lifecycle
  * --------------------------------------------------------------- */
 
+/* A connection left the bus: the transient (persist_mode 1) grants
+ * given through it go with it.  Every grant's owner is
+ * xdg-desktop-portal's own connection (it is what calls a backend), so
+ * this fires when the FRONTEND goes, not when an application exits:
+ * an application's exit is handled by the frontend forgetting its
+ * transient restore data, and the store is kept from growing by the
+ * prune cap in portal_restore_add(), not by this. */
+static void
+on_name_owner_changed(GDBusConnection *conn, const gchar *sender,
+                      const gchar *path, const gchar *iface,
+                      const gchar *signal, GVariant *params, gpointer data)
+{
+	PortalScreenCast *self = data;
+	const gchar *name;
+	const gchar *old_owner;
+	const gchar *new_owner;
+	guint n;
+
+	(void)conn; (void)sender; (void)path; (void)iface; (void)signal;
+	if (!g_variant_is_of_type(params, G_VARIANT_TYPE("(sss)")))
+		return;
+	g_variant_get(params, "(&s&s&s)", &name, &old_owner, &new_owner);
+	if (name[0] != ':' || new_owner[0] != '\0')
+		return;
+	n = portal_restore_forget_owner(self->restore, name);
+	if (n > 0)
+		g_debug("screencast: %s left; dropped %u transient grant%s",
+		        name, n, n == 1 ? "" : "s");
+}
+
 PortalScreenCast *
 portal_screencast_new(GDBusConnection *conn, PortalCapture *capture,
                       GError **error)
@@ -703,6 +776,10 @@ portal_screencast_new(GDBusConnection *conn, PortalCapture *capture,
 		return NULL;
 	}
 	self->restore = portal_restore_new(NULL);
+	self->owner_sub = g_dbus_connection_signal_subscribe(conn,
+		"org.freedesktop.DBus", "org.freedesktop.DBus",
+		"NameOwnerChanged", "/org/freedesktop/DBus", NULL,
+		G_DBUS_SIGNAL_FLAGS_NONE, on_name_owner_changed, self, NULL);
 
 	if (sc_node_info == NULL)
 		sc_node_info = g_dbus_node_info_new_for_xml(sc_introspection_xml,
@@ -731,6 +808,8 @@ portal_screencast_free(PortalScreenCast *self)
 	if (self->reg_id != 0 && self->conn != NULL
 	    && !g_dbus_connection_is_closed(self->conn))
 		g_dbus_connection_unregister_object(self->conn, self->reg_id);
+	if (self->owner_sub != 0 && self->conn != NULL)
+		g_dbus_connection_signal_unsubscribe(self->conn, self->owner_sub);
 	/* The sessions first: each unregisters its own object. */
 	g_clear_pointer(&self->sessions, g_hash_table_unref);
 	g_clear_object(&self->conn);

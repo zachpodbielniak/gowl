@@ -146,10 +146,13 @@ void      gowl_seat_send_text           (GowlSeat     *self,
 /**
  * gowl_seat_send_mouse_move:
  * @self: a #GowlSeat
- * @x: absolute x coordinate
- * @y: absolute y coordinate
+ * @x: layout x, in pixels
+ * @y: layout y, in pixels
  *
- * Move the cursor to the given absolute coordinates.
+ * Warps the cursor to a point in output-layout coordinates (clamped
+ * onto the layout).  A bare warp: pointer focus is not resolved again
+ * and no constraint applies -- gowl_compositor_inject_pointer_warp() is
+ * the call that behaves like a real pointer moving.
  */
 void      gowl_seat_send_mouse_move     (GowlSeat     *self,
                                           gdouble       x,
@@ -534,6 +537,207 @@ GowlSeatClipboardRead *gowl_seat_read_primary_selection_start (
  * its callback is never called.  Call it on the event loop's thread.
  */
 void gowl_seat_clipboard_read_cancel (GowlSeatClipboardRead *read);
+
+/**
+ * GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_FORMS:
+ *
+ * The most MIME types a clipboard snapshot keeps: 32.  A source offering
+ * more (a browser offers a dozen) has the rest left out.
+ */
+#define GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_FORMS (32)
+
+/**
+ * GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_BYTES:
+ *
+ * The most a clipboard snapshot takes in, over all its forms, when the
+ * caller passes 0: 32 MiB.  A form that would pass it is left out; one
+ * form alone is still capped at %GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES.
+ */
+#define GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_BYTES ((gsize)32 * 1024 * 1024)
+
+/**
+ * GowlSeatClipboardSnapshot:
+ *
+ * Every form of a clipboard -- each MIME type its source offered, as
+ * bytes -- and whether it asked not to be kept
+ * (%GOWL_SEAT_TRANSIENT_MIME).  For putting a clipboard back after
+ * borrowing it: a text-only save loses a copied image or file entirely,
+ * and turns a password manager's copy into an ordinary one.  Opaque;
+ * free with gowl_seat_clipboard_snapshot_free().
+ */
+typedef struct _GowlSeatClipboardSnapshot GowlSeatClipboardSnapshot;
+
+/**
+ * gowl_seat_clipboard_snapshot_free:
+ * @snap: (nullable) (transfer full): a snapshot
+ */
+void      gowl_seat_clipboard_snapshot_free (GowlSeatClipboardSnapshot *snap);
+
+/**
+ * gowl_seat_clipboard_snapshot_is_transient:
+ * @snap: a snapshot
+ *
+ * Returns: %TRUE when the saved clipboard offered %GOWL_SEAT_TRANSIENT_MIME
+ */
+gboolean  gowl_seat_clipboard_snapshot_is_transient (
+	const GowlSeatClipboardSnapshot *snap);
+
+/**
+ * gowl_seat_clipboard_snapshot_get_n_forms:
+ * @snap: a snapshot
+ *
+ * Returns: how many forms (MIME types) were saved
+ */
+guint     gowl_seat_clipboard_snapshot_get_n_forms (
+	const GowlSeatClipboardSnapshot *snap);
+
+/**
+ * gowl_seat_clipboard_snapshot_get_mime_type:
+ * @snap: a snapshot
+ * @i: a form, below gowl_seat_clipboard_snapshot_get_n_forms()
+ *
+ * Returns: (transfer none): the form's MIME type
+ */
+const gchar *gowl_seat_clipboard_snapshot_get_mime_type (
+	const GowlSeatClipboardSnapshot *snap,
+	guint                            i);
+
+/**
+ * gowl_seat_clipboard_snapshot_get_data:
+ * @snap: a snapshot
+ * @i: a form, below gowl_seat_clipboard_snapshot_get_n_forms()
+ *
+ * Returns: (transfer none): the form's bytes (possibly empty)
+ */
+GBytes   *gowl_seat_clipboard_snapshot_get_data (
+	const GowlSeatClipboardSnapshot *snap,
+	guint                            i);
+
+/**
+ * gowl_seat_set_clipboard_snapshot:
+ * @self: a #GowlSeat
+ * @snap: the snapshot to put back
+ * @transient: mark it transient even when the saved clipboard was not
+ *
+ * Puts @snap back on the clipboard, every form as it was saved, through
+ * gowl_seat_set_clipboard_offers().  A snapshot of a transient
+ * clipboard always goes back transient, whatever @transient says.  A
+ * snapshot with no forms does nothing.  Emits
+ * #GowlSeat::clipboard-changed.
+ */
+void      gowl_seat_set_clipboard_snapshot (GowlSeat                        *self,
+                                            const GowlSeatClipboardSnapshot *snap,
+                                            gboolean                         transient);
+
+/**
+ * GowlSeatClipboardSnapshotCallback:
+ * @snap: (transfer full) (nullable): the snapshot, or %NULL when not
+ *   one form could be read
+ * @user_data: caller-provided opaque pointer
+ *
+ * Called once when a snapshot read is done, on the event loop's thread.
+ * A form that is too big, too slow or refused is left out; the read
+ * stops early (keeping what it has) when the clipboard changes or its
+ * owner goes, or at its overall deadline.
+ */
+typedef void (*GowlSeatClipboardSnapshotCallback) (
+	GowlSeatClipboardSnapshot *snap,
+	gpointer                   user_data);
+
+/**
+ * GowlSeatClipboardSnapshotRead:
+ *
+ * A snapshot read in flight.  Valid until its callback has been called
+ * or until gowl_seat_clipboard_snapshot_read_cancel().
+ */
+typedef struct _GowlSeatClipboardSnapshotRead GowlSeatClipboardSnapshotRead;
+
+/**
+ * gowl_seat_snapshot_clipboard_start:
+ * @self: a #GowlSeat
+ * @loop: the wl_event_loop the reads run on
+ * @max_bytes: the most to take over all forms, 0 for
+ *   %GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_BYTES
+ * @timeout_ms: the overall deadline, 0 for
+ *   %GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS
+ * @callback: called once with the snapshot; never from inside this call
+ * @user_data: passed to @callback
+ *
+ * Reads every form of the clipboard, one after the other, on @loop.
+ *
+ * Returns: (transfer none) (nullable): the read, or %NULL when there
+ *   is no clipboard (and @callback is not called)
+ */
+GowlSeatClipboardSnapshotRead *gowl_seat_snapshot_clipboard_start (
+	GowlSeat                           *self,
+	struct wl_event_loop               *loop,
+	gsize                               max_bytes,
+	guint                               timeout_ms,
+	GowlSeatClipboardSnapshotCallback   callback,
+	gpointer                            user_data);
+
+/**
+ * gowl_seat_clipboard_snapshot_read_cancel:
+ * @read: (transfer full): a snapshot read whose callback has not run
+ *
+ * Stops @read; its callback is never called.  On the loop's thread.
+ */
+void      gowl_seat_clipboard_snapshot_read_cancel (
+	GowlSeatClipboardSnapshotRead *read);
+
+/**
+ * gowl_seat_clear_clipboard:
+ * @self: a #GowlSeat
+ *
+ * Empties the clipboard: for putting back a clipboard that was empty
+ * before it was borrowed.  Under a compositor, #GowlSeat::clipboard-changed
+ * is emitted, as for any clear.
+ */
+void      gowl_seat_clear_clipboard (GowlSeat *self);
+
+/**
+ * gowl_seat_get_clipboard_mime_types:
+ * @self: a #GowlSeat
+ * @out_transient: (out) (optional): whether the clipboard offers
+ *   %GOWL_SEAT_TRANSIENT_MIME
+ *
+ * The clipboard's MIME types, in its order, without the transient hint,
+ * at most %GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_FORMS.  For a synchronous
+ * snapshot from another thread (cmacs's), read with
+ * gowl_seat_open_clipboard_mime() and gowl_seat_read_selection_fd_bytes().
+ *
+ * Returns: (transfer full) (nullable): the types, or %NULL when there
+ *   is no clipboard
+ */
+gchar   **gowl_seat_get_clipboard_mime_types (GowlSeat *self,
+                                              gboolean *out_transient);
+
+/**
+ * gowl_seat_open_clipboard_mime:
+ * @self: a #GowlSeat
+ * @mime: one of the clipboard's MIME types
+ *
+ * gowl_seat_open_clipboard() for one named type.  Same rules: call it
+ * under whatever lock guards the compositor, then read the fd with
+ * gowl_seat_read_selection_fd_bytes() with that lock released.
+ *
+ * Returns: the read end of the pipe, or -1 when there is no clipboard
+ *   or it does not offer @mime
+ */
+gint      gowl_seat_open_clipboard_mime (GowlSeat    *self,
+                                         const gchar *mime);
+
+/**
+ * gowl_seat_read_selection_fd_bytes:
+ * @fd: (transfer full): from gowl_seat_open_clipboard_mime(), or -1
+ *
+ * gowl_seat_read_selection_fd() keeping the length, for any form.
+ * Bounded the same way.
+ *
+ * Returns: (transfer full) (nullable): the bytes (possibly empty), or
+ *   %NULL on failure
+ */
+GBytes   *gowl_seat_read_selection_fd_bytes (gint fd);
 
 /**
  * gowl_seat_push_focus_redirect:

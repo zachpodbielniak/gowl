@@ -354,7 +354,7 @@ Options any action may carry where they mean something: =wait:= and =timeout:= (
 
 =send-text:=, =notify:=, =clipboard:= and =call:='s =args:= substitute: ={{id}}= (the hotkey), ={{key}}=, ={{trigger}}= (=hotkey=, =timer=, =event=, =hotstring=, =ipc=, ...), ={{app-id}}= and ={{title}}= (of the window focused when it fired), ={{input}}= (the last input hook's text), ={{prior}}= (the hotkey that fired before, AutoHotkey's =A_PriorHotkey=), ={{args}}= and ={{1}}=..={{9}}= (a function's arguments).
 
-A shell line and a program get the same values as *environment variables* --- =GOWL_HOTKEY_ID=, =GOWL_HOTKEY_KEY=, =GOWL_HOTKEY_TRIGGER=, =GOWL_HOTKEY_APP_ID=, =GOWL_HOTKEY_TITLE=, =GOWL_HOTKEY_WINDOW=, =GOWL_HOTKEY_PID=, =GOWL_HOTKEY_PRIOR=, =GOWL_HOTKEY_INPUT=, =GOWL_HOTKEY_ARGS= --- and nothing is ever substituted into the line itself: a window title cannot become a shell command.
+A shell line and a program get the same values as *environment variables* --- =GOWL_HOTKEY_ID=, =GOWL_HOTKEY_KEY=, =GOWL_HOTKEY_TRIGGER=, =GOWL_HOTKEY_APP_ID=, =GOWL_HOTKEY_TITLE=, =GOWL_HOTKEY_WINDOW=, =GOWL_HOTKEY_PID=, =GOWL_HOTKEY_PRIOR=, =GOWL_HOTKEY_INPUT=, =GOWL_HOTKEY_ARGS= --- and nothing is ever substituted into the line itself: a window title cannot become a shell command. A program started by a key or a hotstring also gets =XDG_ACTIVATION_TOKEN= and =DESKTOP_STARTUP_ID=, an activation token gowl minted, so starting a single-instance program that already runs brings its window up; timers, events, modes and IPC =fire= get none.
 
 #+begin_src yaml
 hotkey:

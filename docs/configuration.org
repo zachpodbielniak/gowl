@@ -71,7 +71,7 @@ General compositor settings.
 | =terminal=     | string | ="gst"=        | Terminal emulator command                                               |
 | =menu=         | string | ="wofi --show drun"= | Application launcher command (bound to =Super+p=)               |
 | =sloppyfocus=  | bool   | =true=         | Enable sloppy (focus-follows-mouse) focus                               |
-| =manage_lid=   | bool   | =true=         | Power off the internal panel (eDP/LVDS/DSI) when the laptop lid is shut and an external display is connected |
+| =manage_lid=   | bool   | =true=         | Power off the internal panel (eDP/LVDS/DSI) when the laptop lid is shut and an external display is connected (blanked ones count).  Every switch device is listened to and the lid's events are taken from whichever reports a lid, so a convertible's tablet-mode switch does not hide it.  When the lid opens the panel comes back in the mode it had and its =monitors:= entry is applied again |
 | =input-recording= | bool | =false=       | Allow a recording of real key and pointer input to be started.  See [[file:input-recording.org][Input Recording]] |
 | =input-recording-deny-apps= | string | ="" | Comma-separated globs; recording pauses while the focused window matches one.  *Added* to the built-in list, never replacing it |
 | =force-seat-keyboard= | bool | =false= | Advertise =wl_keyboard= on the seat even when no keyboard exists.  See [[#seat-keyboard][Machines without a keyboard]] |
@@ -503,7 +503,8 @@ swipe turns the solid directly rather than triggering a rotation: the
 desktop is exactly as far round as the fingers have pushed it, and
 letting go settles to whichever side is nearer --- past halfway it
 commits and changes tag, short of it the same rotation runs backwards to
-where it started. The drag is deliberately NOT eased. A curve applied to
+where it started. It stops at the last tag that exists (=tag-count=):
+a swipe forward from there turns nothing. The drag is deliberately NOT eased. A curve applied to
 a direct manipulation makes the desktop lag behind the touchpad and then
 catch up, which reads as the machine being slow rather than as motion
 design.
@@ -610,10 +611,27 @@ terminals with the same icon are told apart by what is in them.
 *Commands.* =switcher=, =switcher-next=, =switcher-prev=,
 =switcher-close= (add =cancel= to leave focus alone),
 =switcher-select N=, and =switcher-list=, which returns one
-tab-separated =index/app-id/title= line per card. The last two are what
-let an external picker drive the strip: CMacs uses them to make an
+=INDEX TAB APP-ID TAB TITLE= line per card (real tabs and line feeds; a
+tab or line break in a title is flattened to a space). The last two are
+what let an external picker drive the strip: CMacs uses them to make an
 ordinary =completing-read= with the compositor's 3D preview underneath
-it.
+it. =switcher preview= opens the strip for such a picker: it claims no
+keys, so they reach the picker, and it is moved only by
+=switcher-select= and closed by =switcher-close=. A plain =switcher=
+takes every key while it is up.
+
+*Which windows get a card.* Windows on the viewed tags, or on every tag
+with =switcher-all-tags=; never a window on no tag that nothing shows ---
+a staged (agent) window, a swallowed terminal, a hidden scratchpad or
+dropdown --- though a minimized window does, and committing to it
+restores it.
+
+*Modal overlays and shortcut inhibitors.* While the switcher, the
+overview, the hints or the menu card is up it holds the keyboard
+(=gowl_compositor_set_keyboard_modal()=): a focused window holding a
+keyboard-shortcuts inhibitor --- a VM or remote-desktop viewer, a
+fullscreen page using the Keyboard Lock API --- does not take the keys
+typed at it. A switcher preview is not modal.
 
 **** Magnifier
 :PROPERTIES:
@@ -631,12 +649,20 @@ your config has not bound them.
 | =magnifier-max=             | float  | =8.0=     | How far in it will go, =1.0= to =32.0= |
 | =magnifier-step=            | float  | =1.25=    | Multiplier per wheel click |
 | =magnifier-smoothing=       | int    | =120=     | Milliseconds for the zoom and pan to catch up; =0= is instant |
-| =magnifier-follow-cursor=   | bool   | =true=    | Pan to keep the pointer in view |
+| =magnifier-follow-cursor=   | bool   | =true=    | Pan with the pointer, so that what is under it is what a click there hits |
 | =magnifier-smooth=          | bool   | =true=    | =false= shows the actual pixels, unfiltered |
 | =magnifier-modifier=        | string | ="Super"= | =Super=, =Alt=, =Ctrl= or =Shift= |
 
 *A scroll the magnifier claims never reaches the client*, so
 =magnifier-modifier= has to name a combination applications do not use.
+
+*What is drawn under the pointer is what a click hits.* Input is not
+transformed while zoomed, so the view is placed so that the point under
+the pointer shows itself: a pointer at the left edge sees the leftmost
+part of the output, one in the middle the middle. (The view used to be
+centred on the pointer, which drew something up to half a screen /
+zoom away from where a click would land.)  The 120 ms smoothing is the
+only time the two differ.
 An unrecognised name falls back to =Super= with a warning rather than to
 "no modifier", which would make the mouse wheel stop working everywhere.
 
@@ -892,6 +918,10 @@ application --- drops out on its own. =gowl menu-forget= (and the
 the section off; =GOWL_MENU_NO_HISTORY= in the environment keeps
 nothing at all, which is what the tests set. A =keep-open= row such as
 volume up is never recorded: pressing it nine times is one choice.
+Nor is a row of a provider whose ids do not outlive the session ---
+=windows=, =tray=, =clipboard= --- and one an older gowl wrote is not
+shown: a window id restarts from 1 every session, so it came back as
+some unrelated window. The two hundred are a bound in memory too.
 
 ***** Stickers as a grid
 
@@ -1025,7 +1055,7 @@ A submenu with =provider: NAME= gets its rows when it opens:
 | Provider | Rows |
 |----------+------|
 | =apps= | desktop entries on the machine, with their real icons; choosing one launches it |
-| =windows= | the open windows; choosing one focuses it |
+| =windows= | the open windows; choosing one goes to it (=focus-client id:N=: its tag viewed, its output selected, a minimized one restored). Staged, embedded, swallowed and hidden overlay windows are not listed |
 | =tags= | tags 1--9, the current one ticked |
 | =layouts= | every registered layout, the current one ticked |
 | =backdrops= | every backdrop style, the current one ticked |
@@ -1343,6 +1373,13 @@ letter it had.
 
 The alphabet is the home row first for the same reason, so the first
 eight windows are under fingers that are already resting on them.
+
+=Escape= cancels, and so does =q= --- but only when no label on screen
+uses =q=. The default alphabet has =q= tenth, so with ten windows or more
+=q= is a label (it used to cancel instead, and the tenth window could not
+be chosen). A key held in a window when the overlay opened has its
+release passed on to that window; only the keys the overlay itself took
+are swallowed both ways.
 
 ***** Settings
 
@@ -3066,15 +3103,15 @@ pointer-confine-escape: "Super+Ctrl+Escape"
 | Key                 | Type   | Default | Meaning                                                        |
 |---------------------+--------+---------+----------------------------------------------------------------|
 | =idle-timeout=      | int    | 300     | After this many seconds without input the idle manager emits =idle= (the screenlock module's auto-lock, an embedder's hook); the next input emits =resume=. 0 never. |
-| =dpms-timeout=      | int    | 0       | After this many seconds without input every output is powered off. Any input powers them back on. 0 never. Both timeouts are capped at about 24.8 days (the event loop's timer takes an int of milliseconds); a longer one waits that long. |
+| =dpms-timeout=      | int    | 0       | After this many seconds without input every output is powered off. Any input powers them back on -- a key, a click, the wheel, moving the mouse, a touchpad gesture or a pen (before December 2026 only the first three counted, for this and for =idle-timeout=, ext-idle-notify clients and the screenlock's auto-lock). Input a program injects (an agent's desktop tools, broadcast, macros, a hotkey's Send) does not count for any of them, so an agent cannot keep an unattended session from locking; a RemoteDesktop/KVM client's input does, being a person at another keyboard. 0 never. Both timeouts are capped at about 24.8 days (the event loop's timer takes an int of milliseconds); a longer one waits that long. |
 | =allow-tearing=     | bool   | false   | A fullscreen window that asks for it through tearing-control-v1 (a game) is page-flipped without waiting for vblank. Never applied to anything but a fullscreen window. |
-| =focus-on-activate= | string | smart   | What a window's request to be activated does -- xdg-activation, an X11 =_NET_ACTIVE_WINDOW=, a taskbar's foreign-toplevel request. =smart= focuses it if it is visible on the selected monitor and marks it urgent otherwise; =urgent= only ever marks; =focus= views its tags and focuses it; =none= ignores the request. |
+| =focus-on-activate= | string | smart   | What a window's request to be activated does -- xdg-activation, an X11 =_NET_ACTIVE_WINDOW=, a taskbar's foreign-toplevel request. =smart= focuses it if it is visible on the selected monitor and marks it urgent otherwise; =urgent= only ever marks; =focus= views its tags and focuses it; =none= ignores the request. An xdg-activation token that names no seat (no input event behind it -- any program can make one at any time) is always treated as =urgent=, whatever this says. |
 | =pointer-confine-focus-pin= | bool | true | While the compositor confines the pointer to a window (=toggle_pointer_confine=, a =confine-pointer= rule), keep the keyboard there: sloppy focus, a newly mapped window and another program's activation request cannot take it. The confined program's own windows are let through. See [[#pointer-confine][Keeping the pointer in a window]]. |
 | =pointer-confine-escape= | string | =Super+Ctrl+Escape= | The key that always ends a compositor confinement --- checked before every bind, key mode and shortcuts inhibitor, and only taken while one is active. A key that does not parse is a config problem and the default stays. |
 
 Both timers are held off while a visible window holds an *idle inhibitor* (idle-inhibit-v1): a video player, a presentation. So is the screenlock module's auto-lock. An inhibitor on a window on another tag does not count -- a paused video behind the work you are doing must not keep the screen on.
 
-Outputs powered off this way keep their place in the layout and their windows; nothing migrates. That is the difference from the lid policy, which disables a panel that is genuinely gone. =wlopm= and =swayidle= drive the same path through wlr-output-power-management, and the =output_power= keybind action toggles it by hand. An explicit off is not undone by the very next input -- that is the release of the key that ran it -- but by any input half a second later. Powering on restores the mode the output ran at when it was powered off, not its preferred mode, so a mode set with wlr-randr or kanshi survives a wake; an output enabled by the lid or output management is no longer counted as powered off.
+Outputs powered off this way keep their place in the layout and their windows; nothing migrates. That is the difference from the lid policy, which disables a panel that is genuinely gone. =wlopm= and =swayidle= drive the same path through wlr-output-power-management, and the =output_power= keybind action toggles it by hand. An explicit off is not undone by the very next input -- that is the release of the key that ran it -- but by any input half a second later. Powering on restores the mode the output ran at when it was powered off, not its preferred mode, so a mode set with wlr-randr or kanshi survives a wake; an output enabled by the lid or output management is no longer counted as powered off. A powered-off output still counts as there: the lid policy counts a blanked external as an external (a monitor dropping hot-plug detection in standby used to light the panel under a closed lid), and the windows and selection of an output unplugged beside it move onto it.
 
 *** Keybinds
 :PROPERTIES:
@@ -3135,12 +3172,12 @@ A bind does not need a modifier. The =XF86*= keysyms that laptop media keys emit
 | =toggle_float=      | --                               | Float / unfloat the focused window.  Floating takes it out of the tiling and re-tiles what is left; unfloating puts it back into the current tag's layout |
 | =toggle_fullscreen= | --                               | Toggle fullscreen on focused client         |
 | =focus_stack=       | ="+1"= or ="-1"=                 | Move focus forward or backward in the stack |
-| =focus_monitor=     | ="+1"= or ="-1"=                 | Move focus to next or previous monitor      |
+| =focus_monitor=     | ="+1"= or ="-1"=                 | Move focus to next or previous monitor; an output that is off or out of the layout (a lid-closed panel) is passed over |
 | =tag_view=          | ="0"= - ="9"=                    | View a tag (0 = all tags)                   |
 | =tag_set=           | ="0"= - ="9"=                    | Assign tag to focused client (0 = all tags) |
 | =tag_toggle_view=   | ="1"= - ="9"=                    | Toggle visibility of a tag                  |
 | =tag_toggle=        | ="1"= - ="9"=                    | Toggle a tag on the focused client          |
-| =move_to_monitor=   | ="+1"= or ="-1"=                 | Move focused client to next/prev monitor    |
+| =move_to_monitor=   | ="+1"= or ="-1"=                 | Move focused client to next/prev monitor, passing over outputs that are off |
 | =set_mfact=         | ="+0.05"= or ="-0.05"=           | Adjust the master area factor               |
 | =inc_nmaster=       | ="+1"= or ="-1"=                 | Increment/decrement the master count        |
 | =set_layout=        | ="tile"=, ="float"=, ="monocle"=, ="tabbed"= | Set the layout                    |
@@ -3313,7 +3350,7 @@ Rules match clients by =app_id= and/or =title= and apply settings.
 | =confine-pointer= | bool | =false= | Keep the pointer inside the window whenever it has the keyboard (see [[#pointer-confine][Keeping the pointer in a window]]).  Read on every focus change, so a rule that matches a later title still takes effect |
 | =no-swallow= | bool | =false= | The window neither swallows the terminal it was started from nor is swallowed by a program started from it (the opt-in =swallow= module) |
 
-Matchers (=app_id=, =title=, =initial-title=, =xwayland=, =pid=, =is-floating=, =is-fullscreen=, =on-tag=) must all match for a rule to apply; the first matching rule wins. =title= rules are re-evaluated when a window renames itself; =initial-title= ones are not, and the state matchers are read again each time a rule is re-applied.
+Matchers (=app_id=, =title=, =initial-title=, =xwayland=, =pid=, =is-floating=, =is-fullscreen=, =on-tag=) must all match for a rule to apply; the first matching rule wins. =title= rules are re-evaluated when a window renames itself; =initial-title= ones are not, and the state matchers are read again each time a rule is re-applied.  After the map that re-evaluation is edge-triggered: a rename does something only when it changes /which/ rule matches.  Then the flags the previous rule turned on (=confine-pointer=, =idle-inhibit=, =no-blur=, ...) come off again, and the newly matching rule is applied once.  A rename that leaves the same rule matching --- a terminal retitling at every prompt --- applies nothing, so a window the user tiled is not floated again, and fullscreen the user left is not re-entered.  A =floating= rule that starts matching after the map floats the window at once.  "Which rule" means the rule itself, not its position: a config reload that inserts or reorders rules does not count as a change for a window whose rule is still there, while a rule you edited is a new rule and applies on the next rename that matches it.  Reloading the =windowrules= module keeps all of this for windows already open: the new instance re-attaches to every existing window's renames at startup.
 
 Assigning =tags= is silent: the window goes to that tag and the view does not follow it, and nothing is marked urgent. =focus: true= is how a rule says the view *should* follow.
 
@@ -3401,7 +3438,7 @@ Each key is optional; one that is unset falls back to the =XKB_DEFAULT_*= enviro
 :PROPERTIES:
 :CUSTOM_ID: input-devices
 :END:
-The =input= section sets libinput options per device. Each block names what it applies to -- =touchpad=, =pointer= (or =mouse=), =keyboard=, =*=, or a glob on the device name as libinput reports it -- and blocks apply in file order, later ones overriding earlier ones, so a class block followed by a named one refines it. Settings are applied on top of gowl's touchpad defaults (tap, tap-drag, natural scrolling, two-finger scroll, disable-while-typing, and two-finger click), to devices already plugged in on reload as well as to new ones.
+The =input= section sets libinput options per device. Each block names what it applies to -- =touchpad=, =pointer= (or =mouse=), =keyboard=, =tablet= (a graphics tablet or its pad; =left-handed=, =rotation=, =enabled= are what libinput offers one), =*=, or a glob on the device name as libinput reports it -- and blocks apply in file order, later ones overriding earlier ones, so a class block followed by a named one refines it. Settings are applied on top of gowl's touchpad defaults (tap, tap-drag, natural scrolling, two-finger scroll, disable-while-typing, and two-finger click), to devices already plugged in on reload as well as to new ones.
 
 The two-finger click is libinput's =clickfinger= method: on a clickpad, pressing down with two fingers anywhere is a right click and with three a middle click. libinput's own default for most clickpads is =button-areas=, where the right button is the bottom-right corner and two fingers pressed elsewhere are a left click -- which is why a two-finger click did not right-click before gowl chose clickfinger. Set =click-method: button-areas= on the touchpad to get the corners back.
 
@@ -3575,10 +3612,12 @@ monitors:
 | =x=         | int               | Layout X coordinate, -32767 to 32767.                                    |
 | =y=         | int               | Layout Y coordinate, -32767 to 32767.                                    |
 | =scale=     | float             | HiDPI scale factor (e.g. =1.0=, =1.5=, =2.0=), 0.25 to 8.                |
-| =enabled=   | bool              | =true= to power on, =false= to disable.                                  |
+| =enabled=   | bool              | =true= to power on, =false= to disable.  =true= is applied before the mode, scale and position, and =false= after them, so a mode given beside =enabled: true= is the mode the output ends up in.  An internal panel the lid policy holds off (lid shut, an external connected) is not switched on by =enabled: true=; its mode and position are kept for when the lid opens, and the entry is applied again then. |
 | =transform= | int 0--7 / string | =wl_output_transform= code, or one of the canonical names below.         |
 | =hdr=       | bool   | unset | Drive the output in BT.2020 with the ST.2084 PQ transfer function at 10 bits.  Only where the output advertises both; one that does not is left in SDR and says so in the log.  See below --- this is not tone mapping. |
 | =vrr=       | bool / =on-demand= | Adaptive sync. =true= always, =false= never, =on-demand= only while a fullscreen window declares game or video content (content-type-v1) -- the mode that does not make the desktop cursor stutter. Unset leaves the output alone. |
+
+A mode given for an output that is off is kept for when it comes back and does not switch it on; switching an output on that is already on leaves its mode alone, and one coming back on returns in the mode it ran at (or the one set while it was off), the preferred mode only when there is none.
 
 A value outside those ranges is a config problem and left unset --- the bounds =monitor.configure= enforces over the IPC.  Taken as written, =x: 2147480000= put the output where every =x + width= sum overflows, and =scale: 0.001= made it two million pixels wide.
 
@@ -4026,7 +4065,13 @@ tiling order, the keyboard --- and brings the terminal back where the
 program was when it exits.  The terminals are the app_ids (or X11
 classes) listed; the program must be a descendant of the terminal's
 process.  A window rule with =no-swallow: true= keeps a window out of it
-either way.  See /GowlSwallowHandler/ in =modules.org=.
+either way.  While it is swallowed the terminal is on no tag and stays
+there: going to it (the dock, the switcher, hints) goes to the program
+in its place, =window.focus= refuses it, and putting it on tags only
+changes the tags it comes back to.  A pinned terminal is hidden like any
+other (a pin shows a window on every tag only while it is an ordinary
+window: not minimized, swallowed or fullscreen).  See
+/GowlSwallowHandler/ in =modules.org=.
 
 #+begin_src yaml
 modules:

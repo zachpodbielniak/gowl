@@ -65,6 +65,7 @@
 #define G_LOG_DOMAIN "gowl-floatdesk"
 
 #include <gmodule.h>
+#include <glib/gstdio.h>
 #include <stdarg.h>
 #include <string.h>
 #include <wlr/util/box.h>
@@ -1894,8 +1895,19 @@ floatdesk_configure(
  * load_state:
  * @self: the module
  *
- * A state file that cannot be read is reported and left alone -- not
- * overwritten by the empty state the next save would write.
+ * A state file that cannot be used is reported and kept, never saved
+ * over: the empty state the next change writes would otherwise destroy
+ * the floating workspaces, layouts and pins it held (it used to say it
+ * was left alone and then be overwritten by the first mode or dock
+ * change).  How it is kept depends on why it could not be used:
+ *
+ * - present and unparsable (gowl_floatdesk_state_error_is_unparsable()):
+ *   moved aside to `<file>.bad-<time>', and this session saves a fresh
+ *   one.  If it cannot even be moved, nothing is saved this session.
+ * - written by a NEWER gowl, or not readable right now (permissions,
+ *   I/O): left exactly where it is and nothing is saved this session.
+ *   Moving those aside stranded a good file -- running an older image
+ *   once (a rollback) took the newer gowl's state away from it.
  */
 static void
 load_state(GowlModuleFloatdesk *self)
@@ -1904,16 +1916,39 @@ load_state(GowlModuleFloatdesk *self)
 
 	if (self->state_path == NULL)
 		self->state_path = gowl_floatdesk_state_default_path();
-	if (!gowl_floatdesk_state_load(self->state, self->state_path, &error)) {
-		g_warning("floatdesk: %s; starting with every workspace tiled "
-		          "and saving nothing until a change is made",
-		          error->message);
-		{
-			g_autofree gchar *msg = g_strdup_printf(
-				"Floating desktop: could not read state (%s)",
-				error->message);
-			floatdesk_toast(self, NULL, msg);
+	if (!gowl_floatdesk_state_load(self->state, self->state_path, &error)
+	    && !gowl_floatdesk_state_error_is_unparsable(error)) {
+		g_autofree gchar *msg = NULL;
+
+		g_warning("floatdesk: %s; leaving it as it is and saving "
+		          "nothing this session", error->message);
+		msg = g_strdup_printf("Floating desktop: could not use the "
+		                      "saved state (%s); not saving",
+		                      error->message);
+		g_clear_pointer(&self->state_path, g_free);
+		floatdesk_toast(self, NULL, msg);
+		g_error_free(error);
+	} else if (error != NULL) {
+		g_autofree gchar *aside = g_strdup_printf("%s.bad-%" G_GINT64_FORMAT,
+			self->state_path, g_get_real_time() / G_USEC_PER_SEC);
+		g_autofree gchar *msg = NULL;
+
+		if (g_rename(self->state_path, aside) == 0) {
+			g_warning("floatdesk: %s; kept it as %s and starting with "
+			          "every workspace tiled", error->message, aside);
+			msg = g_strdup_printf("Floating desktop: could not read "
+			                      "state (%s); kept as %s",
+			                      error->message, aside);
+		} else {
+			g_warning("floatdesk: %s; it could not be moved aside "
+			          "either, so nothing is saved over it this "
+			          "session", error->message);
+			msg = g_strdup_printf("Floating desktop: could not read "
+			                      "state (%s); not saving",
+			                      error->message);
+			g_clear_pointer(&self->state_path, g_free);
 		}
+		floatdesk_toast(self, NULL, msg);
 		g_error_free(error);
 	}
 	/* The config's default, when it gives one, outranks the saved one. */

@@ -63,6 +63,7 @@ grant_free(gpointer data)
 	g_free(g->window_app_id);
 	g_free(g->window_title);
 	g_free(g->stream_id);
+	g_free(g->owner);
 	g_free(g);
 }
 
@@ -402,7 +403,7 @@ portal_restore_get_path(PortalRestore *self)
 
 const PortalGrant *
 portal_restore_lookup(PortalRestore *self, const gchar *token,
-                      const gchar *app_id)
+                      const gchar *app_id, const gchar *owner)
 {
 	guint i;
 
@@ -421,14 +422,25 @@ portal_restore_lookup(PortalRestore *self, const gchar *token,
 			          app_id != NULL ? app_id : "");
 			return NULL;
 		}
+		/* A transient grant lives as long as the connection that got
+		 * it -- xdg-desktop-portal's, the same for every app, so this
+		 * only refuses a grant across a frontend restart; the app_id
+		 * check above is what keeps applications apart. */
+		if (g->persist_mode == 1 && g_strcmp0(g->owner, owner) != 0) {
+			g_message("restore: a transient grant was presented "
+			          "over another connection; ignoring it");
+			return NULL;
+		}
 		return g;
 	}
 	return NULL;
 }
 
-/* Drops the least recently used persistent grants past the cap. */
+/* Drops the least recently used grants of @mode past the cap.  Both
+ * modes are capped: a transient grant that was never restored used to
+ * stay in memory for the life of the portal, one per cast. */
 static void
-prune(PortalRestore *self)
+prune(PortalRestore *self, guint32 mode)
 {
 	for (;;) {
 		guint i;
@@ -439,7 +451,7 @@ prune(PortalRestore *self)
 		for (i = 0; i < self->grants->len; i++) {
 			const PortalGrant *g = g_ptr_array_index(self->grants, i);
 
-			if (g->persist_mode != 2)
+			if (g->persist_mode != mode)
 				continue;
 			n++;
 			if (g->last_used < oldest_t) {
@@ -456,7 +468,7 @@ prune(PortalRestore *self)
 const PortalGrant *
 portal_restore_add(PortalRestore *self, const gchar *app_id,
                    guint32 persist_mode, const PortalCaptureSource *source,
-                   const gchar *stream_id)
+                   const gchar *stream_id, const gchar *owner)
 {
 	PortalGrant *g;
 
@@ -480,12 +492,32 @@ portal_restore_add(PortalRestore *self, const gchar *app_id,
 	g->stream_id = !blank(stream_id) ? g_strdup(stream_id) : new_token();
 	g->created = g_get_real_time() / G_USEC_PER_SEC;
 	g->last_used = g->created;
+	if (persist_mode == 1)
+		g->owner = g_strdup(owner != NULL ? owner : "");
 	g_ptr_array_add(self->grants, g);
-	if (persist_mode == 2) {
-		prune(self);
+	prune(self, persist_mode);
+	if (persist_mode == 2)
 		save(self);
-	}
 	return g;
+}
+
+guint
+portal_restore_forget_owner(PortalRestore *self, const gchar *owner)
+{
+	guint i;
+	guint n = 0;
+
+	if (self == NULL || blank(owner))
+		return 0;
+	for (i = self->grants->len; i > 0; i--) {
+		const PortalGrant *g = g_ptr_array_index(self->grants, i - 1);
+
+		if (g->persist_mode == 1 && g_strcmp0(g->owner, owner) == 0) {
+			g_ptr_array_remove_index(self->grants, i - 1);
+			n++;
+		}
+	}
+	return n;
 }
 
 gboolean

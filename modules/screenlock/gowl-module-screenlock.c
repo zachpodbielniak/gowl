@@ -829,6 +829,11 @@ screenlock_on_lock(
 		LockSurface *ls;
 
 		mon = (GowlMonitor *)l->data;
+		/* Not a lid-closed panel or an output switched off: its
+		 * geometry is where it was before it left the layout, and a
+		 * prompt drawn there can sit over a live screen. */
+		if (!gowl_monitor_is_usable(mon))
+			continue;
 		name = gowl_monitor_get_name(mon);
 		gowl_monitor_get_geometry(mon, &x, &y, &w, &h);
 
@@ -1020,10 +1025,26 @@ screenlock_on_output(
 		return;
 
 	name = gowl_monitor_get_name(mon);
+	if (name == NULL)
+		return;
+
+	/* Called for every output on each layout change while locked: an
+	 * output that has left the layout loses its prompt, and one that
+	 * has only moved keeps its buffer and moves. */
+	if (!gowl_monitor_is_usable(mon)) {
+		g_hash_table_remove(self->surfaces, name);
+		return;
+	}
 	gowl_monitor_get_geometry(mon, &x, &y, &w, &h);
 
 	if (w <= 0 || h <= 0)
 		return;
+
+	ls = (LockSurface *)g_hash_table_lookup(self->surfaces, name);
+	if (ls != NULL && ls->width == w && ls->height == h) {
+		wlr_scene_node_set_position(&ls->scene_buf->node, x, y);
+		return;
+	}
 
 	/* Remove existing surface for this monitor if any */
 	g_hash_table_remove(self->surfaces, name);

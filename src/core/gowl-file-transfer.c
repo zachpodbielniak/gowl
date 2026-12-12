@@ -84,25 +84,157 @@ ft_bus_address(void)
 	return g_strdup_printf("unix:path=%s", socket_path);
 }
 
+/* One connection attempt in flight: what ft_connect() waits on. */
+typedef struct {
+	GDBusConnection *conn;
+	GError          *error;
+	gboolean         done;
+} FtConnect;
+
+static void
+ft_on_connected(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	FtConnect *c = data;
+
+	(void)source;
+	c->conn = g_dbus_connection_new_for_address_finish(result, &c->error);
+	c->done = TRUE;
+}
+
+static gboolean
+ft_on_connect_deadline(gpointer data)
+{
+	g_cancellable_cancel(G_CANCELLABLE(data));
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * ft_connect:
+ *
+ * Connects to @address within FT_TIMEOUT_MS.  The synchronous
+ * constructor has no deadline: a bus that accepts the connection and
+ * then never answers the authentication (a stalled dbus-broker) held the
+ * caller for good -- and the caller held ft_lock, which
+ * gowl_file_transfer_stop_all() takes on the compositor thread, so
+ * switching the stickers module off froze the session behind it.
+ *
+ * Runs under a private main context pushed as thread-default: the
+ * connection is bound to the context current at its construction (its
+ * "closed" signal is delivered there), and on a worker thread with
+ * nothing pushed that is GLib's default context -- Emacs's thread under
+ * cmacs.  Called WITHOUT ft_lock.
+ */
+static GDBusConnection *
+ft_connect(
+	const gchar  *address,
+	GError      **error
+){
+	GMainContext *ctx;
+	GCancellable *cancel;
+	GSource *deadline;
+	FtConnect c = { NULL, NULL, FALSE };
+
+	ctx = g_main_context_new();
+	cancel = g_cancellable_new();
+	g_main_context_push_thread_default(ctx);
+	g_dbus_connection_new_for_address(address,
+		G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+		G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+		NULL, cancel, ft_on_connected, &c);
+	deadline = g_timeout_source_new(FT_TIMEOUT_MS);
+	g_source_set_callback(deadline, ft_on_connect_deadline, cancel, NULL);
+	g_source_attach(deadline, ctx);
+	while (!c.done)
+		g_main_context_iteration(ctx, TRUE);
+	g_source_destroy(deadline);
+	g_source_unref(deadline);
+	g_main_context_pop_thread_default(ctx);
+	g_main_context_unref(ctx);
+	g_object_unref(cancel);
+
+	if (c.conn == NULL) {
+		g_propagate_error(error, c.error);
+		return NULL;
+	}
+	/* Kept with the connection for ft_drain(): when it closes, GDBus
+	 * queues the "closed" emission on this context, holding a
+	 * reference to the connection, and nothing else will ever turn
+	 * it. */
+	g_object_set_data_full(G_OBJECT(c.conn), "gowl-ft-context",
+	                       g_main_context_ref(ctx),
+	                       (GDestroyNotify)g_main_context_unref);
+	return c.conn;
+}
+
+/*
+ * ft_drain:
+ *
+ * Runs what a closed connection left on its private construction
+ * context (ft_connect()): the "closed" emission GDBus queued there,
+ * which holds a reference to the connection.  Without this every
+ * connection the bus or the portal dropped stayed alive for good, with
+ * its context -- one leak per reconnect.  Called without ft_lock: the
+ * emission has no handlers of ours, but it is a signal all the same.
+ * A context another thread is turning is left alone (bounded, too: a
+ * closed connection queues one source, not an unending stream).
+ */
+static void
+ft_drain(GDBusConnection *conn)
+{
+	GMainContext *ctx;
+	guint n;
+
+	ctx = g_object_get_data(G_OBJECT(conn), "gowl-ft-context");
+	if (ctx == NULL)
+		return;
+	g_main_context_ref(ctx);
+	if (g_main_context_acquire(ctx)) {
+		for (n = 0; n < 16 && g_main_context_pending(ctx); n++)
+			g_main_context_iteration(ctx, FALSE);
+		g_main_context_release(ctx);
+	}
+	g_main_context_unref(ctx);
+}
+
 /*
  * ft_connection_get:
  *
  * A reference to our private connection, made on first use and again
  * after it closed.  Private, not g_bus_get(): the shared one exits the
  * process when the bus goes away, and the whole desktop with it.
- * Called with ft_lock held.
+ * Takes ft_lock only to look and to publish: the connect itself runs
+ * unlocked (see ft_connect()), so nothing that takes the lock --
+ * gowl_file_transfer_stop_all() on the compositor thread -- waits on a
+ * bus.  Two workers racing a connect both make one; the first to
+ * publish wins and the other's is dropped.
  */
 static GDBusConnection *
 ft_connection_get(GError **error)
 {
 	g_autofree gchar *address = NULL;
 	GDBusConnection *conn;
+	GDBusConnection *dead = NULL;
 
-	if (ft_connection != NULL && !g_dbus_connection_is_closed(ft_connection))
-		return g_object_ref(ft_connection);
-	g_clear_object(&ft_connection);
-	/* The keys belonged to the old connection; the portal dropped them. */
-	g_queue_clear_full(&ft_keys, g_free);
+	g_mutex_lock(&ft_lock);
+	if (ft_connection != NULL && !g_dbus_connection_is_closed(ft_connection)) {
+		conn = g_object_ref(ft_connection);
+		g_mutex_unlock(&ft_lock);
+		return conn;
+	}
+	/* A closed one is taken out here, to be drained and let go
+	 * outside the lock; its keys went with it. */
+	if (ft_connection != NULL) {
+		dead = g_steal_pointer(&ft_connection);
+		g_queue_clear_full(&ft_keys, g_free);
+	}
+	g_mutex_unlock(&ft_lock);
+	if (dead != NULL) {
+		ft_drain(dead);
+		g_object_unref(dead);
+	}
 
 	address = ft_bus_address();
 	if (address == NULL) {
@@ -110,15 +242,26 @@ ft_connection_get(GError **error)
 		                    "no session bus");
 		return NULL;
 	}
-	conn = g_dbus_connection_new_for_address_sync(address,
-		G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
-		G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
-		NULL, NULL, error);
+	conn = ft_connect(address, error);
 	if (conn == NULL)
 		return NULL;
 	g_dbus_connection_set_exit_on_close(conn, FALSE);
-	ft_connection = conn;
-	return g_object_ref(conn);
+
+	g_mutex_lock(&ft_lock);
+	if (ft_connection != NULL && !g_dbus_connection_is_closed(ft_connection)) {
+		/* Another worker published first: use that one (ours closes
+		   as its last reference goes) */
+		g_object_unref(conn);
+		conn = g_object_ref(ft_connection);
+	} else {
+		g_clear_object(&ft_connection);
+		/* The keys belonged to the old connection; the portal dropped
+		   them. */
+		g_queue_clear_full(&ft_keys, g_free);
+		ft_connection = g_object_ref(conn);
+	}
+	g_mutex_unlock(&ft_lock);
+	return conn;
 }
 
 /*
@@ -167,9 +310,7 @@ gowl_file_transfer_start(
 
 	g_return_val_if_fail(paths != NULL && paths[0] != NULL, NULL);
 
-	g_mutex_lock(&ft_lock);
 	conn = ft_connection_get(error);
-	g_mutex_unlock(&ft_lock);
 	if (conn == NULL)
 		return NULL;
 
@@ -237,6 +378,24 @@ gowl_file_transfer_start(
 	}
 	g_mutex_unlock(&ft_lock);
 	return key;
+}
+
+/**
+ * gowl_file_transfer_peek_connection: (skip)
+ *
+ * For tests: the private connection in use now.  Not referenced.
+ *
+ * Returns: (transfer none) (nullable): the #GDBusConnection
+ */
+gpointer
+gowl_file_transfer_peek_connection(void)
+{
+	gpointer conn;
+
+	g_mutex_lock(&ft_lock);
+	conn = ft_connection;
+	g_mutex_unlock(&ft_lock);
+	return conn;
 }
 
 /**

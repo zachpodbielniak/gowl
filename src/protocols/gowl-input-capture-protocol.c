@@ -388,6 +388,20 @@ capture_resource_destroy(struct wl_resource *resource)
  * Inject object requests (RemoteDesktop ingress)
  * --------------------------------------------------------------- */
 
+/*
+ * This ingress is a person -- at the RemoteDesktop session's other end,
+ * or at a software KVM's server keyboard -- so each request counts as
+ * presence (idle, dpms, the auto-lock timer).  The inject calls below do
+ * not count on their own: the same API is how an agent drives the
+ * desktop, and an agent must not keep an unattended session unlocked.
+ */
+static void
+inject_note_presence(GowlInjectSession *is)
+{
+	gowl_compositor_note_remote_presence(
+		(GowlCompositor *)is->proto->compositor);
+}
+
 static void
 inject_pointer_motion(struct wl_client   *client,
                       struct wl_resource *resource,
@@ -399,6 +413,7 @@ inject_pointer_motion(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	gowl_compositor_inject_pointer_motion((GowlCompositor *)is->proto->compositor,
 		wl_fixed_to_double(dx), wl_fixed_to_double(dy));
 }
@@ -414,6 +429,7 @@ inject_pointer_motion_absolute(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	gowl_compositor_inject_pointer_motion_absolute(
 		(GowlCompositor *)is->proto->compositor,
 		wl_fixed_to_double(x), wl_fixed_to_double(y));
@@ -430,6 +446,7 @@ inject_pointer_motion_absolute_layout(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	gowl_compositor_inject_pointer_warp((GowlCompositor *)is->proto->compositor,
 		wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
@@ -445,6 +462,7 @@ inject_button(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	gowl_compositor_inject_button_held(
 		(GowlCompositor *)is->proto->compositor, is->held,
 		button, state != 0);
@@ -461,6 +479,7 @@ inject_axis(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	/* Version 2 and older carry no discrete component, so there is
 	   none to report -- and reporting one anyway is the bug this
 	   request was deprecated for. */
@@ -480,6 +499,7 @@ inject_axis_discrete(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	gowl_compositor_inject_axis((GowlCompositor *)is->proto->compositor,
 		axis == 1, wl_fixed_to_double(value), discrete);
 }
@@ -495,6 +515,7 @@ inject_key(struct wl_client   *client,
 	(void)client;
 	if (is->proto == NULL)
 		return;
+	inject_note_presence(is);
 	gowl_compositor_inject_key_held(
 		(GowlCompositor *)is->proto->compositor, is->held,
 		keycode, state != 0);

@@ -71,6 +71,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #if defined(__FreeBSD__)
 #include <sys/ucred.h>	/* struct xucred, LOCAL_PEERCRED */
 #endif
@@ -153,6 +154,13 @@ struct _GowlIpc {
 
 	/* Listening socket */
 	int                      listen_fd;
+
+	/* The socket file this server bound, by device and inode: stop
+	 * removes the path only while it is still this file, so a server
+	 * that lost the path to another one never deletes that one's. */
+	gboolean                 sock_owned;
+	dev_t                    sock_dev;
+	ino_t                    sock_ino;
 	struct wl_event_source  *listen_source;
 	struct wl_event_loop    *event_loop;    /* borrowed, not owned */
 
@@ -1177,7 +1185,13 @@ on_listen_readable(int fd, uint32_t mask, void *data)
 	self = (GowlIpc *)data;
 	(void)mask;
 
-	client_fd = accept(fd, NULL, NULL);
+	/* CLOEXEC from the start, atomically: under cmacs --gowl this
+	 * server lives in Emacs's process, which forks (posix_spawn,
+	 * vfork) from another thread at any moment and closes nothing
+	 * beyond the CLOEXEC set.  An inherited server end keeps the
+	 * client from ever seeing EOF when gowl drops it, and lets the
+	 * child read and answer another client's connection. */
+	client_fd = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (client_fd < 0) {
 		if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS
 		    || errno == ENOMEM) {
@@ -1365,6 +1379,68 @@ gowl_ipc_new(const gchar *socket_path)
 	return self;
 }
 
+/*
+ * clear_stale_socket:
+ * @path: the socket path about to be bound
+ * @error: (nullable): return location for a #GError
+ *
+ * Makes @path free to bind: nothing there is fine; a socket nobody
+ * listens on (a crashed server's) is removed; a socket a server
+ * answers on is left alone and reported as in use; anything that is
+ * not a socket is left alone too, because it is not ours to delete.
+ * The probe connect is non-blocking, so a live server with a full
+ * backlog (EAGAIN) still counts as live rather than stalling us.
+ *
+ * Returns: %TRUE when @path may be bound
+ */
+static gboolean
+clear_stale_socket(
+	const gchar  *path,
+	GError      **error
+){
+	GStatBuf st;
+	struct sockaddr_un addr;
+	int probe;
+	int rc;
+	int saved;
+
+	if (g_lstat(path, &st) != 0)
+		return TRUE;
+	if (!S_ISSOCK(st.st_mode)) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
+		            "%s exists and is not a socket; not replacing it",
+		            path);
+		return FALSE;
+	}
+
+	probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (probe < 0) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		            "socket() failed: %s", g_strerror(errno));
+		return FALSE;
+	}
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
+	rc = connect(probe, (struct sockaddr *)&addr, sizeof(addr));
+	saved = errno;
+	close(probe);
+
+	if (rc == 0 || saved == EAGAIN || saved == EINPROGRESS) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_ADDRESS_IN_USE,
+		            "another server is listening on %s", path);
+		return FALSE;
+	}
+	if (saved != ECONNREFUSED && saved != ENOENT) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+		            "cannot tell whether %s is in use: %s",
+		            path, g_strerror(saved));
+		return FALSE;
+	}
+	g_unlink(path);
+	return TRUE;
+}
+
 /**
  * gowl_ipc_start:
  * @self: the IPC server
@@ -1373,7 +1449,10 @@ gowl_ipc_new(const gchar *socket_path)
  *
  * Creates a Unix domain socket at the configured path and starts
  * listening for incoming connections, dispatched from @event_loop so
- * the server runs inside the compositor's own loop.
+ * the server runs inside the compositor's own loop.  A stale socket
+ * file is replaced; a path another server still answers on is not,
+ * and the start fails with %G_IO_ERROR_ADDRESS_IN_USE.  Every socket
+ * the server opens is close-on-exec.
  *
  * Returns: %TRUE on success, %FALSE on error
  */
@@ -1395,21 +1474,19 @@ gowl_ipc_start(
 		return FALSE;
 	}
 
-	/* Remove stale socket file if present */
-	g_unlink(self->socket_path);
+	/* Remove a stale socket file, but never a live server's: a second
+	 * gowl in the same runtime dir (a nested or test one started from
+	 * a terminal) used to unlink the session's gowl.sock and take it
+	 * over, then delete it on exit, leaving the session with none. */
+	if (!clear_stale_socket(self->socket_path, error))
+		return FALSE;
 
-	/* Create the listening socket */
-	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	/* Create the listening socket, CLOEXEC for the reason given in
+	 * on_listen_readable() */
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd < 0) {
 		g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
 		            "socket() failed: %s", g_strerror(errno));
-		return FALSE;
-	}
-
-	if (set_nonblocking(fd) < 0) {
-		g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-		            "fcntl(O_NONBLOCK) failed: %s", g_strerror(errno));
-		close(fd);
 		return FALSE;
 	}
 
@@ -1431,6 +1508,17 @@ gowl_ipc_start(
 		close(fd);
 		g_unlink(self->socket_path);
 		return FALSE;
+	}
+
+	/* Remember which file is ours, for gowl_ipc_stop() */
+	{
+		GStatBuf st;
+
+		self->sock_owned = (g_lstat(self->socket_path, &st) == 0);
+		if (self->sock_owned) {
+			self->sock_dev = st.st_dev;
+			self->sock_ino = st.st_ino;
+		}
 	}
 
 	/* Register with the Wayland event loop */
@@ -1465,7 +1553,7 @@ gowl_ipc_get_socket_path(GowlIpc *self)
  * @self: the IPC server
  *
  * Stops the IPC server, closes all client connections, and removes the
- * socket file.  Safe from inside a request: the connections are marked
+ * socket file if it is still the one this server bound.  Safe from inside a request: the connections are marked
  * dead and reaped once the request returns.
  */
 void
@@ -1504,8 +1592,18 @@ gowl_ipc_stop(GowlIpc *self)
 		((GowlIpcClient *)l->data)->dead = TRUE;
 	reap_dead(self);
 
-	/* Remove the socket file */
-	g_unlink(self->socket_path);
+	/* Remove the socket file, if it is still the one we bound: another
+	 * server may have replaced it since (after ours was removed by
+	 * hand), and its path is not ours to delete. */
+	if (self->sock_owned) {
+		GStatBuf st;
+
+		if (g_lstat(self->socket_path, &st) == 0
+		    && st.st_dev == self->sock_dev
+		    && st.st_ino == self->sock_ino)
+			g_unlink(self->socket_path);
+		self->sock_owned = FALSE;
+	}
 
 	g_debug("gowl-ipc: stopped");
 }

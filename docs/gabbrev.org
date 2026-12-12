@@ -126,7 +126,9 @@ Terminals paste with Ctrl+Shift+V and copy with Ctrl+Shift+C.  gabbrev knows the
 
 *text-input-v3.*  =backend: text-input= (or =force_mode: text-input= on one match) replaces the trigger the way an input method does: one =delete_surrounding_text= for the trigger's bytes and one =commit_string= for the text, applied by the application on =done= as a single edit.  No keymap is involved, so =café →= arrives intact without a paste, nothing touches the clipboard, and the application can undo the expansion as one step.  It needs the window to have a text field that speaks text-input-v3 (GTK, Qt, Firefox, Chromium with Wayland IME on).  When an input method (fcitx5, ibus) is running, gowl's relay has already entered and enabled the field; when none is, gowl enters the window's text input for the length of the edit and leaves it again --- the application enables it if a text field has focus, and if it does not within 250 ms the expansion is typed with keys instead.  A window with no text-input-v3 at all gets =auto=.  Images and HTML are always pasted.
 
-*The clipboard history.*  A paste puts the text on the clipboard only to paste it, so the source is marked the way password managers mark a copied password: it also offers =x-kde-passwordManagerHint= (=secret=).  gowl's clipboard module skips such a source, so does cmacs's kill-ring sync, and so do Klipper, CopyQ and the =wl-paste= history tools.  The user's own clipboard, put back afterwards, is marked too, so it is not added a second time.  The module setting =clipboard-history: true= turns the marking off.
+*The clipboard history.*  A paste puts the text on the clipboard only to paste it, so the source is marked the way password managers mark a copied password: it also offers =x-kde-passwordManagerHint= (=secret=).  gowl's clipboard module skips such a source, so does cmacs's kill-ring sync, and so do Klipper, CopyQ and the =wl-paste= history tools.  The user's own clipboard, put back afterwards, is marked too, so it is not added a second time.  The module setting =clipboard-history: true= turns the marking off --- except for a clipboard that was transient to begin with (a password manager's copy): that one always goes back transient, so it never reaches the history on disk or cmacs's kill ring.
+
+*What "put back" keeps.*  The clipboard is saved whole before the paste: every MIME type its source offers, as bytes (=gowl_seat_snapshot_clipboard_start()=), and whether it was transient.  A copied image, a file list or a rich-text copy comes back exactly as it was, not as plain text and not as nothing.  Limits: 32 types, 32 MiB in all, 16 MiB per type, 5 s overall; a type that is too big or too slow is left out (logged), and if not one type could be read nothing is put back (logged too) and the expansion stays on the clipboard.
 
 The job's typing starts one event-loop turn after the key that completed the trigger, never in the middle of delivering it.
 
@@ -437,7 +439,7 @@ Options go in any source (a match file, the =gabbrev:= section, espanso's =confi
 | =key_delay= / =inject_delay= | 0       | ms between typed keys, for slow applications                      |
 | =paste_shortcut=            | automatic | Ctrl+V, Ctrl+Shift+V in terminals                                |
 | =apply_patch=               | true     | the terminal chords                                               |
-| =preserve_clipboard=        | true     | put the clipboard back after a paste                              |
+| =preserve_clipboard=        | true     | put the clipboard back after a paste, every form of it            |
 | =pre_paste_delay=           | 30       | ms between setting the clipboard and pasting                      |
 | =paste_shortcut_event_delay= / =post_paste_delay= | 80 | ms after the paste before typing more            |
 | =restore_clipboard_delay=   | 300      | ms before the clipboard goes back                                 |

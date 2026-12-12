@@ -383,6 +383,23 @@ gboolean gowl_floatdesk_state_load (GowlFloatdeskState *self,
                                     GError            **error);
 
 /**
+ * gowl_floatdesk_state_error_is_unparsable:
+ * @error: an error from gowl_floatdesk_state_load() or
+ *   gowl_floatdesk_state_load_yaml()
+ *
+ * Whether @error says the file is THERE and READ but is not a state
+ * file this gowl could ever make sense of: bad YAML, not a mapping, a
+ * value of the wrong shape.  Not for a read error (permissions, I/O --
+ * the file may be fine and the failure passing), and not for a file
+ * written by a NEWER gowl (it is fine; this one is too old for it).
+ * Only an unparsable file may be moved aside; for the others the
+ * caller must leave the file alone and not save over it.
+ *
+ * Returns: %TRUE when the file's content is the problem
+ */
+gboolean gowl_floatdesk_state_error_is_unparsable (const GError *error);
+
+/**
  * gowl_floatdesk_state_default_path:
  *
  * `$GOWL_FLOATDESK_STATE' if set, else

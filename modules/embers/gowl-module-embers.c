@@ -282,7 +282,9 @@ embers_finish(GowlSceneEffect *effect, GowlCompositor *self)
 	GowlModuleEmbers *mod = GOWL_MODULE_EMBERS(effect);
 
 	gowl_backdrop_host_finish(mod->host, self);
-	g_weak_ref_set(&mod->compositor, NULL);
+	/* The compositor weak ref is KEPT: this runs on a GPU reset too,
+	 * after which a cleared ref sent deactivate down its branch that
+	 * skips the per-window cleanup.  See modules/blur's finish. */
 }
 
 static void

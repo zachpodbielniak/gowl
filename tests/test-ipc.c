@@ -31,6 +31,7 @@
 #include <glib/gstdio.h>
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -699,6 +700,95 @@ test_accept_backs_off_without_descriptors(Fixture *f, gconstpointer data)
 	pump(f, 50);
 }
 
+/*
+ * Every socket the server holds is close-on-exec.  Under cmacs --gowl
+ * the server lives in Emacs's process, whose subprocesses close
+ * nothing beyond the CLOEXEC set: an inherited listening socket or
+ * server end kept a dropped client from ever seeing EOF.  Checked over
+ * every socket in the process, which with one client accepted
+ * includes the listener and that client's server end.
+ */
+static void
+test_sockets_are_cloexec(Fixture *f, gconstpointer data)
+{
+	GDir *dir;
+	const gchar *name;
+	guint sockets = 0;
+	(void)data;
+
+	g_assert_cmpuint(gowl_ipc_get_client_count(f->ipc), ==, 1);
+	dir = g_dir_open("/proc/self/fd", 0, NULL);
+	if (dir == NULL) {
+		g_test_skip("no /proc/self/fd here");
+		return;
+	}
+	while ((name = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *link = NULL;
+		g_autofree gchar *path = NULL;
+		gint fd;
+		gint flags;
+
+		fd = atoi(name);
+		if (fd <= 2)
+			continue;
+		path = g_build_filename("/proc/self/fd", name, NULL);
+		link = g_file_read_link(path, NULL);
+		if (link == NULL || !g_str_has_prefix(link, "socket:"))
+			continue;
+		flags = fcntl(fd, F_GETFD);
+		if (flags < 0)
+			continue;	/* the GDir's own fd, closed meanwhile */
+		if (!(flags & FD_CLOEXEC))
+			g_error("socket fd %d (%s) is not close-on-exec",
+			        fd, link);
+		sockets++;
+	}
+	g_dir_close(dir);
+	/* the listener, the accepted end and the test's own client */
+	g_assert_cmpuint(sockets, >=, 3);
+}
+
+/*
+ * A second server on the same path neither takes the socket over nor,
+ * when it stops, deletes the first one's.  A nested gowl started from
+ * a terminal in the session used to do both, leaving the session with
+ * no gowl.sock at all.
+ */
+static void
+test_second_server_leaves_the_socket(Fixture *f, gconstpointer data)
+{
+	const gchar *path;
+	GowlIpc *second;
+	GError *error = NULL;
+	g_autofree gchar *r = NULL;
+	(void)data;
+
+	path = gowl_ipc_get_socket_path(f->ipc);
+	second = gowl_ipc_new(path);
+	g_assert_false(gowl_ipc_start(second, f->compositor->event_loop,
+	                              &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_ADDRESS_IN_USE);
+	g_clear_error(&error);
+	g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+	gowl_ipc_stop(second);
+	g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+	r = ask(f, "ping");
+	g_assert_cmpstr(r, ==, "pong");
+
+	/* With the path removed by hand, a second server may bind it; the
+	 * first then stopping must not delete the second's socket. */
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	g_assert_true(gowl_ipc_start(second, f->compositor->event_loop,
+	                             &error));
+	g_assert_no_error(error);
+	gowl_compositor_set_ipc(f->compositor, NULL);
+	gowl_ipc_stop(f->ipc);
+	g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+	gowl_ipc_stop(second);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+	g_object_unref(second);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -729,6 +819,11 @@ main(int argc, char *argv[])
 	           fixture_setup, test_connection_cap, fixture_teardown);
 	g_test_add("/ipc/accept-backs-off-without-descriptors", Fixture, NULL,
 	           fixture_setup, test_accept_backs_off_without_descriptors,
+	           fixture_teardown);
+	g_test_add("/ipc/sockets-are-cloexec", Fixture, NULL,
+	           fixture_setup, test_sockets_are_cloexec, fixture_teardown);
+	g_test_add("/ipc/second-server-leaves-the-socket", Fixture, NULL,
+	           fixture_setup, test_second_server_leaves_the_socket,
 	           fixture_teardown);
 
 	return g_test_run();

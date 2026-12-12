@@ -53,16 +53,22 @@ typedef struct {
 	struct wl_shm        *shm;
 	struct wl_seat       *seat;
 	struct wl_keyboard   *keyboard;
-	struct wl_output     *output;
 	struct ext_session_lock_manager_v1 *manager;
 	struct ext_session_lock_v1         *lock;
-	struct wl_surface                  *surface;
-	struct ext_session_lock_surface_v1 *lock_surface;
+
+	/* One lock surface per output, as a lock program makes them; an
+	 * output whose global goes has its surface destroyed, as
+	 * swaylock and gowl-lock do. */
+	gint                                n_outputs;
+	struct wl_output                   *output[2];
+	guint32                             output_name[2];
+	struct wl_surface                  *surface[2];
+	struct ext_session_lock_surface_v1 *lock_surface[2];
 
 	/* Read by the test thread. */
 	gint locked;       /* the compositor confirmed the lock */
 	gint keys;         /* key events received */
-	gint entered;      /* keyboard focus arrived */
+	gint entered;      /* keyboard focus arrived (enters so far) */
 	gint stop;
 } Client;
 
@@ -99,12 +105,19 @@ ls_configure(void *data, struct ext_session_lock_surface_v1 *s,
 {
 	Client *c = (Client *)data;
 	struct wl_buffer *buffer;
+	struct wl_surface *surface = NULL;
+	gint i;
 
+	for (i = 0; i < c->n_outputs; i++)
+		if (c->lock_surface[i] == s)
+			surface = c->surface[i];
+	if (surface == NULL)
+		return;
 	ext_session_lock_surface_v1_ack_configure(s, serial);
 	buffer = make_buffer(c, (gint)width, (gint)height);
-	wl_surface_attach(c->surface, buffer, 0, 0);
-	wl_surface_damage_buffer(c->surface, 0, 0, (gint)width, (gint)height);
-	wl_surface_commit(c->surface);
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_damage_buffer(surface, 0, 0, (gint)width, (gint)height);
+	wl_surface_commit(surface);
 }
 
 static const struct ext_session_lock_surface_v1_listener ls_listener = {
@@ -139,7 +152,7 @@ static void
 kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
          struct wl_surface *surface, struct wl_array *keys)
 {
-	g_atomic_int_set(&((Client *)data)->entered, 1);
+	g_atomic_int_inc(&((Client *)data)->entered);
 }
 
 static void
@@ -210,9 +223,11 @@ registry_global(void *data, struct wl_registry *r, uint32_t name,
 	else if (g_strcmp0(iface, wl_shm_interface.name) == 0)
 		c->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (g_strcmp0(iface, wl_output_interface.name) == 0
-	         && c->output == NULL)
-		c->output = wl_registry_bind(r, name, &wl_output_interface,
-		                             MIN(version, 3u));
+	         && c->n_outputs < (gint)G_N_ELEMENTS(c->output)) {
+		c->output_name[c->n_outputs] = name;
+		c->output[c->n_outputs++] = wl_registry_bind(r, name,
+			&wl_output_interface, MIN(version, 3u));
+	}
 	else if (g_strcmp0(iface, wl_seat_interface.name) == 0
 	         && c->seat == NULL) {
 		c->seat = wl_registry_bind(r, name, &wl_seat_interface,
@@ -224,9 +239,25 @@ registry_global(void *data, struct wl_registry *r, uint32_t name,
 			&ext_session_lock_manager_v1_interface, 1);
 }
 
+/* An output went: drop its lock surface, the way a lock program does. */
 static void
 registry_global_remove(void *data, struct wl_registry *r, uint32_t name)
 {
+	Client *c = (Client *)data;
+	gint i;
+
+	for (i = 0; i < c->n_outputs; i++) {
+		if (c->output_name[i] != name || c->output[i] == NULL)
+			continue;
+		if (c->lock_surface[i] != NULL)
+			ext_session_lock_surface_v1_destroy(c->lock_surface[i]);
+		if (c->surface[i] != NULL)
+			wl_surface_destroy(c->surface[i]);
+		wl_output_destroy(c->output[i]);
+		c->lock_surface[i] = NULL;
+		c->surface[i] = NULL;
+		c->output[i] = NULL;
+	}
 }
 
 static const struct wl_registry_listener registry_listener = {
@@ -250,7 +281,7 @@ client_thread(gpointer data)
 	wl_display_roundtrip(c->display);
 
 	if (c->manager == NULL || c->compositor == NULL || c->shm == NULL
-	    || c->output == NULL) {
+	    || c->n_outputs == 0) {
 		g_atomic_int_set(&c->stop, 1);
 		return NULL;
 	}
@@ -258,11 +289,18 @@ client_thread(gpointer data)
 	c->lock = ext_session_lock_manager_v1_lock(c->manager);
 	ext_session_lock_v1_add_listener(c->lock, &lock_listener, c);
 
-	c->surface = wl_compositor_create_surface(c->compositor);
-	c->lock_surface = ext_session_lock_v1_get_lock_surface(
-		c->lock, c->surface, c->output);
-	ext_session_lock_surface_v1_add_listener(c->lock_surface, &ls_listener,
-	                                          c);
+	{
+		gint i;
+
+		for (i = 0; i < c->n_outputs; i++) {
+			c->surface[i] = wl_compositor_create_surface(
+				c->compositor);
+			c->lock_surface[i] = ext_session_lock_v1_get_lock_surface(
+				c->lock, c->surface[i], c->output[i]);
+			ext_session_lock_surface_v1_add_listener(
+				c->lock_surface[i], &ls_listener, c);
+		}
+	}
 	wl_display_flush(c->display);
 
 	/* Polled with a timeout rather than a blocking dispatch: the test
@@ -309,7 +347,7 @@ typedef struct {
 } Rig;
 
 static gboolean
-rig_up(Rig *r)
+rig_up(Rig *r, gint n_outputs)
 {
 	const gchar *parent;
 	GError      *error = NULL;
@@ -326,7 +364,7 @@ rig_up(Rig *r)
 	g_setenv("GOWL_DISABLE_SYSTEMD", "1", TRUE);
 	g_setenv("XDG_RUNTIME_DIR", r->runtime, TRUE);
 	g_setenv("WLR_BACKENDS", "headless", TRUE);
-	g_setenv("WLR_HEADLESS_OUTPUTS", "1", TRUE);
+	g_setenv("WLR_HEADLESS_OUTPUTS", n_outputs > 1 ? "2" : "1", TRUE);
 	g_setenv("WLR_RENDERER", "pixman", TRUE);
 
 	r->config = gowl_config_new();
@@ -411,7 +449,7 @@ lock_client_receives_keys(void)
 	GThread *thread;
 	gint     before;
 
-	if (!rig_up(&r))
+	if (!rig_up(&r, 1))
 		return;
 
 	memset(&c, 0, sizeof c);
@@ -447,10 +485,79 @@ lock_client_receives_keys(void)
 	rig_down(&r);
 }
 
+/*
+ * Two outputs, locked, and the output whose lock surface has the
+ * keyboard (the one made last) is unplugged.  Its surface goes, and the
+ * keyboard has to move to the one left: it went nowhere, and the
+ * password prompt on the remaining screen took no keys -- a lock-out.
+ */
+static void
+lock_keyboard_survives_unplug(void)
+{
+	Rig      r;
+	Client   c;
+	GThread *thread;
+	GowlLockSurface *ls;
+	struct wlr_output *going = NULL;
+	struct wlr_surface *focused;
+	gint     before, enters;
+
+	if (!rig_up(&r, 2))
+		return;
+	if (g_list_length(r.compositor->monitors) != 2) {
+		g_test_skip("the headless backend made the wrong output count");
+		rig_down(&r);
+		return;
+	}
+
+	memset(&c, 0, sizeof c);
+	c.socket = r.compositor->socket_name;
+	thread = g_thread_new("lock-client", client_thread, &c);
+
+	if (!await(&r, &c.locked)) {
+		g_atomic_int_set(&c.stop, 1);
+		g_thread_join(thread);
+		g_test_skip("the lock client never got the session");
+		rig_down(&r);
+		return;
+	}
+	g_assert_true(await(&r, &c.entered));
+	pump(&r, 100);
+
+	/* The output under the surface that has the keyboard. */
+	focused = r.compositor->wlr_seat->keyboard_state.focused_surface;
+	g_assert_nonnull(focused);
+	wl_list_for_each(ls, &r.compositor->lock_surfaces, link)
+		if (ls->surface->surface == focused)
+			going = ls->surface->output;
+	g_assert_nonnull(going);
+
+	enters = g_atomic_int_get(&c.entered);
+	wlr_output_destroy(going);
+	pump(&r, 200);
+
+	/* The keyboard moved to the surface left, and a key reaches it. */
+	g_assert_nonnull(r.compositor->wlr_seat->keyboard_state.focused_surface);
+	g_assert_cmpint(g_atomic_int_get(&c.entered), >, enters);
+	before = g_atomic_int_get(&c.keys);
+	gowl_compositor_inject_key(r.compositor, KEY_A, TRUE);
+	gowl_compositor_inject_key(r.compositor, KEY_A, FALSE);
+	pump(&r, 200);
+	g_assert_cmpint(g_atomic_int_get(&c.keys), >, before);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+
+	g_atomic_int_set(&c.stop, 1);
+	pump(&r, 100);
+	g_thread_join(thread);
+	rig_down(&r);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/lock/client-receives-keys", lock_client_receives_keys);
+	g_test_add_func("/lock/keyboard-survives-unplug",
+	                lock_keyboard_survives_unplug);
 	return g_test_run();
 }

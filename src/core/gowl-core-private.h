@@ -155,13 +155,17 @@
  *
  * Whether @C shows on every tag of its monitor: sticky AND floating and
  * not an overlay.  A sticky tile is on its own tags only -- otherwise it
- * is a tile in every tag's layout (see gowl_client_set_sticky()).  Every
- * visibility test uses this, not ->issticky.  A macro, not the public
+ * is a tile in every tag's layout (see gowl_client_set_sticky()).  Nor
+ * a window hidden by being on no tag -- minimized or swallowed -- which
+ * a pin would otherwise keep on screen and focusable; nor a fullscreen
+ * one, which would cover every tag (its black background with it).
+ * Every visibility test uses this, not ->issticky.  A macro, not the public
  * gowl_client_is_pinned(), because it runs on each client of each arrange
  * and layout tests hand it plain structs that are not type-checkable.
  */
 #define GOWL_CLIENT_PINNED(C) \
-	((C)->issticky && (C)->isfloating && !(C)->isoverlay)
+	((C)->issticky && (C)->isfloating && !(C)->isoverlay \
+	 && !(C)->isfullscreen && !(C)->isminimized && !(C)->isswallowed)
 
 /*
  * GOWL_CLIENT_INSET_TOP:
@@ -495,9 +499,11 @@ struct _GowlCompositor {
 
 	/* laptop-lid output management (see gowl-lid-policy.h) */
 	gboolean            lid_closed;          /* TRUE = lid shut */
-	struct wlr_switch  *lid_switch;          /* first LID switch, or NULL */
-	struct wl_listener  lid_toggle;          /* wlr_switch->events.toggle */
-	struct wl_listener  lid_switch_destroy;  /* lid device destroy */
+	/* Every switch device is listened to (each a GowlSwitchDevice,
+	 * freed with its device), and the lid is whichever one reports
+	 * WLR_SWITCH_TYPE_LID: tracking only the first switch took a
+	 * convertible's tablet-mode switch for the lid when it enumerated
+	 * first, and the real lid was never heard. */
 
 	/* Externally-pushed raw-frame sinks (see gowl-frame-sink.h).  gowl does
 	 * NOT render these — an outside producer (e.g. cmacs rendering libregnum
@@ -599,12 +605,18 @@ struct _GowlCompositor {
 	struct wl_listener output_mgr_apply;
 	struct wl_listener output_mgr_test;
 	struct wl_listener xdg_activation_request;
+	/* The xdg-activation global, for the tokens gowl mints for its own
+	 * launches (gowl_compositor_launch_environ()).  Owned by the
+	 * display; NULL when it could not be created. */
+	struct wlr_xdg_activation_v1 *xdg_activation;
 
 	/* seat listeners */
 	struct wl_listener request_cursor;
 	struct wl_listener request_set_shape;
 	struct wl_listener request_set_sel;
 	struct wl_listener request_set_psel;
+	struct wl_listener seat_set_sel;     /* clears: see on_seat_set_sel() */
+	struct wl_listener seat_set_psel;
 	struct wl_listener request_start_drag;
 	struct wl_listener start_drag;
 	/* The drag in progress ending.  Enter is not sent during a drag,
@@ -640,6 +652,28 @@ struct _GowlCompositor {
 	/* cursor grab state (for interactive move/resize) */
 	gint      cursor_mode;    /* GowlCursorMode */
 	GowlClient *grabbed_client;
+	/*
+	 * Set (atomically, from any thread) by gowl_cursor_set_mode(NORMAL)
+	 * and acted on by the compositor's own thread at the next pointer
+	 * event, before that event could move the window further.  The
+	 * setter cannot end the drag itself: it is reachable through GI
+	 * from a thread that does not hold the embedder's lock, and the
+	 * drag's state is the dispatch thread's.
+	 */
+	gint        cursor_abandon_request;
+	/*
+	 * Depth of gowl_compositor_inject_*() calls in progress.  Input a
+	 * program injected through that API (an agent's desktop tools,
+	 * broadcast, macros, a hotkey's Send) is not the person at the
+	 * machine: while this is non-zero the input funnels do not reset
+	 * idle or the auto-lock, and GowlCursor's signals stay quiet.  The
+	 * RemoteDesktop/KVM ingress is the person at another keyboard and
+	 * says so itself (gowl_compositor_note_remote_presence()).
+	 */
+	guint       inject_depth;
+	/* The physical key compositor_handle_key() is deciding, as evdev
+	 * keycode + 1 (0: none): gowl_compositor_get_current_keycode(). */
+	guint32     current_keycode;
 	/* The pen (a GowlTabletTool) whose stroke started the running move
 	 * or resize, or NULL for a pointer's.  Its tip coming up ends the
 	 * grab (gowl_compositor_end_tool_grab()); its motion drives it. */
@@ -1083,6 +1117,11 @@ struct _GowlClient {
 #endif
 	struct wlr_scene_tree   *scene;          /* client container node */
 	struct wlr_scene_tree   *scene_surface;  /* xdg_surface node */
+	/* xdg popups of this window, a sibling of @scene_surface kept at
+	 * its position (the window geometry origin), so popups land where
+	 * the client placed them and escape @scene_surface's clip.  NULL
+	 * for X11 and unmapped windows. */
+	struct wlr_scene_tree   *popups;
 	struct wlr_scene_rect   *border[4];      /* top, bottom, left, right */
 
 	struct wlr_box geom;    /* layout position including border */
@@ -1352,13 +1391,26 @@ struct _GowlCursor {
 
 	gpointer wlr_cursor;         /* struct wlr_cursor* (alias) */
 	gpointer xcursor_manager;    /* struct wlr_xcursor_manager* (alias) */
-	gint     mode;               /* GowlCursorMode */
+	gint     mode;               /* GowlCursorMode, before a compositor */
 	gpointer grabbed_client;     /* GowlClient* */
 	gdouble  grab_x;
 	gdouble  grab_y;
 	gint     grab_width;
 	gint     grab_height;
+	/* The compositor whose cursor_mode is THE mode (unowned; it owns
+	 * this object), and the last position ::motion reported. */
+	gpointer compositor;         /* GowlCompositor* */
+	gboolean have_last;
+	gdouble  last_x;
+	gdouble  last_y;
 };
+
+/* The GowlCursor signal emitters, for the compositor's input funnels:
+ * gowl-cursor.c. */
+void gowl_cursor_emit_motion (GowlCursor *self, gdouble x, gdouble y);
+void gowl_cursor_emit_button (GowlCursor *self, guint button, guint state);
+void gowl_cursor_emit_axis   (GowlCursor *self, guint orientation,
+                              gdouble delta);
 
 /**
  * struct _GowlIdleManager:
@@ -1516,6 +1568,17 @@ void     gowl_compositor_set_monitor_powered(GowlCompositor *self, GowlMonitor *
                                              gboolean on);
 gboolean gowl_compositor_wake_outputs      (GowlCompositor *self);
 
+/*
+ * Every input event that means "a person is here": the idle notifier
+ * (ext-idle-notify clients, the idle/dpms timers, waking powered-off
+ * outputs) and, while unlocked, the lock modules' auto-lock timers.
+ * Keys, buttons, wheel, motion, gestures and tablet tools all call it.
+ * A no-op inside gowl_compositor_inject_*() (inject_depth): a program's
+ * input is not presence; see gowl_compositor_note_remote_presence() for
+ * the injected input that is.  gowl-compositor.c.
+ */
+void     gowl_compositor_note_input_activity (GowlCompositor *self);
+
 /**
  * gowl_renderer_can_color_manage:
  * @renderer: (nullable): the renderer the compositor draws with
@@ -1550,6 +1613,23 @@ gboolean gowl_renderer_can_color_manage   (struct wlr_renderer *renderer);
  * way this can take the session down rather than merely the picture.
  */
 void gowl_compositor_drop_pq_encode       (GowlCompositor *self);
+
+/**
+ * gowl_fx_sheet_claim_visibility:
+ * @c: a client whose scene node is about to be shown or hidden
+ * @visible: the visibility being asked for
+ *
+ * An effect sheet (src/fx/gowl-fx-sheet.c) takes fullscreen and pinned
+ * clients down by hand while it owns an output, and puts them back when
+ * it goes.  A visibility change made in the meantime must not turn the
+ * node on over the running effect, and must not be lost either: when a
+ * live sheet holds @c, this records @visible as what the sheet restores
+ * and returns %TRUE, and the caller leaves the node alone.  %FALSE: no
+ * sheet holds @c, set the node as usual.  Compositor thread only.
+ *
+ * Returns: %TRUE when a sheet took the change over
+ */
+gboolean gowl_fx_sheet_claim_visibility   (GowlClient *c, gboolean visible);
 
 /* keyboard-shortcuts-inhibit: gowl-shortcuts-inhibit.c */
 void     gowl_shortcuts_inhibit_init       (GowlCompositor *self);
@@ -1591,6 +1671,8 @@ void     gowl_input_config_track_device    (GowlCompositor *self, struct wlr_inp
 void     gowl_input_config_apply_device    (GowlCompositor *self, struct wlr_input_device *dev);
 void     gowl_input_config_apply_all       (GowlCompositor *self);
 void     gowl_input_config_finish          (GowlCompositor *self);
+void     gowl_input_config_note_button     (GowlCompositor *self, struct wlr_input_device *dev,
+                                            guint32 button, gboolean pressed);
 void     gowl_input_config_foreach_keyboard(GowlCompositor *self,
                                             void (*func)(struct wlr_keyboard *kb, gpointer user_data),
                                             gpointer user_data);
@@ -1654,13 +1736,15 @@ void     gowl_compositor_end_tool_grab     (GowlCompositor *self,
                                             guint32         time_msec);
 
 /* A move/resize of @c dropped, not ended (see the definition) */
+void     gowl_compositor_service_cursor_request (GowlCompositor *self);
 void     gowl_compositor_abandon_interactive(GowlCompositor *self,
                                              GowlClient     *c);
 
-/* Output on/off with the layout bookkeeping the lid does */
-gboolean gowl_compositor_set_output_enabled(GowlCompositor *self,
-                                            GowlMonitor    *m,
-                                            gboolean        enabled);
+/* Output on/off with the layout bookkeeping the lid does:
+ * gowl_compositor_set_output_enabled() is public (gowl-compositor.h). */
+GowlMonitor *gowl_compositor_monitor_in_direction(GowlCompositor *self,
+                                                  GowlMonitor    *from,
+                                                  gint            dir);
 
 /* gowl-client.c: mirrors off a surface that is being destroyed */
 void     gowl_client_detach_mirrors        (GowlClient *self);
@@ -1694,4 +1778,9 @@ GBytes  *gowl_compositor_read_scene_output (GowlCompositor *self,
                                             struct wlr_scene_output *so,
                                             gint *width, gint *height,
                                             GError **error);
+/* logind's bus thread -> compositor thread requests: gowl-logind.c.
+ * Only the newest of two opposite requests is kept. */
+#define GOWL_LOGIND_REQ_LOCK   (1u << 0)
+#define GOWL_LOGIND_REQ_UNLOCK (1u << 1)
+guint    gowl_logind_merge_request         (guint pending, guint request);
 #endif /* GOWL_CORE_PRIVATE_H */

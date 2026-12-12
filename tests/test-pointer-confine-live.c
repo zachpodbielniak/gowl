@@ -1125,6 +1125,89 @@ rule_confines_on_focus(void)
 	rig_down(&r);
 }
 
+/* A rule with every matcher off, for the tests to fill in. */
+static void
+rule_blank(GowlRuleEntry *rule)
+{
+	memset(rule, 0, sizeof *rule);
+	rule->monitor = -1;
+	rule->xwayland = -1;
+	rule->match_floating = -1;
+	rule->match_fullscreen = -1;
+}
+
+/*
+ * Window rules after the map are edge-triggered.  A title change that
+ * leaves the same rule matching -- a terminal retitling on every prompt
+ * -- re-applies nothing, so a window the user tiled stays tiled; a
+ * title rule's flags go again when the title stops matching; and a
+ * floating rule matched after the map floats the window for real (in
+ * the floating layer), not only in a flag.
+ */
+static void
+rule_title_changes_are_edges(void)
+{
+	Rig r;
+	Client *term;
+	GowlClient *gt;
+	GowlRuleEntry rule;
+	GowlConfig *cfg;
+
+	/* The rig's own rule never matches here; it only loads the
+	 * windowrules module. */
+	if (!rig_up(&r, "wr-nothing-matches", FALSE))
+		return;
+	cfg = gowl_compositor_get_config(r.compositor);
+	rule_blank(&rule);
+	rule.title = (gchar *)"*Game*";
+	rule.confine_pointer = TRUE;
+	rule.idle_inhibit = TRUE;
+	gowl_config_add_rule_entry(cfg, &rule);
+	rule_blank(&rule);
+	rule.app_id = (gchar *)"wr-float-term";
+	rule.floating = TRUE;
+	gowl_config_add_rule_entry(cfg, &rule);
+
+	term = client_start(&r, "wr-float-term");
+	gt = client_await_map(&r, term);
+	if (gt == NULL) {
+		client_stop(&r, term);
+		g_test_skip("the client never mapped here");
+		rig_down(&r);
+		return;
+	}
+	pump(&r, 50);
+	g_assert_true(gt->isfloating);
+
+	/* The user tiles it; the next title change is not a reason to
+	 * float it again. */
+	gowl_compositor_set_client_floating(r.compositor, gt, FALSE);
+	pump(&r, 30);
+	gowl_client_set_title(gt, "~/src $ make");
+	pump(&r, 30);
+	g_assert_false(gt->isfloating);
+
+	/* The title rule starts matching: its flags go on ... */
+	gowl_client_set_title(gt, "A Game");
+	pump(&r, 30);
+	g_assert_true((gt->rule_flags & GOWL_CLIENT_RULE_CONFINE_POINTER) != 0);
+	g_assert_true((gt->rule_flags & GOWL_CLIENT_RULE_IDLE_INHIBIT) != 0);
+
+	/* ... and come off when it stops.  The app-id rule is the one
+	 * that matches again, so it applies once more, and its floating
+	 * is live: the window is in the floating layer. */
+	gowl_client_set_title(gt, "~/src $");
+	pump(&r, 30);
+	g_assert_true((gt->rule_flags & GOWL_CLIENT_RULE_CONFINE_POINTER) == 0);
+	g_assert_true((gt->rule_flags & GOWL_CLIENT_RULE_IDLE_INHIBIT) == 0);
+	g_assert_true(gt->isfloating);
+	g_assert_true(gt->scene->node.parent
+	              == r.compositor->layers[GOWL_SCENE_LAYER_FLOAT]);
+
+	client_stop(&r, term);
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1147,5 +1230,7 @@ main(int argc, char *argv[])
 	g_test_add_func("/pointer-confine-live/escape", escape_always_works);
 	g_test_add_func("/pointer-confine-live/rule", rule_confines_on_focus);
 
+	g_test_add_func("/pointer-confine-live/rule-title-changes-are-edges",
+	                rule_title_changes_are_edges);
 	return g_test_run();
 }

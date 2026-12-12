@@ -76,9 +76,10 @@ gowl_shortcuts_inhibit_sync(GowlCompositor *self)
  * gowl_shortcuts_inhibited:
  * @self: the compositor
  *
- * Returns: %TRUE if the focused surface holds an active inhibitor,
- *   in which case the key handler forwards every key to it and runs
- *   no keybind, module bind or embedder intercept.
+ * Returns: %TRUE if the focused surface holds an active inhibitor and
+ *   no modal overlay holds the keyboard (see
+ *   gowl_compositor_set_keyboard_modal()), in which case the key
+ *   handler forwards every key to it and runs no keybind or module bind.
  */
 gboolean
 gowl_shortcuts_inhibited(GowlCompositor *self)
@@ -87,6 +88,10 @@ gowl_shortcuts_inhibited(GowlCompositor *self)
 	struct wlr_surface *focus;
 
 	if (self->shortcuts_inhibit_mgr == NULL || self->locked)
+		return FALSE;
+	/* A modal overlay of the compositor's own is up: the keys are the
+	 * person's answer to it, not shortcuts the window could take. */
+	if (gowl_compositor_get_keyboard_modal(self))
 		return FALSE;
 
 	focus = focused_surface(self);
@@ -145,4 +150,67 @@ gowl_shortcuts_inhibit_finish(GowlCompositor *self)
 	wl_list_remove(&self->new_shortcuts_inhibitor.link);
 	wl_list_init(&self->new_shortcuts_inhibitor.link);
 	self->shortcuts_inhibit_mgr = NULL;
+}
+
+#define GOWL_KEYBOARD_MODAL_KEY "gowl-keyboard-modal"
+
+/**
+ * gowl_compositor_set_keyboard_modal:
+ * @self: the compositor
+ * @owner: the overlay, as an identity (a module instance)
+ * @modal: %TRUE while @owner is up and takes the keyboard
+ *
+ * A modal overlay -- the menu card, the hints, the switcher, the
+ * overview -- takes its keys through the module key dispatch, and a
+ * focused window holding a keyboard-shortcuts inhibitor turns that
+ * dispatch off.  The overlays can be opened without a key (a bar click,
+ * the screen-cast chooser, `menu-choose' from Emacs, IPC), so with a VM
+ * viewer or a fullscreen page using the Keyboard Lock API focused, the
+ * keys typed at the card went into the window behind it.  While any
+ * owner is modal the inhibitor is set aside, as it is for the lock.
+ *
+ * Idempotent per owner: setting twice needs one clear.
+ */
+void
+gowl_compositor_set_keyboard_modal(
+	GowlCompositor *self,
+	gpointer        owner,
+	gboolean        modal
+){
+	GPtrArray *owners;
+
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	g_return_if_fail(owner != NULL);
+
+	owners = g_object_get_data(G_OBJECT(self), GOWL_KEYBOARD_MODAL_KEY);
+	if (owners == NULL) {
+		if (!modal)
+			return;
+		owners = g_ptr_array_new();
+		g_object_set_data_full(G_OBJECT(self), GOWL_KEYBOARD_MODAL_KEY,
+		                       owners,
+		                       (GDestroyNotify)g_ptr_array_unref);
+	}
+	if (modal) {
+		if (!g_ptr_array_find(owners, owner, NULL))
+			g_ptr_array_add(owners, owner);
+	} else {
+		g_ptr_array_remove(owners, owner);
+	}
+}
+
+/**
+ * gowl_compositor_get_keyboard_modal:
+ * @self: the compositor
+ *
+ * Returns: %TRUE while a modal overlay holds the keyboard
+ */
+gboolean
+gowl_compositor_get_keyboard_modal(GowlCompositor *self)
+{
+	GPtrArray *owners;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+	owners = g_object_get_data(G_OBJECT(self), GOWL_KEYBOARD_MODAL_KEY);
+	return owners != NULL && owners->len > 0;
 }

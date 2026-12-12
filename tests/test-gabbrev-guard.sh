@@ -29,7 +29,10 @@
 #      the user chose and nothing else);
 #   7. what a paste puts on the clipboard, and the user's clipboard put
 #      back after it, go through the transient setters, so clipboard
-#      histories and cmacs's kill ring leave them out;
+#      histories and cmacs's kill ring leave them out.  The put-back is
+#      a whole-clipboard snapshot (gowl_seat_set_clipboard_snapshot),
+#      whose transient argument must be the clipboard-history switch,
+#      negated -- the snapshot itself keeps a transient copy transient;
 #   8. the learner is fed in exactly one place, learn_feed(), and that
 #      place refuses synthetic input, denied windows and terminals.
 
@@ -96,7 +99,9 @@ fi
 # 7
 for step in STEP_SET_CLIPBOARD STEP_RESTORE_CLIPBOARD; do
 	block=$(awk -v s="case $step:" 'index($0, s) { inside = 1 } inside { print } inside && /return TRUE;/ && ++n == 1 && s != "case STEP_SET_CLIPBOARD:" { exit } inside && /^\t}$/ { exit }' "$mod")
-	if ! printf '%s\n' "$block" | grep -q '_transient('; then
+	if ! printf '%s\n' "$block" | grep -q '_transient(' \
+	   && ! printf '%s\n' "$block" | tr -s '\t\n' '  ' \
+	        | grep -q 'gowl_seat_set_clipboard_snapshot([^;]*!self->clipboard_history)'; then
 		echo "FAIL: $step does not mark the clipboard transient (rule 7)"
 		fail=1
 	fi

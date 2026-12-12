@@ -570,6 +570,199 @@ test_writer_gives_up_on_a_silent_reader(void)
 	bench_down(&b);
 }
 
+/* ── snapshots: every form, kept, put back ──────────────────────── */
+
+typedef struct {
+	gint                       calls;
+	GowlSeatClipboardSnapshot *snap;
+} SnapWait;
+
+static void
+on_snapshot(GowlSeatClipboardSnapshot *snap, gpointer data)
+{
+	SnapWait *w = data;
+
+	w->calls++;
+	w->snap = snap;
+}
+
+static void
+pump_snapshot(Bench *b, SnapWait *w, guint ms)
+{
+	struct wl_event_loop *loop = wl_display_get_event_loop(b->display);
+	gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (w->calls == 0 && g_get_monotonic_time() < end)
+		wl_event_loop_dispatch(loop, 10);
+}
+
+/* A PNG-ish payload with NUL bytes in it, which a text read stops at. */
+static GBytes *
+binary_payload(void)
+{
+	static const guint8 png[] = {
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0x00, 0x01
+	};
+
+	return g_bytes_new_static(png, sizeof png);
+}
+
+static SnapWait
+snapshot_now(Bench *b)
+{
+	SnapWait w = { 0, NULL };
+
+	g_assert_nonnull(gowl_seat_snapshot_clipboard_start(b->seat,
+		wl_display_get_event_loop(b->display), 0, 0, on_snapshot, &w));
+	g_assert_cmpint(w.calls, ==, 0);   /* never from inside the call */
+	pump_snapshot(b, &w, 3000);
+	g_assert_cmpint(w.calls, ==, 1);
+	return w;
+}
+
+/*
+ * An image on the clipboard -- no text form at all -- is saved whole and
+ * goes back whole.  gabbrev's "preserve clipboard" saved text only: an
+ * image clipboard was "nothing to put back", and the person's copied
+ * screenshot was replaced by the expansion for good.
+ */
+static void
+test_snapshot_image_only(void)
+{
+	Bench b;
+	SnapWait w;
+	g_autoptr(GBytes) png = binary_payload();
+	const gchar *types[1] = { "image/png" };
+	GBytes *datas[1];
+	GBytes *got;
+
+	datas[0] = png;
+	bench_up_bare(&b);
+	gowl_seat_set_clipboard_offers(b.seat, types, datas, 1, FALSE);
+	w = snapshot_now(&b);
+	g_assert_nonnull(w.snap);
+	g_assert_false(gowl_seat_clipboard_snapshot_is_transient(w.snap));
+	g_assert_cmpuint(gowl_seat_clipboard_snapshot_get_n_forms(w.snap), ==, 1);
+	g_assert_cmpstr(gowl_seat_clipboard_snapshot_get_mime_type(w.snap, 0),
+	                ==, "image/png");
+	g_assert_true(g_bytes_equal(
+		gowl_seat_clipboard_snapshot_get_data(w.snap, 0), png));
+
+	/* Something else on the clipboard, then the snapshot back */
+	gowl_seat_set_clipboard(b.seat, "an expansion");
+	gowl_seat_set_clipboard_snapshot(b.seat, w.snap, FALSE);
+	g_assert_false(gowl_seat_clipboard_is_transient(b.seat));
+	/* Small enough that gowl's bytes source writes it all from its
+	   send, so a read on this thread gets it whole */
+	got = gowl_seat_read_selection_fd_bytes(
+		gowl_seat_open_clipboard_mime(b.seat, "image/png"));
+	g_assert_nonnull(got);
+	g_assert_true(g_bytes_equal(got, png));
+	g_bytes_unref(got);
+	gowl_seat_clipboard_snapshot_free(w.snap);
+	/* And a second snapshot reads the same bytes back */
+	w = snapshot_now(&b);
+	g_assert_nonnull(w.snap);
+	g_assert_cmpuint(gowl_seat_clipboard_snapshot_get_n_forms(w.snap), ==, 1);
+	g_assert_true(g_bytes_equal(
+		gowl_seat_clipboard_snapshot_get_data(w.snap, 0), png));
+	gowl_seat_clipboard_snapshot_free(w.snap);
+	bench_down(&b);
+}
+
+/*
+ * A rich copy keeps every form, in its order; and a transient one (a
+ * password manager's) is remembered as transient and put back marked
+ * so even when the caller would put it back as an ordinary copy -- it
+ * used to come back as one, into the history on disk and the kill ring.
+ */
+static void
+test_snapshot_forms_and_transient(void)
+{
+	Bench b;
+	SnapWait w;
+	g_autoptr(GBytes) html = g_bytes_new_static("<b>hi</b>", 9);
+	g_autoptr(GBytes) text = g_bytes_new_static("hi", 2);
+	const gchar *types[2] = { "text/html", "text/plain;charset=utf-8" };
+	GBytes *datas[2];
+	g_auto(GStrv) now = NULL;
+	gboolean transient = FALSE;
+
+	datas[0] = html;
+	datas[1] = text;
+	bench_up_bare(&b);
+	gowl_seat_set_clipboard_offers(b.seat, types, datas, 2, TRUE);
+	w = snapshot_now(&b);
+	g_assert_nonnull(w.snap);
+	g_assert_true(gowl_seat_clipboard_snapshot_is_transient(w.snap));
+	/* The hint is a flag, not a form */
+	g_assert_cmpuint(gowl_seat_clipboard_snapshot_get_n_forms(w.snap), ==, 2);
+	g_assert_cmpstr(gowl_seat_clipboard_snapshot_get_mime_type(w.snap, 0),
+	                ==, "text/html");
+	g_assert_true(g_bytes_equal(
+		gowl_seat_clipboard_snapshot_get_data(w.snap, 0), html));
+	g_assert_true(g_bytes_equal(
+		gowl_seat_clipboard_snapshot_get_data(w.snap, 1), text));
+
+	gowl_seat_set_clipboard(b.seat, "an expansion");
+	g_assert_false(gowl_seat_clipboard_is_transient(b.seat));
+	/* transient FALSE: the caller would keep it; the snapshot says no */
+	gowl_seat_set_clipboard_snapshot(b.seat, w.snap, FALSE);
+	g_assert_true(gowl_seat_clipboard_is_transient(b.seat));
+	now = gowl_seat_get_clipboard_mime_types(b.seat, &transient);
+	g_assert_true(transient);
+	g_assert_cmpuint(g_strv_length(now), ==, 2);
+	g_assert_cmpstr(now[0], ==, "text/html");
+	gowl_seat_clipboard_snapshot_free(w.snap);
+	bench_down(&b);
+}
+
+/* No clipboard: no read, and the callback is not called. */
+static void
+test_snapshot_empty(void)
+{
+	Bench b;
+	SnapWait w = { 0, NULL };
+
+	bench_up_bare(&b);
+	g_assert_null(gowl_seat_snapshot_clipboard_start(b.seat,
+		wl_display_get_event_loop(b.display), 0, 0, on_snapshot, &w));
+	g_assert_null(gowl_seat_get_clipboard_mime_types(b.seat, NULL));
+	g_assert_cmpint(gowl_seat_open_clipboard_mime(b.seat, "text/plain"),
+	                ==, -1);
+	bench_down(&b);
+}
+
+/* A form that never arrives is left out at the deadline; cancelled, the
+   callback never runs. */
+static void
+test_snapshot_timeout_and_cancel(void)
+{
+	Bench b;
+	SnapWait w = { 0, NULL };
+	GowlSeatClipboardSnapshotRead *read;
+
+	bench_up(&b, SEND_NOTHING, 0);
+	g_assert_nonnull(gowl_seat_snapshot_clipboard_start(b.seat,
+		wl_display_get_event_loop(b.display), 0, 150, on_snapshot, &w));
+	pump_snapshot(&b, &w, 3000);
+	g_assert_cmpint(w.calls, ==, 1);
+	g_assert_null(w.snap);    /* not one form could be read */
+	bench_down(&b);
+
+	memset(&w, 0, sizeof w);
+	bench_up(&b, SEND_NOTHING, 0);
+	read = gowl_seat_snapshot_clipboard_start(b.seat,
+		wl_display_get_event_loop(b.display), 0, 100, on_snapshot, &w);
+	g_assert_nonnull(read);
+	pump_snapshot(&b, &w, 30);
+	gowl_seat_clipboard_snapshot_read_cancel(read);
+	pump_snapshot(&b, &w, 400);
+	g_assert_cmpint(w.calls, ==, 0);
+	bench_down(&b);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -595,6 +788,13 @@ main(int argc, char **argv)
 	                test_primary_set_is_announced);
 	g_test_add_func("/seat/clipboard-read/writer-gives-up-on-a-silent-reader",
 	                test_writer_gives_up_on_a_silent_reader);
+	g_test_add_func("/seat/clipboard-snapshot/image-only",
+	                test_snapshot_image_only);
+	g_test_add_func("/seat/clipboard-snapshot/forms-and-transient",
+	                test_snapshot_forms_and_transient);
+	g_test_add_func("/seat/clipboard-snapshot/empty", test_snapshot_empty);
+	g_test_add_func("/seat/clipboard-snapshot/timeout-and-cancel",
+	                test_snapshot_timeout_and_cancel);
 
 	return g_test_run();
 }

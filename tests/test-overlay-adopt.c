@@ -29,6 +29,7 @@
 #include "core/gowl-core-private.h"
 #include "core/gowl-session-default.h"
 #include "interfaces/gowl-session-provider.h"
+#include "yaml-glib.h"
 
 typedef struct {
 	GowlCompositor *comp;
@@ -325,6 +326,76 @@ test_session_leaves_overlays_out(Fixture *f, gconstpointer data)
 	g_unlink(path);
 }
 
+/*
+ * A session file is one every loader can read back, whatever the
+ * windows were called: an escape byte, a bell and invalid UTF-8 in a
+ * title (Wayland does not validate titles; Xwayland's are any bytes)
+ * used to go into the file raw, and libyaml refuses a document with a
+ * control character in it -- restore then lost every window and every
+ * monitor.  And staged (an agent's) and embedded (Emacs's) windows are
+ * left out, like overlays: their places are not placements anyone
+ * chose, and saved they come back as float-at-this-size rules.
+ */
+static void
+test_session_file_always_loads(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GowlSessionDefault) provider = NULL;
+	g_autoptr(GFile)              file = NULL;
+	g_autoptr(GError)             error = NULL;
+	g_autoptr(YamlParser)         parser = NULL;
+	g_autofree gchar             *path = NULL;
+	g_autofree gchar             *text = NULL;
+	YamlSequence                 *clients;
+	YamlMapping                  *entry;
+	gint                          fd;
+
+	(void)data;
+	gowl_client_set_app_id(f->c[0], "org.example.Term");
+	gowl_client_set_title(f->c[0],
+		"vim \x1b[1m\"x\\y\"\x07 caf\xc3\xa9 \xff\xfe end\x7f");
+	gowl_client_set_app_id(f->c[1], "org.example.Staged");
+	f->c[1]->isstaged = TRUE;
+	f->c[1]->isembedded = TRUE;
+	gowl_client_set_app_id(f->c[2], "org.example.Embedded");
+	f->c[2]->isembedded = TRUE;
+	f->c[3]->tags = 1;
+
+	fd = g_file_open_tmp("gowl-session-XXXXXX.yaml", &path, &error);
+	g_assert_no_error(error);
+	close(fd);
+	file = g_file_new_for_path(path);
+	provider = gowl_session_default_new();
+	g_assert_true(gowl_session_provider_save(
+		GOWL_SESSION_PROVIDER(provider), f->comp, file, &error));
+	g_assert_no_error(error);
+
+	g_assert_true(g_file_get_contents(path, &text, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_utf8_validate(text, -1, NULL));
+	g_assert_null(strchr(text, '\x1b'));
+	g_assert_null(strchr(text, '\x07'));
+	g_assert_null(strstr(text, "org.example.Staged"));
+	g_assert_null(strstr(text, "org.example.Embedded"));
+
+	/* It parses, and the title comes back as the (made-valid) text. */
+	parser = yaml_parser_new();
+	g_assert_true(yaml_parser_load_from_file(parser, path, &error));
+	g_assert_no_error(error);
+	clients = yaml_mapping_get_sequence_member(
+		yaml_node_get_mapping(yaml_parser_get_root(parser)), "clients");
+	g_assert_nonnull(clients);
+	g_assert_cmpuint(yaml_sequence_get_length(clients), ==, 2);
+	entry = yaml_sequence_get_mapping_element(clients, 0);
+	g_assert_cmpstr(yaml_mapping_get_string_member(entry, "app_id"), ==,
+	                "org.example.Term");
+	g_assert_true(g_str_has_prefix(
+		yaml_mapping_get_string_member(entry, "title"),
+		"vim \x1b[1m\"x\\y\"\x07 caf\xc3\xa9 "));
+	g_assert_true(g_str_has_suffix(
+		yaml_mapping_get_string_member(entry, "title"), " end\x7f"));
+	g_unlink(path);
+}
+
 /* Make c[1..3] a shown panel's windows: one row of columns under the bar,
  * in group 1. */
 static void
@@ -431,6 +502,7 @@ main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 
+	ADD("session/file-always-loads", test_session_file_always_loads);
 	ADD("adopt/takes-the-window", test_adopt_takes_the_window);
 	ADD("adopt/refuses", test_adopt_refuses);
 	ADD("release/tiled", test_release_tiled);

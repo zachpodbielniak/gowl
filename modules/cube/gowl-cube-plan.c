@@ -32,6 +32,21 @@ gowl_cube_tag_index(guint32 tagmask)
 	return -1;
 }
 
+gint
+gowl_cube_swipe_target(gint from, gint direction, guint32 tag_mask)
+{
+	gint to;
+
+	if (from < 0 || direction == 0)
+		return -1;
+	to = direction > 0 ? from + 1 : from - 1;
+	if (to < 0 || to >= GOWL_CUBE_MAX_TAGS)
+		return -1;
+	if ((tag_mask & (1u << to)) == 0)
+		return -1;
+	return to;
+}
+
 gboolean
 gowl_cube_plan_init(
 	GowlCubePlan *plan,

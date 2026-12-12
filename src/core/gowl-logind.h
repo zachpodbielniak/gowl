@@ -114,6 +114,20 @@ void        gowl_logind_stop  (GowlLogind *self);
 void        gowl_logind_set_locked (GowlLogind *self,
                                     gboolean    locked);
 
+/**
+ * gowl_logind_set_inhibit_sleep:
+ * @self: a #GowlLogind
+ * @inhibit_sleep: whether to hold the sleep inhibitor
+ *
+ * Takes or drops the sleep inhibitor without restarting the client.
+ * Never blocks: a running bus thread does the bus call itself; a
+ * client that is not running only records the setting for
+ * gowl_logind_start().  A no-op when the setting is unchanged.  Called
+ * from the compositor thread.
+ */
+void        gowl_logind_set_inhibit_sleep (GowlLogind *self,
+                                           gboolean    inhibit_sleep);
+
 G_END_DECLS
 
 #endif /* GOWL_LOGIND_H */

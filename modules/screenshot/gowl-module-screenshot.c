@@ -112,7 +112,10 @@ struct _GowlModuleScreenshot {
 	/* Window picking: click the window to capture rather than taking
 	   whatever happens to be focused. */
 	gboolean    picking;
-	gpointer    pick_client;              /* GowlClient*, unowned */
+	gpointer    pick_client;              /* GowlClient*, weak pointer:
+	                                         the window under the
+	                                         pointer can close before
+	                                         the button comes up */
 
 	/* Async completion */
 	GowlScreenshotCallback finish_cb;
@@ -487,12 +490,18 @@ finish_window_pick(GowlModuleScreenshot *self, gboolean cancelled)
 	gint               w = 0, h = 0;
 
 	self->picking = FALSE;
-	self->pick_client = NULL;
+	/* A strong reference for the capture below: the weak pointer is
+	   what kept a closed window from being read after it was freed;
+	   this keeps it alive for the read itself. */
+	if (client != NULL)
+		g_object_ref(client);
+	g_clear_weak_pointer(&self->pick_client);
 	destroy_overlay(self);
 	g_signal_emit(self, screenshot_signals[SIGNAL_SELECTION_ACTIVE],
 	              0, FALSE);
 
 	if (cancelled || client == NULL) {
+		g_clear_object(&client);
 		deliver_result(self,
 			gowl_capture_result_new(NULL, 0, 0, 0, NULL, TRUE));
 		return;
@@ -502,6 +511,7 @@ finish_window_pick(GowlModuleScreenshot *self, gboolean cancelled)
 	   picture -- the same reason the area path destroys it first. */
 	data = gowl_compositor_screenshot_client(self->compositor, client,
 	                                         &w, &h, NULL);
+	g_object_unref(client);
 	if (data != NULL) {
 		g_autofree gchar *path = generate_filename(self);
 
@@ -915,7 +925,7 @@ do_capture(GowlModuleScreenshot *self,
 			 * certainly wrong.
 			 */
 			self->picking = TRUE;
-			self->pick_client = NULL;
+			g_clear_weak_pointer(&self->pick_client);
 			create_overlay(self);
 			g_signal_emit(self,
 			              screenshot_signals[SIGNAL_SELECTION_ACTIVE],
@@ -1308,7 +1318,7 @@ screenshot_handle_motion(GowlMouseHandler *handler,
 		self->sel_current_y = y;
 		c = gowl_compositor_client_at(self->compositor, x, y);
 		if (c != self->pick_client) {
-			self->pick_client = c;
+			g_set_weak_pointer(&self->pick_client, c);
 			update_pick_highlight(self);
 		}
 		return TRUE;
@@ -1355,13 +1365,15 @@ screenshot_deactivate(GowlModule *mod)
 {
 	GowlModuleScreenshot *self = GOWL_MODULE_SCREENSHOT(mod);
 
-	if (self->selecting || self->color_picking) {
+	if (self->selecting || self->color_picking || self->picking) {
 		self->selecting = FALSE;
 		self->anchor_set = FALSE;
 		self->for_ocr = FALSE;
 		self->color_picking = FALSE;
+		self->picking = FALSE;
 		destroy_overlay(self);
 	}
+	g_clear_weak_pointer(&self->pick_client);
 	if (self->ocr_proc != NULL) {
 		gowl_subprocess_cancel(self->ocr_proc);
 		self->ocr_proc = NULL;
@@ -1453,6 +1465,9 @@ gowl_module_screenshot_finalize(GObject *object)
 	   here could reach a loop already destroyed. */
 	ocr_forget_image(self);
 	destroy_overlay(self);
+	/* A weak pointer left set would be written by the client's
+	   finalization into this freed module. */
+	g_clear_weak_pointer(&self->pick_client);
 
 	G_OBJECT_CLASS(gowl_module_screenshot_parent_class)->finalize(object);
 }

@@ -97,6 +97,20 @@
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+#include "util/gowl-key-claims.h"
+
+/* The physical key behind the keysym this handler was given, so a
+ * release is matched to its press by key (gowl-key-claims.h). */
+static guint
+key_claims_code(GowlCompositor *comp)
+{
+	guint code;
+
+	if (comp != NULL && gowl_compositor_get_current_keycode(comp, &code))
+		return code;
+	return GOWL_KEY_CLAIMS_NO_CODE;
+}
+
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
@@ -141,6 +155,7 @@ struct _GowlModuleMenu {
 	GowlBarTheme    *theme;
 
 	gboolean         open;
+	GowlKeyClaims    claims;            /* presses swallowed while open */
 	gboolean         with_path;         /* opened by menu-path: $PATH too */
 	GowlMonitor     *monitor;           /* unowned; where it is drawn */
 	gchar           *route;             /* what is open */
@@ -904,6 +919,8 @@ menu_hide(GowlModuleMenu *self)
 		wlr_scene_node_destroy(&self->node->node);
 		self->node = NULL;
 	}
+	if (self->open && self->compositor != NULL)
+		gowl_compositor_set_keyboard_modal(self->compositor, self, FALSE);
 	self->open    = FALSE;
 	/* The $PATH listing belongs to the opening that asked for it */
 	self->with_path = FALSE;
@@ -1003,8 +1020,13 @@ menu_present(GowlModuleMenu *self)
 	 * reach a row.  The user opening the menu is also the user saying
 	 * they are doing something other than the game.
 	 */
-	if (!self->open)
+	if (!self->open) {
 		gowl_compositor_release_pointer_confine(self->compositor, "menu");
+		gowl_key_claims_clear(&self->claims);
+		/* Modal: a card opened over a shortcuts-inhibiting window (a
+		 * portal chooser over a fullscreen page) still gets its keys. */
+		gowl_compositor_set_keyboard_modal(self->compositor, self, TRUE);
+	}
 
 	self->open = TRUE;
 	menu_read_style(self);
@@ -2229,12 +2251,20 @@ menu_handle_key(GowlKeybindHandler *handler, guint modifiers, guint keysym,
 	gchar utf8[8];
 	gint len;
 
-	if (!self->open)
-		return FALSE;
-	/* Releases are swallowed but do nothing: without this the release
-	 * of the key that opened the card would be read as typing. */
+	/* A release is swallowed only when its press was: one whose press
+	 * reached the window before the card opened -- a key held while a
+	 * portal chooser or `menu-choose' card appeared -- must reach it too,
+	 * or the window repeats that key forever (gowl-key-claims.h).  Never
+	 * read as typing either way. */
 	if (!pressed)
-		return TRUE;
+		return gowl_key_claims_take_release(&self->claims,
+			key_claims_code(self->compositor), keysym);
+	if (!self->open) {
+		gowl_key_claims_clear(&self->claims);
+		return FALSE;
+	}
+	gowl_key_claims_add(&self->claims, key_claims_code(self->compositor),
+	                    keysym);
 
 	if (self->grid && menu_grid_key(self, modifiers, keysym))
 		return TRUE;

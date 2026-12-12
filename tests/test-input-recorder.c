@@ -395,6 +395,38 @@ test_suppress_reason_lock_screen(void)
 	g_object_unref(r);
 }
 
+/*
+ * A compositor text field (a bar panel's password entry) has no app-id
+ * or title for the deny list: the window underneath was judged, and
+ * what was typed into the panel recorded.  The panel holds the recorder
+ * private while it is open.
+ */
+static void
+test_suppress_reason_private_hold(void)
+{
+	GowlInputRecorder *r;
+	gint owner_a, owner_b;
+
+	r = gowl_input_recorder_new();
+	g_assert_null(gowl_input_recorder_suppress_reason(
+		r, FALSE, "gst", "a terminal"));
+	gowl_input_recorder_hold_private(r, &owner_a);
+	gowl_input_recorder_hold_private(r, &owner_a);
+	gowl_input_recorder_hold_private(r, &owner_b);
+	g_assert_nonnull(gowl_input_recorder_suppress_reason(
+		r, FALSE, "gst", "a terminal"));
+	gowl_input_recorder_release_private(r, &owner_a);
+	g_assert_nonnull(gowl_input_recorder_suppress_reason(
+		r, FALSE, "gst", "a terminal"));
+	gowl_input_recorder_release_private(r, &owner_b);
+	g_assert_null(gowl_input_recorder_suppress_reason(
+		r, FALSE, "gst", "a terminal"));
+	/* Releasing what is not held is nothing. */
+	gowl_input_recorder_release_private(r, &owner_b);
+
+	g_object_unref(r);
+}
+
 static void
 test_suppress_reason_default_deny_list(void)
 {
@@ -920,6 +952,8 @@ main(int argc, char *argv[])
 {
 	g_test_init(&argc, &argv, NULL);
 
+	g_test_add_func("/inputrecorder/suppress/private-hold",
+	                test_suppress_reason_private_hold);
 	g_test_add_func("/inputrecorder/consent/default-off",
 	                test_consent_default_off);
 	g_test_add_func("/inputrecorder/consent/allows-start",

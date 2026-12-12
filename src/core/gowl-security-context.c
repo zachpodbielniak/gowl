@@ -43,9 +43,13 @@
  * The privileged set is by interface NAME, not by global pointer, so a
  * global created anywhere -- a module, a later wlroots, a protocol the
  * compositor gains -- is covered the moment its name is on the list,
- * and docs/architecture.org can list them as names.  Layer-shell is
- * deliberately NOT on it: a sandboxed panel or notification daemon is a
- * reasonable thing to run, and a layer surface cannot read anything.
+ * and docs/architecture.org can list them as names.  Layer-shell is on
+ * it: a layer surface reads nothing by itself, but a keyboard-interactive
+ * TOP or OVERLAY one takes the keyboard from every window (the focus
+ * gate refuses every other focus change while it is mapped), so a
+ * sandboxed one is a keylogger and can draw a fake lock screen.  A
+ * sandboxed panel that needs it gets it back by app_id through
+ * `security-context: allow:'.
  *
  * One global is filtered for everyone: xwayland_shell_v1, which wlroots
  * creates for the Xwayland server alone and kills any other client that
@@ -90,9 +94,12 @@ static const gchar *const privileged_interfaces[] = {
 	"zwlr_output_power_manager_v1",
 	"zwlr_gamma_control_manager_v1",
 	"wp_drm_lease_device_v1",
-	/* The session: locking it, and listing, activating and closing
-	 * every window and workspace on it. */
+	/* The session: locking it, sitting above every window and taking
+	 * the keyboard from all of them (a keyboard-interactive overlay is
+	 * a keylogger and a fake lock screen), and listing, activating and
+	 * closing every window and workspace on it. */
 	"ext_session_lock_manager_v1",
+	"zwlr_layer_shell_v1",
 	"zwlr_foreign_toplevel_manager_v1",
 	"ext_foreign_toplevel_list_v1",
 	"ext_workspace_manager_v1",

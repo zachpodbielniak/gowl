@@ -926,6 +926,8 @@ would have hung Emacs waiting on a writer that could only run once the
 read returned.  The blocking read (=gowl_seat_get_clipboard()=) also
 gives up after three seconds of silence.
 
+*A clipboard that goes away is announced too.*  When the client that owns the clipboard (or the primary selection) exits or destroys its source, wlroots drops the selection without any request; since 2026-12 the compositor listens to the seat's =set_selection= / =set_primary_selection= events and emits =clipboard-changed= / =primary-selection-changed= for such a clear (sets are still announced where they are made, so nothing is said twice).  Before, a listener -- the history, the bar, cmacs's kill-ring sync -- went on describing a clipboard that no longer existed.  The history keeps the entry; it does not re-offer it.  =test-selection-cleared= checks both.
+
 The module's own end of the pipe is read the same way: an fd source and a four-second deadline timer, both on the compositor's =wl_event_loop=, ended together, so neither can fire on a closed fd.  Until 2026-10 these were =g_unix_fd_add()= and =g_timeout_add()= on GLib's default context.  Standalone nothing iterates that context, so no copy ever reached the history.  Under cmacs, =clip_store()= ran on Emacs's thread and rewrote the index while the =clipboard-*= commands read it on the dispatch thread.  Reads still in flight are cancelled when the module is deactivated.  =test-clipboard-history= checks that a copy reaches the index when only the event loop is dispatched, and that nothing is left on the default context.
 
 Putting an entry back is itself a selection change, so the module
@@ -965,6 +967,17 @@ Standalone gowl's notification daemon. It owns =org.freedesktop.Notifications= o
 
 The compositor's loop is a =wl_event_loop=, on which GDBus cannot run, so the bus lives on a thread of its own with its own =GMainContext=. A =Notify= is answered there at once with its id --- the bus thread never waits on the compositor --- and the notification is queued to the compositor thread through an eventfd on the =wl_event_loop=, the mcp module's dispatch pattern. Critical notifications get through do-not-disturb, as the spec asks; =NotificationClosed= is emitted when a toast's time is up or a sender closes it.
 
+The toast is raised with the bar's =bar-toast= command (see /Toasts/ in =docs/bar.org=), called through the module manager and never through =gowl_compositor_run_command()=, which would announce the notification's text to every IPC subscriber as an =EVENT command=. That path also applies the bar's own =notify-discard= and do-not-disturb filters, and carries the sender's urgency and timeout. Each toast is keyed under the bar's private key prefix (=private:<random>:notifyd:N=, see /Toasts/ in =docs/bar.org=), which never reaches the socket, so an IPC client cannot replace or close a notification by guessing =notifyd:N=.
+
+How long the card shows:
+- =expire_timeout= -1 (the sender leaves it to the server): no timeout is sent, so the *bar's own* toast policy applies --- its default time, and a critical card stays until dismissed. If =timeout= is set in the notifyd config, that is sent instead. (It used to always send notifyd's =timeout=, so the bar's policy never applied to a D-Bus notification.)
+- =expire_timeout= 0 (never expire): a critical card stays; a non-critical card shows for =persist-timeout= (60 s by default, 0 for as long as it lives) --- the bar has five toast slots, and five never-expiring cards from a chatty client used to hold all of them for the session. The notification itself stays live until it is closed; only the card goes.
+- any other value: shown for that long.
+
+=NotificationClosed= with reason 1 (expired) is sent after =timeout= (5000 ms by default) for a -1 non-critical notification, after the sender's own time otherwise, and never for one that asked never to expire.
+
+Ids follow the spec. A =Notify= whose =replaces_id= names a notification that is still live updates it in place: the same id, the old toast replaced rather than stacked, the unread count not bumped, and its old expiry cancelled so the sender is not told it closed while the update is on screen. A =replaces_id= that is not live gets a fresh id --- a client cannot choose an id the counter would later hand to somebody else. =CloseNotification= on a live id takes the toast down, removes it from the unread count and emits =NotificationClosed= once; on an id that is not live it does nothing. At most 256 notifications are remembered; past that the oldest is forgotten (closed with reason 4).
+
 #+begin_src sh
 gowl-msg notify-dnd on         # counted, not shown (also: off, toggle)
 gowl-msg notify-clear          # every notification read
@@ -975,11 +988,12 @@ gowl-msg notify-count          # the unread count
 modules:
   notifyd:
     enabled: true
-    timeout: 5000              # ms when the sender does not say; 0 never
+    timeout: 5000              # ms when the sender does not say; unset: the bar decides
+    persist-timeout: 60000     # ms a non-critical "never expire" card shows; 0 for good
     widget: notifications      # the bar widget that gets count/dnd/last
 #+end_src
 
-=tests/test-notifyd.c= runs the module against a =GTestDBus= session bus. Two things it holds that are not obvious: =g_test_dbus_up()= unsets =XDG_RUNTIME_DIR=, so the compositor's runtime dir goes into the environment after it; and unowning the name releases its reference to the connection through the bus thread's context, which has to be turned after the loop quits or the connection outlives the thread (=GTestDBus= then fails its teardown with "Weak notify timeout").
+=tests/test-notifyd.c= runs the module against a =GTestDBus= session bus, once with the bar loaded to check replace, close and do-not-disturb on the toasts themselves --- and that =bar-toasts= gives a socket client no notification text and no key, that =bar-toast-close notifyd:N= from the socket cannot touch a notification, and that a never-expiring card is capped. Two things it holds that are not obvious: =g_test_dbus_up()= unsets =XDG_RUNTIME_DIR=, so the compositor's runtime dir goes into the environment after it; and unowning the name releases its reference to the connection through the bus thread's context, which has to be turned after the loop quits or the connection outlives the thread (=GTestDBus= then fails its teardown with "Weak notify timeout").
 
 *** The screenshot module
 
@@ -1075,6 +1089,8 @@ Two consequences for callers:
 - The image comes back in device pixels, so it is *larger than the region asked for* on a scaled output. A 400x300 drag at scale 2 is an 800x600 image. Read the size back from =out_width= and =out_height=; do not assume it is the request. The recording module has to, because ffmpeg is told the frame size once and then reads raw bytes against it forever.
 - =gowl_compositor_screenshot_all()= stitches its canvas in device pixels at the highest scale any monitor runs, so the sharpest screen keeps every pixel it rendered and a lower-scale one is stretched to the area it occupies. With one scale across the desktop --- the ordinary case --- nothing is resampled.
 
+A rotated or flipped output's buffer is in the panel's native orientation (a portrait 1080x1920 panel turned a quarter is a 1920x1080 buffer), so every output capture is turned upright once, as it is read (=screenshot_upright()= in =gowl-compositor.c=, asking =wlr_box_transform= the question =wlr_scene= asked when it placed the pixels): output and region screenshots, =screenshot_all=, the recorder, pick-colour and OCR all see the screen the way it is shown.  Every capture is also tightly packed ARGB8888 (=width * 4= bytes a row) whatever the buffer was: a window's own buffer in another format (RGB565, BGR888, 10-bit) is read through its texture, and =gowl_compositor_save_png()= refuses sizes the data does not hold.
+
 The arithmetic is pure and unit-tested in =tests/test-capture-scale.c=; =tests/test-screenshot-scale.c= runs it through a real headless compositor at scale 2 and checks that a marker rectangle is photographed where it actually is.
 
 *** Layout plugins and switching
@@ -1153,7 +1169,20 @@ It used to be hidden instead -- an overlay on no tag, unfocusable, with
 nothing left to show it.  The entry keeps the window, so switching the
 module on again and pressing the key takes the same shell back as a
 dropdown; a shell still starting when the module went off maps as an
-ordinary window.  =tests/test-dropdown-module.c= holds both.
+ordinary window.  =tests/test-dropdown-module.c= holds both.  Taken
+back, it gets what adoption gives a window: off the taskbars again, its
+floating state and place recorded for the next release, the output it
+leaves re-tiled (=gowl_compositor_present_overlay()= does this for any
+ordinary window it is asked to show), and hiding on focus loss comes back
+with the module.
+
+The shell's exit is watched with a pidfd on the compositor loop, so
+nothing wakes until it exits (it was a =waitpid()= poll every 50 ms for
+the life of the shell; a kernel without =pidfd_open()= gets a poll that
+backs off to two seconds).  If the module is unloaded, or the compositor
+goes, while the shell still runs, a detached thread waits for it --- it
+was spawned =G_SPAWN_DO_NOT_REAP_CHILD=, nobody else waits on it, and it
+used to stay a zombie for the life of the process.
 
 *** Scratchpad
 :PROPERTIES:
@@ -1568,7 +1597,17 @@ that fell behind --- a 4K stream, a full disk --- froze the desktop.  A
 failed write (ffmpeg exited) ends the recording on the next frame, with
 =recording-error=, a toast and a log line; so does the recorded window
 closing in window mode (the window is held through a weak pointer and
-=client-removed=).  A recording that ends by itself has no caller to
+=client-removed=), and the recorded output being unplugged in desktop
+mode (=monitor-removed=).  A desktop recording started with no output
+named records the output focused /when it starts/; it does not follow
+focus.  ffmpeg is told the frame size once, so a frame whose size
+changed mid-recording (a window re-tiled or resized, an output's mode,
+scale or rotation changed, a monitor plugged in during an =all=
+recording) is cropped or padded with black to the first frame's size,
+anchored top-left, rather than shearing every frame after it.  An
+output path's leading =~= is the home directory; nothing else in it is
+expanded (it used to go through =wordexp=, which split a path with a
+space in it at the space).  A recording that ends by itself has no caller to
 wait for ffmpeg, so it is reaped on the event loop.  A stop sends
 ffmpeg no signal: the writer thread hands it every frame still queued,
 then closes its input, and ffmpeg finishes on that end of input.  Only
@@ -1756,6 +1795,26 @@ on one screen would blank the other. Only the few things gowl stacks
 ABOVE that point (fullscreen clients, embedder-pinned overlays) are taken
 down individually, and they are put back from a held reference so a
 window closed mid-effect cannot leave a dangling one.
+
+"Put back" means put back /as the compositor now wants it/, not as it
+was when the effect started: the desktop under a sheet keeps changing
+(the overview picks another tag, a second switch arrives, cmacs hides an
+embedded window whose buffer left the screen). While a sheet holds a
+window, =arrange()= and =gowl_client_set_visible()= record the change
+with the sheet (=gowl_fx_sheet_claim_visibility()=) instead of switching
+the node on over the running effect, and the sheet applies the last word
+when it goes --- re-checked against the window's tags. A sheet going
+while another one is still up on that output hands its windows to that
+one. =tests/test-fx-sheet-hold.c=.
+
+Every capture that picks which tag's windows show (the cube's faces,
+every tag transition's desktops, the overview's tiles) hides every live
+sheet as well, the way the backdrop captures do: a sheet is a sibling of
+the layers, opaque and on top, so otherwise it /is/ the picture
+(=tests/test-fx-sheet-guard.sh=). An output switched off without being
+unplugged (the lid, =wlr-randr --off=, IPC) is reported to the effects
+as removed, after its windows have moved, so no sheet is left parked at
+its old rectangle; per-output state is rebuilt when it comes back.
 
 =tests/test-cube-guard.sh= fails the build if the cube stops claiming
 only its own reveal, or starts taking a shared layer. Both fail silently

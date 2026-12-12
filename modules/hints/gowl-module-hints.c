@@ -94,6 +94,20 @@
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+#include "util/gowl-key-claims.h"
+
+/* The physical key behind the keysym this handler was given, so a
+ * release is matched to its press by key (gowl-key-claims.h). */
+static guint
+key_claims_code(GowlCompositor *comp)
+{
+	guint code;
+
+	if (comp != NULL && gowl_compositor_get_current_keycode(comp, &code))
+		return code;
+	return GOWL_KEY_CLAIMS_NO_CODE;
+}
+
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
@@ -156,6 +170,7 @@ struct _GowlModuleHints {
 
 	GArray     *hints;               /* GowlHint, valid while open */
 	gboolean    open;
+	GowlKeyClaims claims;            /* presses swallowed while open */
 	gchar       typed[GOWL_HINTS_MAX_LABEL + 1];
 	gint        width;               /* characters per label, 1 or 2 */
 	struct wl_event_source *timer;
@@ -589,6 +604,8 @@ hints_close(GowlModuleHints *mod)
 	if (mod->hints != NULL)
 		g_array_set_size(mod->hints, 0);
 	memset(mod->typed, 0, sizeof(mod->typed));
+	if (mod->open && mod->compositor != NULL)
+		gowl_compositor_set_keyboard_modal(mod->compositor, mod, FALSE);
 	mod->open  = FALSE;
 	mod->width = 0;
 	if (mod->timer != NULL)
@@ -679,6 +696,10 @@ hints_open(GowlModuleHints *mod, GowlCompositor *self)
 	}
 
 	mod->open = TRUE;
+	gowl_key_claims_clear(&mod->claims);
+	/* Modal: typed with a shortcuts-inhibiting window focused, the
+	 * labels must still reach this overlay. */
+	gowl_compositor_set_keyboard_modal(self, mod, TRUE);
 	hints_render_all(mod, self, &style);
 
 	/*
@@ -809,6 +830,23 @@ hints_comp(GowlModuleHints *mod)
 	return mod->compositor;
 }
 
+/* Whether any label on screen has @ch in it. */
+static gboolean
+hints_labels_use(GowlModuleHints *mod, gchar ch)
+{
+	guint i;
+
+	if (mod->hints == NULL)
+		return FALSE;
+	for (i = 0; i < mod->hints->len; i++) {
+		GowlHint *hint = &g_array_index(mod->hints, GowlHint, i);
+
+		if (strchr(hint->label, ch) != NULL)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /*
  * Every key while the overlay is up, and nothing gets past.
  *
@@ -828,14 +866,25 @@ hints_handle_key(GowlKeybindHandler *handler, guint modifiers, guint keysym,
 	gchar            ch;
 	guint            i;
 
-	if (self == NULL || !mod->open)
-		return FALSE;
-	/* Releases are swallowed but do nothing: without this the release of
-	 * the very key that opened the overlay would be read as a label. */
+	/* A release is swallowed only when its press was: one whose press
+	 * reached the window before the overlay opened must reach it too, or
+	 * the window repeats that key forever (gowl-key-claims.h).  Never
+	 * read as a label either way. */
 	if (!pressed)
-		return TRUE;
+		return gowl_key_claims_take_release(&mod->claims,
+			key_claims_code(self), keysym);
+	if (self == NULL || !mod->open) {
+		gowl_key_claims_clear(&mod->claims);
+		return FALSE;
+	}
+	gowl_key_claims_add(&mod->claims, key_claims_code(self),
+	                    keysym);
 
-	if (keysym == XKB_KEY_Escape || keysym == XKB_KEY_q) {
+	/* `q' cancels only when no label uses it.  The default alphabet has
+	 * `q' tenth, so with ten windows or more the tenth label was `q' and
+	 * typing it closed the overlay instead of choosing that window. */
+	if (keysym == XKB_KEY_Escape
+	    || (keysym == XKB_KEY_q && !hints_labels_use(mod, 'q'))) {
 		hints_close(mod);
 		return TRUE;
 	}

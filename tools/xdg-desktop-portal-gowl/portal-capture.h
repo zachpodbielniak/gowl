@@ -127,6 +127,18 @@ typedef void (*PortalCaptureSizeFunc)(PortalCaptureStream *stream,
 typedef void (*PortalCaptureStoppedFunc)(PortalCaptureStream *stream,
                                          gpointer             user_data);
 
+/**
+ * PortalCaptureFailedFunc:
+ * @stream: the stream
+ * @user_data: as given to portal_capture_stream_new()
+ *
+ * The frame in flight failed because the buffer no longer met the
+ * constraints (the source was resized).  The stream lives on, but the
+ * buffer submitted for that frame is the consumer's again.
+ */
+typedef void (*PortalCaptureFailedFunc)(PortalCaptureStream *stream,
+                                        gpointer             user_data);
+
 PortalCapture *portal_capture_new  (GError **error);
 void           portal_capture_free (PortalCapture *self);
 
@@ -212,6 +224,23 @@ gboolean portal_capture_stream_wait_ready (PortalCaptureStream *stream,
  * Returns: the DRM fourcc the session offered, or 0
  */
 guint32 portal_capture_stream_get_format (PortalCaptureStream *stream);
+
+/**
+ * portal_capture_stream_get_transform:
+ * @stream: a #PortalCaptureStream
+ *
+ * Returns: the wl_output_transform of the last frame (0 for none): what
+ *          has to be applied to its content to show it upright
+ */
+guint32 portal_capture_stream_get_transform (PortalCaptureStream *stream);
+
+/**
+ * portal_capture_stream_set_failed_func:
+ * @stream: a #PortalCaptureStream
+ * @on_failed: (nullable): called when a frame fails on buffer constraints
+ */
+void portal_capture_stream_set_failed_func (PortalCaptureStream     *stream,
+                                            PortalCaptureFailedFunc  on_failed);
 
 /**
  * portal_capture_stream_get_geometry:

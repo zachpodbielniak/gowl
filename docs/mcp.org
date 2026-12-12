@@ -335,6 +335,10 @@ ordinary window* -- read [[file:input-recording.org][Input Recording]] before en
 
 Screenshots are returned as base64-encoded PNG images via the MCP image content type.
 
+Each tool also takes an optional =path=: the PNG is then written to that file instead.  The file is always created new (mode 0600); an existing file or a symbolic link at =path= is refused, so a screenshot never replaces anything.
+
+=screenshot_client= reads the window's own buffer rather than the screen, so it is refused while the session is locked (=screenshot_monitor= and =screenshot_region= show the lock screen then), and a staged window (see [[file:stage.org][Staged windows]]) is answered as not found: this server has no notion of which agent owns it.
+
 =screenshot_region= takes its rectangle in *layout* coordinates --- the same ones =gowl_list_monitors= reports and a client's geometry is in --- not in the output's raw pixels. On a scaled monitor the image that comes back is correspondingly larger than the rectangle asked for: a 400x300 region at =scale: 2= is an 800x600 PNG. See [[file:modules.org::*Layout coordinates and device pixels][Layout coordinates and device pixels]].
 
 *** Text and Colours off the Screen

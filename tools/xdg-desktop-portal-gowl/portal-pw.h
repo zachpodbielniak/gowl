@@ -39,6 +39,17 @@ G_BEGIN_DECLS
 typedef struct _PortalPw PortalPw;
 typedef struct _PortalPwStream PortalPwStream;
 
+/**
+ * PortalPwStreamEndedFunc:
+ * @stream: the stream whose source went away
+ * @data: as given to portal_pw_stream_set_ended_func()
+ *
+ * Called once, from inside the stream's own callbacks: free the stream
+ * later, never from here.
+ */
+typedef void (*PortalPwStreamEndedFunc)(PortalPwStream *stream,
+                                        gpointer        data);
+
 PortalPw *portal_pw_new  (GError **error);
 void      portal_pw_free (PortalPw *self);
 
@@ -98,6 +109,10 @@ guint64 portal_pw_stream_serial (PortalPwStream *stream);
 void portal_pw_stream_get_size (PortalPwStream *stream,
                                 guint32        *width,
                                 guint32        *height);
+
+void portal_pw_stream_set_ended_func (PortalPwStream          *stream,
+                                      PortalPwStreamEndedFunc  on_ended,
+                                      gpointer                 data);
 
 void portal_pw_stream_free (PortalPwStream *stream);
 

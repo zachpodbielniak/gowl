@@ -103,12 +103,14 @@ for sender in gowl_bytes_source_send gowl_text_source_write; do
 	fi
 done
 
+# The synchronous read is read_bytes_from_source_pipe (the text read
+# and the whole-clipboard snapshot both go through it).
 read_body=$(awk '
-	/^read_text_from_source_pipe\(/ { inside = 1 }
+	/^read_bytes_from_source_pipe\(/ { inside = 1 }
 	inside { print }
 	inside && /^}/ { exit }' "$seat")
 echo "$read_body" | grep -q "g_poll" ||
-	fail "read_text_from_source_pipe has no deadline; a reader can wait on a writer forever"
+	fail "read_bytes_from_source_pipe has no deadline; a reader can wait on a writer forever"
 
 # 4. An async capture must not hold the plugin by raw pointer.
 #

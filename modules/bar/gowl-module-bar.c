@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/random.h>
 
 #include <linux/input-event-codes.h>
 
@@ -51,6 +52,7 @@
 #include "core/gowl-monitor.h"
 #include "core/gowl-seat.h"
 #include "core/gowl-bar.h"
+#include "core/gowl-input-recorder.h"
 #include "config/gowl-config.h"
 
 #include "barkit/gowl-bar-entry.h"
@@ -189,7 +191,9 @@ typedef struct {
 	GowlBarRegion  region;
 	GowlBarSlot    slot;          /* filled by the last layout pass */
 	time_t         last_poll;
-	volatile gint  async_inflight;
+	/* The module, for bar_item_free(): a GDestroyNotify gets nothing
+	   else, and the plugin's deactivate runs under the guard. */
+	GowlModuleBar *module;
 	gulong         changed_id;
 	gulong         panel_changed_id;
 
@@ -389,6 +393,45 @@ struct _GowlModuleBar {
 	PangoLayout      *measure_layout;
 
 	GThreadPool      *worker_pool;
+
+	/*
+	 * What a worker thread asks of the host, handed to the compositor
+	 * thread.  A plugin's poll_async and its queued work run on the
+	 * pool, and the toast stack and the open panel's state belong to
+	 * the compositor thread: a toast pushed from a worker raced the
+	 * render and expiry walking the same array, and a panel refresh
+	 * from a worker freed `dirty_signature' while the tick was
+	 * freeing it too.  Both now land here and bar_drain_inbox() takes
+	 * them on the compositor thread.
+	 */
+	GMutex            inbox_lock;
+	GPtrArray        *inbox_toasts;     /* GowlBarToast*, owned */
+	GPtrArray        *inbox_refresh;    /* GowlBarPlugin*, identity only */
+
+	/* Toast ids by caller key (`bar-toast'), so a notification can be
+	   replaced or closed by the id its sender knows it by.  key ->
+	   GUINT_TO_POINTER(toast id). */
+	GHashTable       *toast_keys;
+
+	/* `private:<random>:' -- the one prefix under which a key in the
+	   reserved `private:' namespace is accepted.  Made fresh per
+	   instance and handed to other modules as object data
+	   (BAR_PRIVATE_KEY_DATA), never put on the socket, so a toast
+	   keyed with it (notifyd's) cannot be replaced or closed by an IPC
+	   client guessing its key.  Owned by the object data. */
+	const gchar      *private_key_prefix;
+
+	/* A faulted plugin is waiting to be taken off the bar.  Set where
+	   the fault is caught; the removal itself waits for the tick, the
+	   one place no caller is holding an item. */
+	gboolean          drop_pending;
+	/* A fault in one plugin unwound through host code running inside
+	   ANOTHER plugin's guarded call (bar_guarded()): whatever the host
+	   was doing there -- opening or closing a panel -- was cut short,
+	   and the tick puts the panel back in a known state. */
+	gboolean          unwound_host;
+
+	gulong            monitor_removed_id;
 
 	gchar            *state_dir;
 	gchar            *plugin_dir;
@@ -707,6 +750,164 @@ bar_have_command(const gchar *name)
  * Worker pool
  * ---------------------------------------------------------------- */
 
+/*
+ * Per-plugin-instance host state, hung on the plugin as qdata.
+ *
+ * It lives on the PLUGIN, not on the BarItem, because a queued work
+ * holds a reference to the plugin and nothing to the item: the item is
+ * freed by every config pass that rebuilds a region, by a slot's TTL,
+ * by an unload.  The in-flight flag used to be a field of the item, so
+ * a slow poll_async (a subprocess, an HTTP request) still running when
+ * the bar was reconfigured cleared four bytes of freed heap when it
+ * finished -- the compositor's heap, which under cmacs is Emacs's.
+ * The work's plugin reference keeps this alive until the worker is
+ * done with it.
+ */
+typedef struct {
+	volatile gint inflight;   /* a poll_async is queued or running */
+	volatile gint faulted;    /* a call into it faulted; never again */
+} BarPluginState;
+
+static GQuark
+bar_plugin_state_quark(void)
+{
+	static GQuark quark = 0;
+
+	if (quark == 0)
+		quark = g_quark_from_static_string("gowl-bar-plugin-state");
+	return quark;
+}
+
+/* The plugin's host state, created on first use.  Created on the
+   compositor thread (bar_item_new() asks first); a worker only ever
+   reads one that already exists. */
+static BarPluginState *
+bar_plugin_state(GowlBarPlugin *plugin)
+{
+	BarPluginState *st;
+
+	st = g_object_get_qdata(G_OBJECT(plugin), bar_plugin_state_quark());
+	if (st == NULL) {
+		st = g_new0(BarPluginState, 1);
+		g_object_set_qdata_full(G_OBJECT(plugin),
+		                        bar_plugin_state_quark(), st, g_free);
+	}
+	return st;
+}
+
+/* Has a call into @plugin faulted?  A faulted plugin is never called
+   again -- not to poll, draw, measure, click, nor even to be told its
+   panel closed or that it is being deactivated: the fault unwound out
+   of the middle of it, and whatever it held (its own mutex, as the
+   shipped plugins all take one) is held for good.  Calling in again is
+   how a recovered fault became a frozen session. */
+static gboolean
+bar_plugin_faulted(GowlBarPlugin *plugin)
+{
+	BarPluginState *st;
+
+	if (plugin == NULL)
+		return TRUE;
+	st = g_object_get_qdata(G_OBJECT(plugin), bar_plugin_state_quark());
+	return st != NULL && g_atomic_int_get(&st->faulted) != 0;
+}
+
+/*
+ * Mark @plugin faulted (any thread), and leak it on purpose.
+ *
+ * The first time a plugin is marked it gets one extra reference that is
+ * never dropped, so its proxy is never finalized.  Finalizing calls the
+ * plugin's vt->destroy, and the shipped destroy functions end in
+ * g_mutex_clear() on the plugin's own lock -- which a fault that
+ * unwound out of the middle of the plugin may have left held, and
+ * GLib's g_mutex_clear() aborts the process on a held mutex.  Dropping
+ * the faulted item at the next tick made that the normal path: a
+ * plugin that faulted while holding its lock took the whole session
+ * with it a few milliseconds later.  A faulted plugin is code that must
+ * not run again, and destroy is code; what it owns is the price.
+ *
+ * Takes the state that already exists rather than creating it, because
+ * a worker may get here: every plugin that reaches a worker or a
+ * guarded call has had its state made on the compositor thread first
+ * (bar_item_new()).
+ */
+static void
+bar_plugin_mark_faulted(GowlBarPlugin *plugin)
+{
+	BarPluginState *st;
+
+	if (plugin == NULL)
+		return;
+	st = g_object_get_qdata(G_OBJECT(plugin), bar_plugin_state_quark());
+	if (st == NULL)
+		return;
+	if (g_atomic_int_compare_and_exchange(&st->faulted, 0, 1))
+		(void)g_object_ref(plugin);	/* deliberate leak, see above */
+}
+
+/*
+ * Which plugin's code is running, innermost last (per thread).
+ *
+ * The fault guard does not nest: a guarded call made inside another one
+ * runs bare under the outer frame, so a fault anywhere inside unwinds
+ * to the OUTERMOST guard.  A click on one plugin that opens a panel
+ * runs the panel-closed notice of another, and every widget's measure
+ * and draw, inside the clicked plugin's guard -- and a fault in any of
+ * them used to mark, quarantine (for good) and drop the clicked plugin,
+ * while the real offender stayed on the bar to fault again.
+ *
+ * So every guarded call pushes its plugin here and pops it when it
+ * returns normally.  A fault longjmps past the inner pops, which leaves
+ * the plugin whose code was running on top: that is the one the
+ * outermost frame blames.  Each frame resets the depth to what it was
+ * at its own start, so the stack is right again after an unwind.
+ */
+#define BAR_GUARD_STACK_MAX (32)
+
+static __thread GowlBarPlugin *bar_guard_stack[BAR_GUARD_STACK_MAX];
+static __thread guint          bar_guard_depth;
+
+/* Run @body for @plugin under the guard, tracking the plugin on the
+   stack above.  On a fault, *@culprit is the plugin whose code was
+   innermost when it happened (never NULL: @plugin when nothing deeper
+   was recorded).  Returns what gowl_bar_guard_call() returned. */
+static gboolean
+bar_guard_run(GowlBarPlugin *plugin, GowlBarGuardFunc body, gpointer ctx,
+              const gchar *what, GowlBarPlugin **culprit)
+{
+	gint signo = 0;
+	guint base;
+	guint top;
+	gboolean ok;
+
+	base = bar_guard_depth;
+	if (base < BAR_GUARD_STACK_MAX)
+		bar_guard_stack[base] = plugin;
+	bar_guard_depth = base + 1;
+
+	ok = gowl_bar_guard_call(body, ctx, &signo, what);
+
+	/* After a fault the inner frames never popped: the deepest entry
+	   still recorded is the code that was running.  Past the fixed
+	   size the deepest recorded one is the best answer there is. */
+	top = bar_guard_depth;
+	if (top > BAR_GUARD_STACK_MAX)
+		top = BAR_GUARD_STACK_MAX;
+	*culprit = (!ok && top > base && bar_guard_stack[top - 1] != NULL)
+		? bar_guard_stack[top - 1] : plugin;
+	bar_guard_depth = base;
+	return ok;
+}
+
+/* TRUE on a worker-pool thread, for the length of one work.  The host
+   entry points a plugin may reach from poll_async read it to decide
+   between acting now and handing the request to the compositor thread
+   (see GowlModuleBar.inbox_lock). */
+static __thread gboolean bar_on_worker;
+
+static void bar_note_panel_refresh(GowlModuleBar *self,
+                                   GowlBarPlugin *plugin);
+
 typedef struct {
 	GowlModuleBar   *module;
 	GowlBarPlugin   *plugin;      /* strong ref: the item may be
@@ -714,7 +915,8 @@ typedef struct {
 	GowlBarWorkFunc  func;
 	gpointer         user_data;
 	GDestroyNotify   destroy;
-	volatile gint   *inflight;    /* cleared when done, may be NULL */
+	volatile gint   *inflight;    /* in the plugin's BarPluginState,
+	                                 cleared when done, may be NULL */
 } BarWork;
 
 /* The guard takes one opaque pointer, so a two-argument callback has
@@ -733,26 +935,48 @@ static void
 bar_work_run(gpointer data, gpointer user_data)
 {
 	BarWork *work = data;
+	gboolean faulted = FALSE;
 
 	(void)user_data;
 
-	if (work->func != NULL && work->plugin != NULL) {
+	if (work->func != NULL && work->plugin != NULL &&
+	    !bar_plugin_faulted(work->plugin)) {
 		/* Under the guard: a third-party plugin's async poll is
 		   still the compositor's process, and a fault here would
 		   end the session just as surely as one in a draw. */
-		gint signo = 0;
+		GowlBarPlugin *culprit = NULL;
+		gboolean ok;
 
-		if (!gowl_bar_guard_call(bar_work_body, work, &signo,
-		                         "a bar plugin's background poll")) {
+		bar_on_worker = TRUE;
+		ok = bar_guard_run(work->plugin, bar_work_body, work,
+		                   "a bar plugin's background poll", &culprit);
+		bar_on_worker = FALSE;
+
+		if (!ok) {
 			g_warning("gowl-bar: plugin '%s' faulted while "
 			          "polling in the background",
-			          gowl_bar_plugin_get_id(work->plugin));
+			          gowl_bar_plugin_get_id(culprit));
+			/* Marked here, quarantined and dropped by the tick on
+			   the compositor thread: the registry and the item
+			   list are not this thread's to touch.  Until then
+			   nothing calls into it, and it is not queued
+			   again. */
+			bar_plugin_mark_faulted(culprit);
+			faulted = TRUE;
 		}
 	}
 
 	if (work->inflight != NULL)
 		g_atomic_int_set(work->inflight, 0);
-	if (work->destroy != NULL && work->user_data != NULL)
+	/* The work's destroy is the plugin's code too, and after a fault
+	   it may be freeing what the unwound call was using, or taking
+	   the lock that call still holds.  Leaked instead, like the
+	   plugin itself (bar_plugin_mark_faulted()) -- also when the
+	   plugin faulted elsewhere before this work got to run. */
+	if (!faulted && work->plugin != NULL &&
+	    bar_plugin_faulted(work->plugin))
+		faulted = TRUE;
+	if (!faulted && work->destroy != NULL && work->user_data != NULL)
 		work->destroy(work->user_data);
 	g_clear_object(&work->plugin);
 	g_free(work);
@@ -821,6 +1045,324 @@ bar_measure_layout(GowlModuleBar *self)
 }
 
 /* ----------------------------------------------------------------
+ * Guarded plugin entry points
+ * ---------------------------------------------------------------- */
+
+/*
+ * Every call the bar makes into plugin code goes through one of these.
+ *
+ * docs/bar.org promised that every call into a plugin runs under the
+ * signal guard, and only poll, work, click and the panel calls did.
+ * Measure and draw -- run once per output per repaint, the MOST
+ * frequently executed plugin code there is -- and signature, configure,
+ * activate, deactivate, interval, scroll and the panel open/close
+ * notices ran bare, so a NULL label in somebody's draw ended the
+ * session.  tests/test-bar-guard.sh now refuses a call into a plugin
+ * from anywhere but a bar_*_body function.
+ */
+
+static void bar_plugin_fault(GowlModuleBar *self, GowlBarPlugin *plugin,
+                             const gchar *reason);
+
+/* Run @body for @plugin under the guard.  A plugin that has already
+   faulted is not run at all.  Returns FALSE when it was not run or it
+   faulted (and then it has been marked, quarantined and scheduled to
+   be dropped). */
+static gboolean
+bar_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+            GowlBarGuardFunc body, gpointer ctx, const gchar *reason)
+{
+	GowlBarPlugin *culprit = NULL;
+
+	if (bar_plugin_faulted(plugin))
+		return FALSE;
+	if (bar_guard_run(plugin, body, ctx, gowl_bar_plugin_get_id(plugin),
+	                  &culprit))
+		return TRUE;
+
+	if (culprit == plugin) {
+		bar_plugin_fault(self, plugin, reason);
+		return FALSE;
+	}
+
+	/* The fault was in another plugin's code, called by the host from
+	   inside this one's call (a panel opened from a click redraws
+	   every widget).  That plugin is the one to blame.  This one's
+	   call did not finish, but it was in host code, not its own, when
+	   the unwind went past: a plugin holds no lock of its own across a
+	   host call (the host may call straight back into it), so it is
+	   left alone.  The host state the unwind cut short -- a panel half
+	   opened or half closed -- is reset at the next tick. */
+	g_warning("gowl-bar: plugin '%s' faulted inside a call to '%s'; "
+	          "'%s' is not blamed",
+	          gowl_bar_plugin_get_id(culprit),
+	          gowl_bar_plugin_get_id(plugin),
+	          gowl_bar_plugin_get_id(plugin));
+	bar_plugin_fault(self, culprit,
+	                 "it faulted inside another plugin's call");
+	if (self != NULL)
+		self->unwound_host = TRUE;
+	return FALSE;
+}
+
+typedef struct {
+	GowlBarPlugin      *plugin;
+	PangoLayout        *layout;
+	const GowlBarTheme *theme;
+	gint                height;
+	gint                result;
+} MeasureCtx;
+
+static void
+bar_measure_body(gpointer data)
+{
+	MeasureCtx *ctx = data;
+
+	ctx->result = gowl_bar_plugin_measure(ctx->plugin, ctx->layout,
+	                                      ctx->theme, ctx->height);
+}
+
+static gint
+bar_plugin_measure_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+                           PangoLayout *layout, const GowlBarTheme *theme,
+                           gint height)
+{
+	MeasureCtx ctx;
+
+	ctx.plugin = plugin;
+	ctx.layout = layout;
+	ctx.theme  = theme;
+	ctx.height = height;
+	ctx.result = 0;
+	if (!bar_guarded(self, plugin, bar_measure_body, &ctx,
+	                 "it faulted while measuring itself"))
+		return 0;
+	return ctx.result;
+}
+
+typedef struct {
+	GowlBarPlugin      *plugin;
+	cairo_t            *cr;
+	PangoLayout        *layout;
+	const GowlBarTheme *theme;
+	gint                x, y, width, height;
+	gboolean            hovered, panel_open;
+} DrawCtx;
+
+static void
+bar_draw_body(gpointer data)
+{
+	DrawCtx *ctx = data;
+
+	gowl_bar_plugin_draw(ctx->plugin, ctx->cr, ctx->layout, ctx->theme,
+	                     ctx->x, ctx->y, ctx->width, ctx->height,
+	                     ctx->hovered, ctx->panel_open);
+}
+
+/* The cairo state is saved around the draw, so a fault that unwinds out
+   of the middle of it leaves the next widget a sane context (one save
+   level the plugin pushed and never popped is the worst left over, and
+   the context dies with this render). */
+static void
+bar_plugin_draw_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+                        cairo_t *cr, PangoLayout *layout,
+                        const GowlBarTheme *theme, gint x, gint y,
+                        gint width, gint height, gboolean hovered,
+                        gboolean panel_open)
+{
+	DrawCtx ctx;
+
+	ctx.plugin     = plugin;
+	ctx.cr         = cr;
+	ctx.layout     = layout;
+	ctx.theme      = theme;
+	ctx.x          = x;
+	ctx.y          = y;
+	ctx.width      = width;
+	ctx.height     = height;
+	ctx.hovered    = hovered;
+	ctx.panel_open = panel_open;
+
+	cairo_save(cr);
+	bar_guarded(self, plugin, bar_draw_body, &ctx,
+	            "it faulted while drawing");
+	cairo_restore(cr);
+}
+
+typedef struct {
+	GowlBarPlugin *plugin;
+	GString       *out;
+} SignatureCtx;
+
+static void
+bar_signature_body(gpointer data)
+{
+	SignatureCtx *ctx = data;
+
+	gowl_bar_plugin_signature(ctx->plugin, ctx->out);
+}
+
+static void
+bar_plugin_signature_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+                             GString *out)
+{
+	SignatureCtx ctx;
+
+	ctx.plugin = plugin;
+	ctx.out    = out;
+	if (!bar_guarded(self, plugin, bar_signature_body, &ctx,
+	                 "it faulted while describing itself"))
+		g_string_append(out, "faulted;");
+}
+
+typedef struct {
+	GowlBarPlugin *plugin;
+	GHashTable    *settings;
+} ConfigureCtx;
+
+static void
+bar_configure_body(gpointer data)
+{
+	ConfigureCtx *ctx = data;
+
+	gowl_bar_plugin_configure(ctx->plugin, ctx->settings);
+}
+
+static void
+bar_plugin_configure_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+                             GHashTable *settings)
+{
+	ConfigureCtx ctx;
+
+	ctx.plugin   = plugin;
+	ctx.settings = settings;
+	bar_guarded(self, plugin, bar_configure_body, &ctx,
+	            "it faulted while being configured");
+}
+
+typedef struct {
+	GowlBarPlugin *plugin;
+	GError       **error;
+	gboolean       result;
+} ActivateCtx;
+
+static void
+bar_activate_body(gpointer data)
+{
+	ActivateCtx *ctx = data;
+
+	ctx->result = gowl_bar_plugin_activate(ctx->plugin, ctx->error);
+}
+
+static gboolean
+bar_plugin_activate_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+                            GError **error)
+{
+	ActivateCtx ctx;
+
+	ctx.plugin = plugin;
+	ctx.error  = error;
+	ctx.result = FALSE;
+	if (!bar_guarded(self, plugin, bar_activate_body, &ctx,
+	                 "it faulted while starting")) {
+		if (error != NULL && *error == NULL)
+			g_set_error_literal(error, G_IO_ERROR,
+			                    G_IO_ERROR_FAILED,
+			                    "it faulted while starting");
+		return FALSE;
+	}
+	return ctx.result;
+}
+
+static void
+bar_deactivate_body(gpointer data)
+{
+	gowl_bar_plugin_deactivate(GOWL_BAR_PLUGIN(data));
+}
+
+static void
+bar_plugin_deactivate_guarded(GowlModuleBar *self, GowlBarPlugin *plugin)
+{
+	bar_guarded(self, plugin, bar_deactivate_body, plugin,
+	            "it faulted while stopping");
+}
+
+typedef struct {
+	GowlBarPlugin *plugin;
+	gint           result;
+} IntervalCtx;
+
+static void
+bar_interval_body(gpointer data)
+{
+	IntervalCtx *ctx = data;
+
+	ctx->result = gowl_bar_plugin_get_interval(ctx->plugin);
+}
+
+/* A faulted plugin answers 0, which is "no preference": it is about to
+   be dropped and must not drag the tick down to its interval. */
+static gint
+bar_plugin_interval_guarded(GowlModuleBar *self, GowlBarPlugin *plugin)
+{
+	IntervalCtx ctx;
+
+	ctx.plugin = plugin;
+	ctx.result = 0;
+	if (!bar_guarded(self, plugin, bar_interval_body, &ctx,
+	                 "it faulted reporting its interval"))
+		return 0;
+	return ctx.result;
+}
+
+typedef struct {
+	GowlBarPlugin *plugin;
+	gdouble        delta;
+	gint           discrete;
+	guint          modifiers;
+	gboolean       consumed;
+} ScrollCtx;
+
+static void
+bar_scroll_body(gpointer data)
+{
+	ScrollCtx *ctx = data;
+
+	ctx->consumed = gowl_bar_plugin_on_scroll(ctx->plugin, ctx->delta,
+	                                          ctx->discrete,
+	                                          ctx->modifiers);
+}
+
+static gboolean
+bar_plugin_scroll_guarded(GowlModuleBar *self, GowlBarPlugin *plugin,
+                          gdouble delta, gint discrete, guint modifiers)
+{
+	ScrollCtx ctx;
+
+	ctx.plugin    = plugin;
+	ctx.delta     = delta;
+	ctx.discrete  = discrete;
+	ctx.modifiers = modifiers;
+	ctx.consumed  = FALSE;
+	if (!bar_guarded(self, plugin, bar_scroll_body, &ctx,
+	                 "it faulted handling a scroll"))
+		return TRUE;   /* eaten: it must not reach the window behind */
+	return ctx.consumed;
+}
+
+static void
+bar_panel_opened_body(gpointer data)
+{
+	gowl_bar_plugin_panel_opened(GOWL_BAR_PLUGIN(data));
+}
+
+static void
+bar_panel_closed_body(gpointer data)
+{
+	gowl_bar_plugin_panel_closed(GOWL_BAR_PLUGIN(data));
+}
+
+/* ----------------------------------------------------------------
  * Items
  * ---------------------------------------------------------------- */
 
@@ -838,6 +1380,11 @@ bar_item_new(GowlModuleBar *self, GowlBarPlugin *plugin, const gchar *spec,
 	item->plugin = plugin;
 	item->spec   = g_strdup(spec);
 	item->region = region;
+	item->module = self;
+
+	/* Made here, on the compositor thread, before any work for this
+	   plugin can be queued: a worker only ever reads it. */
+	(void)bar_plugin_state(plugin);
 
 	item->changed_id = g_signal_connect(plugin, "changed",
 		G_CALLBACK(bar_on_plugin_changed), self);
@@ -869,7 +1416,10 @@ bar_item_free(gpointer data)
 		if (item->panel_changed_id != 0)
 			g_signal_handler_disconnect(item->plugin,
 			                            item->panel_changed_id);
-		gowl_bar_plugin_deactivate(item->plugin);
+		/* Guarded, and skipped for a plugin that faulted: stopping
+		   it would mean calling into code that may be holding its
+		   own lock from the call that faulted. */
+		bar_plugin_deactivate_guarded(item->module, item->plugin);
 		gowl_bar_plugin_set_host(item->plugin, NULL);
 		g_object_unref(item->plugin);
 	}
@@ -908,9 +1458,9 @@ bar_layout_slot(GowlModuleBar *self, GowlBarInstance *bar, gint width)
 	for (i = 0; i < n; i++) {
 		BarItem *item = g_ptr_array_index(bar->items, i);
 
-		widths[i]  = gowl_bar_plugin_measure(item->plugin, layout,
-		                                     bar->theme,
-		                                     bar->bar_height);
+		widths[i]  = bar_plugin_measure_guarded(self, item->plugin,
+		                                        layout, bar->theme,
+		                                        bar->bar_height);
 		if (widths[i] < 0)
 			widths[i] = 0;
 		regions[i] = item->region;
@@ -959,9 +1509,10 @@ bar_render_slot(GowlModuleBar *self, GowlBarInstance *bar, gint width,
 		hovered    = FALSE;
 		panel_open = (self->panel.item == item);
 
-		gowl_bar_plugin_draw(item->plugin, cr, layout, bar->theme,
-		                     item->slot.x, 0, item->slot.width,
-		                     height, hovered, panel_open);
+		bar_plugin_draw_guarded(self, item->plugin, cr, layout,
+		                        bar->theme, item->slot.x, 0,
+		                        item->slot.width, height, hovered,
+		                        panel_open);
 	}
 
 	g_object_unref(layout);
@@ -989,7 +1540,7 @@ bar_slot_signature(GowlModuleBar *self, GowlBarInstance *bar, gint width,
 		BarItem *item = g_ptr_array_index(bar->items, i);
 
 		g_string_append_printf(s, "r%d:", (gint)item->region);
-		gowl_bar_plugin_signature(item->plugin, s);
+		bar_plugin_signature_guarded(self, item->plugin, s);
 		if (self->panel.item == item)
 			g_string_append(s, "*open*;");
 	}
@@ -1250,31 +1801,33 @@ bar_poll_items(GowlModuleBar *self)
 
 		for (i = 0; i < bar->items->len; i++) {
 			BarItem *item = g_ptr_array_index(bar->items, i);
+			BarPluginState *st;
 			gint interval;
-			gint signo = 0;
 
-			interval = gowl_bar_plugin_get_interval(item->plugin);
+			/* Faulted, waiting for the tick to drop it: not
+			   polled, and above all not queued again. */
+			if (bar_plugin_faulted(item->plugin))
+				continue;
+
+			interval = bar_plugin_interval_guarded(self,
+			                                       item->plugin);
 			if (interval > 0 &&
 			    now - item->last_poll < interval)
 				continue;
 			item->last_poll = now;
 
-			if (!gowl_bar_guard_call(bar_poll_body, item->plugin,
-				    &signo,
-				    gowl_bar_plugin_get_id(item->plugin))) {
-				gowl_bar_registry_quarantine(self->registry,
-					gowl_bar_plugin_get_setting(
-						item->plugin, "name"),
-					"it faulted while polling");
+			if (!bar_guarded(self, item->plugin, bar_poll_body,
+			                 item->plugin,
+			                 "it faulted while polling"))
 				continue;
-			}
 
+			st = bar_plugin_state(item->plugin);
 			if (gowl_bar_plugin_wants_async(item->plugin) &&
 			    g_atomic_int_compare_and_exchange(
-				    &item->async_inflight, 0, 1)) {
+				    &st->inflight, 0, 1)) {
 				bar_queue_work(self, item->plugin,
 				               bar_poll_async_trampoline, NULL,
-				               NULL, &item->async_inflight);
+				               NULL, &st->inflight);
 			}
 		}
 	}
@@ -1283,6 +1836,43 @@ bar_poll_items(GowlModuleBar *self)
 /* ----------------------------------------------------------------
  * Redraw
  * ---------------------------------------------------------------- */
+
+/*
+ * Drop every surface whose output is not on @monitors any more.  The
+ * monitor-removed handler is the first line; this is the second, for an
+ * output that went while the bar was not listening (or one the handler
+ * could not name), so a gone screen's bar can never stay in the scene.
+ */
+static void
+bar_sweep_gone_surfaces(GowlModuleBar *self, GList *monitors)
+{
+	gint bi;
+
+	for (bi = 0; bi < GOWL_BAR_POSITION_COUNT; bi++) {
+		GowlBarInstance *bar = &self->bars[bi];
+		GHashTableIter iter;
+		gpointer key;
+
+		if (bar->surfaces == NULL)
+			continue;
+		g_hash_table_iter_init(&iter, bar->surfaces);
+		while (g_hash_table_iter_next(&iter, &key, NULL)) {
+			GList *l;
+			gboolean live = FALSE;
+
+			for (l = monitors; l != NULL; l = l->next) {
+				if (g_strcmp0(gowl_monitor_get_name(
+					    GOWL_MONITOR(l->data)),
+				              (const gchar *)key) == 0) {
+					live = TRUE;
+					break;
+				}
+			}
+			if (!live)
+				g_hash_table_iter_remove(&iter);
+		}
+	}
+}
 
 static void
 bar_redraw_all(GowlModuleBar *self)
@@ -1376,6 +1966,7 @@ bar_redraw_all(GowlModuleBar *self)
 		bar_items_serve(bar, NULL);
 	}
 
+	bar_sweep_gone_surfaces(self, monitors);
 	self->in_render = FALSE;
 }
 
@@ -1614,9 +2205,34 @@ bar_paste_cancel(GowlModuleBar *self)
 	g_free(paste);
 }
 
+/*
+ * While a panel is open the bar takes the keyboard before any client:
+ * its text fields (a network share's password, say) have no app-id or
+ * title for the input recorder's deny list, so the recorder judged the
+ * window underneath and recorded what was typed.  The panel holds the
+ * recorder private for as long as it is open.
+ */
+static void
+bar_panel_hold_recorder(GowlModuleBar *self, gboolean hold)
+{
+	GowlInputRecorder *rec;
+
+	if (self->compositor == NULL)
+		return;
+	rec = gowl_compositor_get_input_recorder(
+		GOWL_COMPOSITOR(self->compositor));
+	if (rec == NULL)
+		return;
+	if (hold)
+		gowl_input_recorder_hold_private(rec, self);
+	else
+		gowl_input_recorder_release_private(rec, self);
+}
+
 static void
 bar_panel_clear_state(GowlModuleBar *self)
 {
+	bar_panel_hold_recorder(self, FALSE);
 	bar_paste_cancel(self);
 	if (self->panel.entries != NULL)
 		g_hash_table_remove_all(self->panel.entries);
@@ -1655,8 +2271,11 @@ bar_panel_close(GowlModuleBar *self)
 	monitor = self->panel.monitor;
 	bar_panel_clear_state(self);
 
+	/* Not for a plugin that faulted: telling it means calling into
+	   code that may still hold its own lock from the fault. */
 	previous = bar_plugin_serve(item->plugin, monitor);
-	gowl_bar_plugin_panel_closed(item->plugin);
+	bar_guarded(self, item->plugin, bar_panel_closed_body, item->plugin,
+	            "it faulted as its panel closed");
 	gowl_bar_plugin_set_monitor(item->plugin, previous);
 
 	bar_redraw_all(self);
@@ -1689,26 +2308,17 @@ bar_build_panel_guarded(GowlModuleBar *self, BarItem *item, gpointer monitor)
 	BuildCtx ctx;
 	gpointer previous;
 	gboolean ok;
-	gint signo = 0;
 
 	ctx.plugin = item->plugin;
 	ctx.result = NULL;
 
 	previous = bar_plugin_serve(item->plugin, monitor);
-	ok = gowl_bar_guard_call(bar_build_panel_body, &ctx, &signo,
-	                         gowl_bar_plugin_get_id(item->plugin));
+	ok = bar_guarded(self, item->plugin, bar_build_panel_body, &ctx,
+	                 "it faulted while building its panel");
 	gowl_bar_plugin_set_monitor(item->plugin, previous);
 
-	if (!ok) {
-		const gchar *name;
-
-		name = gowl_bar_plugin_get_setting(item->plugin, "name");
-		gowl_bar_registry_quarantine(self->registry,
-			(name != NULL) ? name
-			               : gowl_bar_plugin_get_id(item->plugin),
-			"it faulted while building its panel");
+	if (!ok)
 		return NULL;
-	}
 	return ctx.result;
 }
 
@@ -1858,7 +2468,6 @@ bar_panel_deliver_text(GowlModuleBar *self, const gchar *entry_id,
 	g_autofree gchar *owned_text = NULL;
 	gpointer previous;
 	gboolean ok;
-	gint signo = 0;
 
 	item = self->panel.item;
 	if (item == NULL || entry_id == NULL || self->panel.entries == NULL)
@@ -1877,18 +2486,11 @@ bar_panel_deliver_text(GowlModuleBar *self, const gchar *entry_id,
 	ctx.submitted = submitted;
 
 	previous = bar_plugin_serve(item->plugin, self->panel.monitor);
-	ok = gowl_bar_guard_call(bar_panel_text_body, &ctx, &signo,
-	                         gowl_bar_plugin_get_id(item->plugin));
+	ok = bar_guarded(self, item->plugin, bar_panel_text_body, &ctx,
+	                 "it faulted handling panel text");
 	gowl_bar_plugin_set_monitor(item->plugin, previous);
 
 	if (!ok) {
-		const gchar *name;
-
-		name = gowl_bar_plugin_get_setting(item->plugin, "name");
-		gowl_bar_registry_quarantine(self->registry,
-			(name != NULL) ? name
-			               : gowl_bar_plugin_get_id(item->plugin),
-			"it faulted handling panel text");
 		bar_panel_close(self);
 		return;
 	}
@@ -2102,7 +2704,7 @@ bar_panel_canvas_draw(gpointer user_data, gint item_index,
 	GowlModuleBar *self = GOWL_MODULE_BAR(user_data);
 	CanvasCtx ctx;
 	gpointer previous;
-	gint signo = 0;
+	GowlBarPlugin *culprit;
 
 	(void)item_index;
 
@@ -2117,13 +2719,19 @@ bar_panel_canvas_draw(gpointer user_data, gint item_index,
 	ctx.height  = height;
 
 	previous = bar_plugin_serve(ctx.plugin, self->panel.monitor);
-	if (!gowl_bar_guard_call(bar_panel_canvas_body, &ctx, &signo,
-	                         gowl_bar_plugin_get_id(ctx.plugin))) {
+	culprit = ctx.plugin;
+	if (bar_plugin_faulted(ctx.plugin) ||
+	    !bar_guard_run(ctx.plugin, bar_panel_canvas_body, &ctx,
+	                   gowl_bar_plugin_get_id(ctx.plugin), &culprit)) {
 		const gchar *name;
 
-		name = gowl_bar_plugin_get_setting(ctx.plugin, "name");
+		/* Marked now, so no other canvas of this render calls in
+		   again; quarantined and closed once the render is done. */
+		(void)bar_plugin_state(culprit);
+		bar_plugin_mark_faulted(culprit);
+		name = gowl_bar_plugin_get_setting(culprit, "name");
 		self->panel.canvas_fault = g_strdup((name != NULL) ? name
-			: gowl_bar_plugin_get_id(ctx.plugin));
+			: gowl_bar_plugin_get_id(culprit));
 	}
 	gowl_bar_plugin_set_monitor(ctx.plugin, previous);
 }
@@ -2151,6 +2759,7 @@ bar_panel_open(GowlModuleBar *self, GowlBarInstance *bar, BarItem *item,
 	if (panel == NULL)
 		return;
 
+	bar_panel_hold_recorder(self, TRUE);
 	self->panel.bar         = bar;
 	self->panel.item        = item;
 	self->panel.panel       = panel;
@@ -2171,7 +2780,8 @@ bar_panel_open(GowlModuleBar *self, GowlBarInstance *bar, BarItem *item,
 		gpointer previous;
 
 		previous = bar_plugin_serve(item->plugin, monitor);
-		gowl_bar_plugin_panel_opened(item->plugin);
+		bar_guarded(self, item->plugin, bar_panel_opened_body,
+		            item->plugin, "it faulted as its panel opened");
 		gowl_bar_plugin_set_monitor(item->plugin, previous);
 	}
 	bar_panel_sync_entries(self);
@@ -2444,11 +3054,17 @@ bar_panel_render(GowlModuleBar *self)
 	/* A canvas that faulted during that render: now that the render
 	   is over it is safe to take the panel away. */
 	if (self->panel.canvas_fault != NULL) {
-		g_autofree gchar *name = g_steal_pointer(
-			&self->panel.canvas_fault);
-
-		gowl_bar_registry_quarantine(self->registry, name,
-			"it faulted drawing a panel canvas");
+		g_clear_pointer(&self->panel.canvas_fault, g_free);
+		/* The panel's plugin only when it is the one that was
+		   marked; a canvas that called into another plugin's code
+		   which faulted has had that one marked instead, and the
+		   tick quarantines and drops it. */
+		if (self->panel.item != NULL &&
+		    bar_plugin_faulted(self->panel.item->plugin))
+			bar_plugin_fault(self, self->panel.item->plugin,
+			                 "it faulted drawing a panel canvas");
+		else
+			self->drop_pending = TRUE;
 		bar_panel_close(self);
 	}
 }
@@ -2526,7 +3142,6 @@ bar_guard_call_key(GowlModuleBar *self, GowlBarPlugin *plugin, guint keysym,
 	KeyCtx   ctx;
 	gpointer previous;
 	gboolean ok;
-	gint     signo = 0;
 
 	ctx.plugin    = plugin;
 	ctx.keysym    = keysym;
@@ -2535,18 +3150,11 @@ bar_guard_call_key(GowlModuleBar *self, GowlBarPlugin *plugin, guint keysym,
 	ctx.claimed   = FALSE;
 
 	previous = bar_plugin_serve(plugin, self->panel.monitor);
-	ok = gowl_bar_guard_call(bar_panel_key_body, &ctx, &signo,
-	                         gowl_bar_plugin_get_id(plugin));
+	ok = bar_guarded(self, plugin, bar_panel_key_body, &ctx,
+	                 "faulted handling a panel key");
 	gowl_bar_plugin_set_monitor(plugin, previous);
 
 	if (!ok) {
-		const gchar *name;
-
-		name = gowl_bar_plugin_get_setting(plugin, "name");
-		gowl_bar_registry_quarantine(self->registry,
-			name != NULL ? name
-			             : gowl_bar_plugin_get_id(plugin),
-			"faulted handling a panel key");
 		bar_panel_close(self);
 		return FALSE;
 	}
@@ -2597,7 +3205,6 @@ bar_panel_deliver(GowlModuleBar *self, const gchar *item_id, gint index,
 	g_autofree gchar *owned_id = NULL;
 	gpointer  previous;
 	gboolean  ok;
-	gint signo = 0;
 	BarItem *item;
 
 	item = self->panel.item;
@@ -2618,18 +3225,11 @@ bar_panel_deliver(GowlModuleBar *self, const gchar *item_id, gint index,
 	ctx.button  = button;
 
 	previous = bar_plugin_serve(item->plugin, self->panel.monitor);
-	ok = gowl_bar_guard_call(bar_panel_action_body, &ctx, &signo,
-	                         gowl_bar_plugin_get_id(item->plugin));
+	ok = bar_guarded(self, item->plugin, bar_panel_action_body, &ctx,
+	                 "it faulted handling a panel action");
 	gowl_bar_plugin_set_monitor(item->plugin, previous);
 
 	if (!ok) {
-		const gchar *name;
-
-		name = gowl_bar_plugin_get_setting(item->plugin, "name");
-		gowl_bar_registry_quarantine(self->registry,
-			(name != NULL) ? name
-			               : gowl_bar_plugin_get_id(item->plugin),
-			"it faulted handling a panel action");
 		bar_panel_close(self);
 		return;
 	}
@@ -2649,7 +3249,6 @@ bar_widget_deliver_action(GowlModuleBar *self, BarItem *item,
 {
 	ActionCtx ctx;
 	g_autofree gchar *owned_id = NULL;
-	gint signo = 0;
 
 	owned_id = g_strdup(item_id);
 	ctx.plugin  = item->plugin;
@@ -2658,15 +3257,8 @@ bar_widget_deliver_action(GowlModuleBar *self, BarItem *item,
 	ctx.value   = value;
 	ctx.button  = 0;
 
-	if (!gowl_bar_guard_call(bar_panel_action_body, &ctx, &signo,
-	                         gowl_bar_plugin_get_id(item->plugin))) {
-		const gchar *name;
-
-		name = gowl_bar_plugin_get_setting(item->plugin, "name");
-		gowl_bar_registry_quarantine(self->registry,
-			(name != NULL) ? name
-			               : gowl_bar_plugin_get_id(item->plugin),
-			"it faulted handling a widget action");
+	if (!bar_guarded(self, item->plugin, bar_panel_action_body, &ctx,
+	                 "it faulted handling a widget action")) {
 		if (self->panel.item == item)
 			bar_panel_close(self);
 		return FALSE;
@@ -3100,13 +3692,9 @@ host_request_redraw(GowlBarHost *host)
 static void
 host_request_panel_refresh(GowlBarHost *host, GowlBarPlugin *plugin)
 {
-	GowlModuleBar *self = GOWL_MODULE_BAR(host);
-
-	if (self->panel.item == NULL || self->panel.item->plugin != plugin)
-		return;
-	g_atomic_int_set(&self->redraw_pending, 1);
-	g_free(self->panel.dirty_signature);
-	self->panel.dirty_signature = g_strdup("refresh");
+	/* Shipped plugins call this from poll_async and queued work, on a
+	   worker thread; the panel state is the compositor thread's. */
+	bar_note_panel_refresh(GOWL_MODULE_BAR(host), plugin);
 }
 
 static BarItem *
@@ -3236,21 +3824,18 @@ bar_notify_matches(GowlModuleBar *self, const GowlBarToast *toast,
 	return FALSE;
 }
 
-static void
-host_notify(GowlBarHost *host, GowlBarToast *toast)
+/* Do the notification filters drop @toast?  Compositor thread. */
+static gboolean
+bar_notify_filtered(GowlModuleBar *self, const GowlBarToast *toast)
 {
-	GowlModuleBar *self = GOWL_MODULE_BAR(host);
-
 	/*
 	 * Discard outright: a notification nobody ever wants to see should
 	 * not be shown and should not be kept.  Checked before DND,
 	 * because a discarded notification is discarded in both modes.
 	 */
 	if (bar_notify_matches(self, toast, self->notify_discard,
-	                       "notify-discard")) {
-		gowl_bar_toast_free(toast);
-		return;
-	}
+	                       "notify-discard"))
+		return TRUE;
 
 	/*
 	 * Do not disturb suppresses the interruption, and the allow list
@@ -3259,13 +3844,47 @@ host_notify(GowlBarHost *host, GowlBarToast *toast)
 	 */
 	if (self->notify_dnd
 	    && !bar_notify_matches(self, toast, self->notify_dnd_allow,
-	                           "notify-dnd-allow")) {
+	                           "notify-dnd-allow"))
+		return TRUE;
+	return FALSE;
+}
+
+/* Filter and push one toast (transfer full).  Compositor thread.
+   Returns the toast's id, or 0 when a filter dropped it. */
+static guint
+bar_notify_push_id(GowlModuleBar *self, GowlBarToast *toast)
+{
+	if (bar_notify_filtered(self, toast)) {
 		gowl_bar_toast_free(toast);
+		return 0;
+	}
+	g_atomic_int_set(&self->redraw_pending, 1);
+	return gowl_bar_toast_stack_push(self->toasts, toast);
+}
+
+static void
+bar_notify_push(GowlModuleBar *self, GowlBarToast *toast)
+{
+	(void)bar_notify_push_id(self, toast);
+}
+
+static void
+host_notify(GowlBarHost *host, GowlBarToast *toast)
+{
+	GowlModuleBar *self = GOWL_MODULE_BAR(host);
+
+	/* From a worker the toast waits in the inbox: the stack is walked
+	   by the render and the expiry on the compositor thread, and a
+	   push from here raced both (an eviction freeing a toast the
+	   render was drawing). */
+	if (bar_on_worker) {
+		g_mutex_lock(&self->inbox_lock);
+		g_ptr_array_add(self->inbox_toasts, toast);
+		g_mutex_unlock(&self->inbox_lock);
+		g_atomic_int_set(&self->redraw_pending, 1);
 		return;
 	}
-
-	gowl_bar_toast_stack_push(self->toasts, toast);
-	g_atomic_int_set(&self->redraw_pending, 1);
+	bar_notify_push(self, toast);
 }
 
 static void
@@ -3366,13 +3985,9 @@ bar_on_plugin_changed(GowlBarPlugin *plugin, gpointer user_data)
 static void
 bar_on_plugin_panel_changed(GowlBarPlugin *plugin, gpointer user_data)
 {
-	GowlModuleBar *self = GOWL_MODULE_BAR(user_data);
-
-	if (self->panel.item != NULL && self->panel.item->plugin == plugin) {
-		g_atomic_int_set(&self->redraw_pending, 1);
-		g_free(self->panel.dirty_signature);
-		self->panel.dirty_signature = g_strdup("refresh");
-	}
+	/* Emitted by gowl_bar_plugin_refresh_panel() on whatever thread
+	   called it, worker included. */
+	bar_note_panel_refresh(GOWL_MODULE_BAR(user_data), plugin);
 }
 
 static void
@@ -3384,23 +3999,25 @@ bar_on_toasts_changed(GowlBarToastStack *stack, gpointer user_data)
 	g_atomic_int_set(&self->redraw_pending, 1);
 }
 
-/* A plugin leaving the registry takes every instance of it with it:
-   the vtable those instances call through belongs to the entry being
-   dropped. */
-static void
-bar_on_plugin_unloaded(GowlBarRegistry *registry, const gchar *name,
-                       gpointer user_data)
+/*
+ * Take every item whose registry name is in @names off the bars.
+ * Returns TRUE when anything went.
+ *
+ * Only from a point where no caller holds a BarItem: the tick, or a
+ * registry signal (which the registry raises from its own calls, never
+ * from inside an item walk).
+ */
+static gboolean
+bar_remove_items_named(GowlModuleBar *self, GHashTable *names)
 {
-	GowlModuleBar *self = GOWL_MODULE_BAR(user_data);
 	gint bi;
 	guint i;
 	gboolean removed;
 
-	(void)registry;
-
 	removed = FALSE;
 	for (bi = 0; bi < GOWL_BAR_POSITION_COUNT; bi++) {
 		GowlBarInstance *bar = &self->bars[bi];
+		gboolean here = FALSE;
 
 		i = 0;
 		while (i < bar->items->len) {
@@ -3409,7 +4026,8 @@ bar_on_plugin_unloaded(GowlBarRegistry *registry, const gchar *name,
 
 			item_name = gowl_bar_plugin_get_setting(item->plugin,
 			                                        "name");
-			if (g_strcmp0(item_name, name) != 0) {
+			if (item_name == NULL ||
+			    !g_hash_table_contains(names, item_name)) {
 				i++;
 				continue;
 			}
@@ -3423,11 +4041,197 @@ bar_on_plugin_unloaded(GowlBarRegistry *registry, const gchar *name,
 
 			g_ptr_array_remove_index(bar->items, i);
 			removed = TRUE;
+			here = TRUE;
 		}
+
+		/* The tip names its widget by index, and the indices just
+		   moved. */
+		if (here && self->tip.bar_index == bi)
+			bar_tip_hide(self);
+		if (here)
+			bar->laid_out_for = NULL;
 	}
 
 	if (removed)
 		g_atomic_int_set(&self->redraw_pending, 1);
+	return removed;
+}
+
+/* A plugin leaving the registry takes every instance of it with it:
+   the vtable those instances call through belongs to the entry being
+   dropped. */
+static void
+bar_on_plugin_unloaded(GowlBarRegistry *registry, const gchar *name,
+                       gpointer user_data)
+{
+	GowlModuleBar *self = GOWL_MODULE_BAR(user_data);
+	g_autoptr(GHashTable) names = NULL;
+
+	(void)registry;
+
+	if (name == NULL)
+		return;
+	names = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_add(names, (gpointer)name);
+	bar_remove_items_named(self, names);
+}
+
+/* The name a plugin is quarantined under. */
+static const gchar *
+bar_plugin_quarantine_name(GowlBarPlugin *plugin)
+{
+	const gchar *name;
+
+	name = gowl_bar_plugin_get_setting(plugin, "name");
+	return (name != NULL) ? name : gowl_bar_plugin_get_id(plugin);
+}
+
+/*
+ * A call into @plugin faulted (compositor thread).
+ *
+ * Marked, so nothing calls into it again; quarantined, so a reload does
+ * not bring it back; and scheduled to be dropped -- every instance of
+ * that plugin goes from the bar at the next tick.  docs/bar.org said
+ * the bar "quarantines the plugin, drops it" and it only quarantined:
+ * the item stayed, and was polled, measured, drawn and clicked again,
+ * each fault another journal rewrite and another toast -- and a fault
+ * that unwound out of a plugin holding its own mutex left the next
+ * call to that plugin blocked on it forever, on the thread that runs
+ * the desktop.
+ *
+ * The drop is deferred because every caller is in the middle of
+ * something that holds the item; the tick holds none.
+ */
+static void
+bar_plugin_fault(GowlModuleBar *self, GowlBarPlugin *plugin,
+                 const gchar *reason)
+{
+	const gchar *name;
+
+	if (plugin == NULL)
+		return;
+	(void)bar_plugin_state(plugin);	/* made here if it never was */
+	bar_plugin_mark_faulted(plugin);
+	if (self == NULL)
+		return;
+
+	name = bar_plugin_quarantine_name(plugin);
+	if (name != NULL &&
+	    !gowl_bar_registry_is_quarantined(self->registry, name))
+		gowl_bar_registry_quarantine(self->registry, name, reason);
+
+	self->drop_pending = TRUE;
+	if (self->tick_timer != NULL)
+		wl_event_source_timer_update(self->tick_timer, 1);
+}
+
+/*
+ * Drop every faulted plugin from the bars (compositor thread, tick).
+ * A worker's fault only marks the plugin; it is quarantined here, where
+ * the registry may be touched.  Every instance of a faulted plugin's
+ * name goes, as the quarantine would refuse to make them again anyway.
+ */
+static void
+bar_drop_faulted(GowlModuleBar *self)
+{
+	g_autoptr(GHashTable) names = NULL;
+	gint bi;
+	guint i;
+
+	self->drop_pending = FALSE;
+	names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+	for (bi = 0; bi < GOWL_BAR_POSITION_COUNT; bi++) {
+		GowlBarInstance *bar = &self->bars[bi];
+
+		for (i = 0; i < bar->items->len; i++) {
+			BarItem *item = g_ptr_array_index(bar->items, i);
+			const gchar *name;
+
+			if (!bar_plugin_faulted(item->plugin))
+				continue;
+			name = bar_plugin_quarantine_name(item->plugin);
+			if (name == NULL)
+				continue;
+			if (!gowl_bar_registry_is_quarantined(self->registry,
+			                                      name))
+				gowl_bar_registry_quarantine(self->registry,
+					name, "it faulted in the background");
+			g_hash_table_add(names, g_strdup(name));
+		}
+	}
+
+	if (g_hash_table_size(names) > 0)
+		bar_remove_items_named(self, names);
+}
+
+/*
+ * The inbox: what a worker asked of the host, taken on the compositor
+ * thread.
+ */
+
+/* Queue (worker) or apply (compositor thread) a panel refresh for
+   @plugin.  The pointer is only compared, never followed: a plugin
+   that has gone and been replaced at the same address costs one
+   needless rebuild. */
+static void
+bar_note_panel_refresh(GowlModuleBar *self, GowlBarPlugin *plugin)
+{
+	if (bar_on_worker) {
+		g_mutex_lock(&self->inbox_lock);
+		g_ptr_array_add(self->inbox_refresh, plugin);
+		g_mutex_unlock(&self->inbox_lock);
+		g_atomic_int_set(&self->redraw_pending, 1);
+		return;
+	}
+
+	if (self->panel.item == NULL || self->panel.item->plugin != plugin)
+		return;
+	g_atomic_int_set(&self->redraw_pending, 1);
+	g_free(self->panel.dirty_signature);
+	self->panel.dirty_signature = g_strdup("refresh");
+}
+
+static void bar_notify_push(GowlModuleBar *self, GowlBarToast *toast);
+
+/* Take everything workers queued.  Compositor thread. */
+static void
+bar_drain_inbox(GowlModuleBar *self)
+{
+	g_autoptr(GPtrArray) toasts = NULL;
+	g_autoptr(GPtrArray) refresh = NULL;
+	guint i;
+
+	g_mutex_lock(&self->inbox_lock);
+	if (self->inbox_toasts->len > 0) {
+		toasts = self->inbox_toasts;
+		self->inbox_toasts = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)gowl_bar_toast_free);
+	}
+	if (self->inbox_refresh->len > 0) {
+		refresh = self->inbox_refresh;
+		self->inbox_refresh = g_ptr_array_new();
+	}
+	g_mutex_unlock(&self->inbox_lock);
+
+	if (refresh != NULL && self->panel.item != NULL) {
+		for (i = 0; i < refresh->len; i++) {
+			if (g_ptr_array_index(refresh, i) ==
+			    (gpointer)self->panel.item->plugin) {
+				g_free(self->panel.dirty_signature);
+				self->panel.dirty_signature =
+					g_strdup("refresh");
+				break;
+			}
+		}
+	}
+
+	if (toasts != NULL) {
+		/* Ownership moves to the stack (or the filter frees it). */
+		while (toasts->len > 0)
+			bar_notify_push(self,
+				g_ptr_array_steal_index(toasts, 0));
+	}
 }
 
 /* Raised from a load, a poll or a panel action -- every one of which
@@ -3555,9 +4359,9 @@ bar_add_item(GowlModuleBar *self, GowlBarInstance *bar, const gchar *spec,
 
 	gowl_bar_plugin_set_host(plugin, GOWL_BAR_HOST(self));
 	bar_apply_remembered_settings(bar, plugin, spec);
-	gowl_bar_plugin_configure(plugin, NULL);
+	bar_plugin_configure_guarded(self, plugin, NULL);
 
-	if (!gowl_bar_plugin_activate(plugin, &error)) {
+	if (!bar_plugin_activate_guarded(self, plugin, &error)) {
 		g_warning("gowl-bar: widget '%s' declined to run: %s", spec,
 		          (error != NULL) ? error->message : "no reason given");
 		gowl_bar_plugin_set_host(plugin, NULL);
@@ -3790,7 +4594,8 @@ bar_item_bar(GowlModuleBar *self, BarItem *item)
  * value unsets the key.
  */
 static void
-bar_slot_apply_to(GowlBarPlugin *plugin, const BarSlot *slot)
+bar_slot_apply_to(GowlModuleBar *self, GowlBarPlugin *plugin,
+                  const BarSlot *slot)
 {
 	gowl_bar_plugin_set_setting(plugin, "text", slot->text);
 	gowl_bar_plugin_set_setting(plugin, "icon", slot->icon);
@@ -3802,13 +4607,13 @@ bar_slot_apply_to(GowlBarPlugin *plugin, const BarSlot *slot)
 	gowl_bar_plugin_set_setting(plugin, "click",
 	                            slot->click ? "true" : "false");
 	gowl_bar_plugin_set_setting(plugin, "owner", slot->owner);
-	gowl_bar_plugin_configure(plugin, NULL);
+	bar_plugin_configure_guarded(self, plugin, NULL);
 }
 
 /* Empty a `slot:ID' the user placed, when its slot is removed: it
    measures to nothing and waits for the next push. */
 static void
-bar_slot_blank(GowlBarPlugin *plugin)
+bar_slot_blank(GowlModuleBar *self, GowlBarPlugin *plugin)
 {
 	gowl_bar_plugin_set_setting(plugin, "text", NULL);
 	gowl_bar_plugin_set_setting(plugin, "icon", NULL);
@@ -3818,7 +4623,7 @@ bar_slot_blank(GowlBarPlugin *plugin)
 	gowl_bar_plugin_set_setting(plugin, "output", NULL);
 	gowl_bar_plugin_set_setting(plugin, "click", NULL);
 	gowl_bar_plugin_set_setting(plugin, "owner", NULL);
-	gowl_bar_plugin_configure(plugin, NULL);
+	bar_plugin_configure_guarded(self, plugin, NULL);
 }
 
 /* Take @item off whichever bar holds it and free it.  bar_item_free()
@@ -3975,9 +4780,9 @@ bar_slot_item_create(GowlModuleBar *self, BarSlot *slot)
 	self->slot_plugin_warned = FALSE;
 
 	gowl_bar_plugin_set_host(plugin, GOWL_BAR_HOST(self));
-	bar_slot_apply_to(plugin, slot);
+	bar_slot_apply_to(self, plugin, slot);
 
-	if (!gowl_bar_plugin_activate(plugin, &error)) {
+	if (!bar_plugin_activate_guarded(self, plugin, &error)) {
 		g_warning("gowl-bar: slot '%s' declined to run: %s", slot->id,
 		          (error != NULL) ? error->message : "no reason given");
 		gowl_bar_plugin_set_host(plugin, NULL);
@@ -4035,7 +4840,7 @@ bar_slots_adopt_one(GowlModuleBar *self)
 			item->pushed       = slot;
 			item->pushed_owned = FALSE;
 			slot->item       = item;
-			bar_slot_apply_to(item->plugin, slot);
+			bar_slot_apply_to(self, item->plugin, slot);
 			return TRUE;
 		}
 	}
@@ -4137,7 +4942,8 @@ bar_slot_set(GowlModuleBar *self, JsonObject *params, gboolean *out_created,
 	}
 
 	if (slot->item != NULL)
-		bar_slot_apply_to(((BarItem *)slot->item)->plugin, slot);
+		bar_slot_apply_to(self, ((BarItem *)slot->item)->plugin,
+		                  slot);
 	else
 		bar_slots_sync(self);
 
@@ -4161,7 +4967,7 @@ bar_slot_drop(GowlModuleBar *self, BarSlot *slot)
 		} else {
 			item->pushed = NULL;
 			slot->item = NULL;
-			bar_slot_blank(item->plugin);
+			bar_slot_blank(self, item->plugin);
 		}
 	}
 
@@ -4502,7 +5308,7 @@ bar_forward_setting(GowlModuleBar *self, GowlBarInstance *bar,
 		    g_strcmp0(item->spec, target) != 0)
 			continue;
 		gowl_bar_plugin_set_setting(item->plugin, key, value);
-		gowl_bar_plugin_configure(item->plugin, NULL);
+		bar_plugin_configure_guarded(self, item->plugin, NULL);
 		reached++;
 	}
 	return reached;
@@ -4943,7 +5749,8 @@ bar_tick_ms(GowlModuleBar *self)
 			BarItem *item = g_ptr_array_index(bar->items, i);
 			gint interval;
 
-			interval = gowl_bar_plugin_get_interval(item->plugin);
+			interval = bar_plugin_interval_guarded(self,
+			                                       item->plugin);
 			if (interval > 0 && interval < min_s)
 				min_s = interval;
 		}
@@ -4963,6 +5770,27 @@ static int
 bar_tick(void *data)
 {
 	GowlModuleBar *self = GOWL_MODULE_BAR(data);
+
+	/* First: the one place no caller holds an item, so a plugin that
+	   faulted since the last tick can be taken off the bar here. */
+	bar_drop_faulted(self);
+	bar_drain_inbox(self);
+
+	/* A fault blamed on a plugin nested inside another's call cut the
+	   host short wherever it was; a half-opened panel (item set, the
+	   recorder held, entries never synced) is closed rather than
+	   left looking open. */
+	if (self->unwound_host) {
+		self->unwound_host = FALSE;
+		bar_panel_close(self);
+	}
+
+	/* Nothing is rendering at the top of a timer.  A fault that
+	   unwound out of a draw nested inside another guarded call (a
+	   click that opened a panel, which redraws) lands at the OUTER
+	   call's guard and skips the end of bar_redraw_all(); without
+	   this the bar would never draw again. */
+	self->in_render = FALSE;
 
 	bar_poll_items(self);
 
@@ -5235,7 +6063,6 @@ bar_handle_button(GowlBarProvider *provider, gpointer monitor, gint x, gint y,
 		BarClickCtx ctx;
 		gpointer previous;
 		gboolean ok;
-		gint signo = 0;
 
 		ctx.plugin    = item->plugin;
 		ctx.button    = button;
@@ -5248,22 +6075,12 @@ bar_handle_button(GowlBarProvider *provider, gpointer monitor, gint x, gint y,
 		   dereference in somebody's button handler must not be a
 		   logout. */
 		previous = bar_plugin_serve(item->plugin, monitor);
-		ok = gowl_bar_guard_call(bar_click_body, &ctx, &signo,
-		                         gowl_bar_plugin_get_id(item->plugin));
+		ok = bar_guarded(self, item->plugin, bar_click_body, &ctx,
+		                 "it faulted handling a click");
 		gowl_bar_plugin_set_monitor(item->plugin, previous);
 
-		if (!ok) {
-			const gchar *name;
-
-			name = gowl_bar_plugin_get_setting(item->plugin,
-			                                   "name");
-			gowl_bar_registry_quarantine(self->registry,
-				(name != NULL) ? name
-				               : gowl_bar_plugin_get_id(
-						item->plugin),
-				"it faulted handling a click");
+		if (!ok)
 			return TRUE;
-		}
 
 		if (ctx.consumed) {
 			bar_redraw_all(self);
@@ -5445,7 +6262,7 @@ bar_handle_axis(GowlBarProvider *provider, gpointer monitor, gint x, gint y,
 		gboolean consumed;
 
 		previous = bar_plugin_serve(item->plugin, monitor);
-		consumed = gowl_bar_plugin_on_scroll(item->plugin, delta,
+		consumed = bar_plugin_scroll_guarded(self, item->plugin, delta,
 		                                     discrete, modifiers);
 		gowl_bar_plugin_set_monitor(item->plugin, previous);
 
@@ -5860,6 +6677,212 @@ bar_split_two(const gchar *args, gchar **first, gchar **second)
 	}
 }
 
+/* ----------------------------------------------------------------
+ * Keyed toasts (`bar-toast')
+ * ---------------------------------------------------------------- */
+
+/* The object-data name under which the bar publishes its private key
+   prefix to other modules.  notifyd reads it by this literal
+   (modules/notifyd/gowl-module-notifyd.c); keep the two in step. */
+#define BAR_PRIVATE_KEY_DATA      "gowl-bar-private-key-prefix"
+#define BAR_PRIVATE_KEY_NAMESPACE "private:"
+
+/* Make this instance's private prefix and publish it. */
+static void
+bar_private_key_init(GowlModuleBar *self)
+{
+	guint8 bytes[16];
+	GString *out;
+	gsize got = 0;
+	guint i;
+
+	/* getrandom() and not g_random: the prefix is the only thing that
+	   stands between a socket client and a notification's toast, so
+	   it must not be predictable from the time the bar started. */
+	while (got < sizeof bytes) {
+		ssize_t r = getrandom(bytes + got, sizeof bytes - got, 0);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		got += (gsize)r;
+	}
+	if (got < sizeof bytes) {
+		g_warning("gowl-bar: getrandom failed (%s); private toast "
+		          "keys fall back to a weaker random source",
+		          g_strerror(errno));
+		for (i = 0; i < sizeof bytes; i++)
+			bytes[i] = (guint8)g_random_int_range(0, 256);
+	}
+
+	out = g_string_new(BAR_PRIVATE_KEY_NAMESPACE);
+	for (i = 0; i < sizeof bytes; i++)
+		g_string_append_printf(out, "%02x", bytes[i]);
+	g_string_append_c(out, ':');
+	self->private_key_prefix = out->str;
+	g_object_set_data_full(G_OBJECT(self), BAR_PRIVATE_KEY_DATA,
+	                       g_string_free(out, FALSE), g_free);
+}
+
+/* May a command name @key?  Everything outside the reserved
+   `private:' namespace may; inside it only keys under this instance's
+   own secret prefix, which only a module holding it can build. */
+static gboolean
+bar_toast_key_allowed(GowlModuleBar *self, const gchar *key)
+{
+	if (key == NULL || !g_str_has_prefix(key, BAR_PRIVATE_KEY_NAMESPACE))
+		return TRUE;
+	return self->private_key_prefix != NULL &&
+	       g_str_has_prefix(key, self->private_key_prefix);
+}
+
+/* Is @key one an IPC client may be shown (not a private one)? */
+static gboolean
+bar_toast_key_public(const gchar *key)
+{
+	return key != NULL && !g_str_has_prefix(key, BAR_PRIVATE_KEY_NAMESPACE);
+}
+
+/* Is a toast with @id still on the stack? */
+static gboolean
+bar_toast_live(GowlModuleBar *self, guint id)
+{
+	guint i, n;
+
+	n = gowl_bar_toast_stack_size(self->toasts);
+	for (i = 0; i < n; i++) {
+		GowlBarToast *t = gowl_bar_toast_stack_get(self->toasts, i);
+
+		if (t != NULL && gowl_bar_toast_get_id(t) == id)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* Forget keys whose toast has expired, been evicted or been dismissed.
+   The table is then never larger than the stack (five by default). */
+static void
+bar_toast_keys_prune(GowlModuleBar *self)
+{
+	GHashTableIter iter;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, self->toast_keys);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		if (!bar_toast_live(self, GPOINTER_TO_UINT(value)))
+			g_hash_table_iter_remove(&iter);
+	}
+}
+
+/* Take down the toast raised under @key.  Returns TRUE if one was
+   showing. */
+static gboolean
+bar_toast_close_key(GowlModuleBar *self, const gchar *key)
+{
+	gpointer value;
+	gboolean gone = FALSE;
+
+	if (g_hash_table_lookup_extended(self->toast_keys, key, NULL,
+	                                 &value)) {
+		gone = gowl_bar_toast_stack_dismiss(self->toasts,
+		                                    GPOINTER_TO_UINT(value));
+		g_hash_table_remove(self->toast_keys, key);
+	}
+	if (gone)
+		bar_toast_render(self);
+	return gone;
+}
+
+/*
+ * `bar-toast {JSON}': a toast with an identity.
+ *
+ *   key      who it is, so the next one with the same key REPLACES it
+ *            and `bar-toast-close KEY' takes it down
+ *   summary, body, app
+ *   urgency  0 low, 1 normal, 2 critical
+ *   timeout  ms; 0 never expires; absent or negative: the default
+ *
+ * What notifyd uses, through the module manager (never
+ * gowl_compositor_run_command(), which would announce the text to every
+ * IPC subscriber).  Unlike `bar-notify' -- the user's own one-liner --
+ * it goes through notify-discard and do-not-disturb, as a notification
+ * from another program should.
+ *
+ * A key in the `private:' namespace is refused unless it is under this
+ * instance's secret prefix (bar_private_key_init()): notifyd keys its
+ * toasts that way, so a socket client cannot replace or close a real
+ * notification by guessing `notifyd:N'.
+ */
+static gchar *
+bar_command_toast(GowlModuleBar *self, const gchar *args)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *key = NULL;
+	JsonObject *obj;
+	JsonNode *root;
+	GowlBarToast *toast;
+	const gchar *summary, *body, *app;
+	gint64 urgency, timeout;
+	guint id;
+
+	if (args == NULL || args[0] == '\0')
+		return g_strdup("error: usage: bar-toast {JSON}\n");
+
+	parser = json_parser_new();
+	if (!json_parser_load_from_data(parser, args, -1, &error))
+		return g_strdup_printf("error: %s\n", error->message);
+	root = json_parser_get_root(parser);
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+		return g_strdup("error: a toast is a JSON object\n");
+	obj = json_node_get_object(root);
+
+	summary = json_object_get_string_member_with_default(obj, "summary",
+	                                                     "");
+	body    = json_object_get_string_member_with_default(obj, "body", "");
+	app     = json_object_get_string_member_with_default(obj, "app", "");
+	urgency = json_object_get_int_member_with_default(obj, "urgency", 1);
+	timeout = json_object_get_int_member_with_default(obj, "timeout", -1);
+	key     = g_strdup(json_object_get_string_member_with_default(obj,
+	                                                              "key",
+	                                                              ""));
+	if (!bar_toast_key_allowed(self, key))
+		return g_strdup("error: that key is in the reserved "
+		                "private: namespace\n");
+
+	toast = gowl_bar_toast_new(summary, (body[0] != '\0') ? body : NULL);
+	if (app[0] != '\0')
+		gowl_bar_toast_set_app(toast, app);
+	gowl_bar_toast_set_urgency(toast,
+		(urgency <= 0) ? GOWL_BAR_TOAST_LOW
+		: (urgency >= 2) ? GOWL_BAR_TOAST_CRITICAL
+		: GOWL_BAR_TOAST_NORMAL);
+	/* After the urgency: a critical toast clears its timeout, and an
+	   explicit one from the sender still wins. */
+	if (timeout >= 0)
+		gowl_bar_toast_set_timeout(toast,
+			(gint)MIN(timeout, (gint64)G_MAXINT));
+
+	/* The one it replaces goes first, so an update never shows twice
+	   and never pushes a sixth toast off the stack. */
+	if (key[0] != '\0')
+		bar_toast_close_key(self, key);
+	bar_toast_keys_prune(self);
+
+	id = bar_notify_push_id(self, toast);
+	if (id == 0) {
+		bar_toast_render(self);
+		return g_strdup("filtered\n");
+	}
+	if (key[0] != '\0')
+		g_hash_table_insert(self->toast_keys, g_steal_pointer(&key),
+		                    GUINT_TO_POINTER(id));
+	bar_toast_render(self);
+	return g_strdup_printf("ok %u\n", id);
+}
+
 static gchar *
 bar_handle_command(GowlIpcHandler *handler, const gchar *command,
                    const gchar *args)
@@ -6069,6 +7092,57 @@ bar_handle_command(GowlIpcHandler *handler, const gchar *command,
 		return g_strdup("ok\n");
 	}
 
+	if (strcmp(command, "bar-toast") == 0)
+		return bar_command_toast(self, args);
+
+	if (strcmp(command, "bar-toast-close") == 0) {
+		if (args == NULL || args[0] == '\0')
+			return g_strdup("error: usage: bar-toast-close KEY\n");
+		if (!bar_toast_key_allowed(self, args))
+			return g_strdup("error: that key is in the reserved "
+			                "private: namespace\n");
+		return g_strdup(bar_toast_close_key(self, args)
+		                ? "ok\n" : "none\n");
+	}
+
+	if (strcmp(command, "bar-toasts") == 0) {
+		GString *out = g_string_new(NULL);
+		guint i, n;
+
+		/* id, urgency, timeout ms, key -- and NEVER the text.
+		   Anything that can reach the socket can ask, and notifyd
+		   keeps notification text (chat previews, mail subjects,
+		   one-time codes) off the socket on purpose; listing the
+		   summaries here handed all of it back to any poller.  A
+		   private key (notifyd's) is not shown either: knowing it is
+		   what would let a client replace or close the toast. */
+		n = gowl_bar_toast_stack_size(self->toasts);
+		for (i = 0; i < n; i++) {
+			GowlBarToast *t;
+			const gchar *key = NULL;
+			GHashTableIter iter;
+			gpointer k, v;
+			guint id;
+
+			t = gowl_bar_toast_stack_get(self->toasts, i);
+			if (t == NULL)
+				continue;
+			id = gowl_bar_toast_get_id(t);
+			g_hash_table_iter_init(&iter, self->toast_keys);
+			while (g_hash_table_iter_next(&iter, &k, &v)) {
+				if (GPOINTER_TO_UINT(v) == id) {
+					key = k;
+					break;
+				}
+			}
+			g_string_append_printf(out, "%u\t%d\t%d\t%s\n", id,
+				(gint)gowl_bar_toast_get_urgency(t),
+				gowl_bar_toast_get_timeout(t),
+				bar_toast_key_public(key) ? key : "");
+		}
+		return g_string_free(out, FALSE);
+	}
+
 	if (strcmp(command, "bar-slot-set") == 0) {
 		g_autoptr(JsonNode) root = NULL;
 		g_autoptr(JsonObject) built = NULL;
@@ -6205,6 +7279,11 @@ bar_disconnect_signals(GowlModuleBar *self)
 		                            self->renderer_replaced_id);
 		self->renderer_replaced_id = 0;
 	}
+	if (self->monitor_removed_id != 0) {
+		g_signal_handler_disconnect(self->compositor,
+		                            self->monitor_removed_id);
+		self->monitor_removed_id = 0;
+	}
 	if (self->ipc_changed_id != 0) {
 		g_signal_handler_disconnect(self->compositor,
 		                            self->ipc_changed_id);
@@ -6245,6 +7324,7 @@ bar_forget_compositor(GowlModuleBar *self)
 	self->client_added_id      = 0;
 	self->client_removed_id    = 0;
 	self->renderer_replaced_id = 0;
+	self->monitor_removed_id   = 0;
 	self->ipc_changed_id       = 0;
 
 	self->tick_timer = NULL;
@@ -6391,6 +7471,72 @@ bar_on_client_changed(GowlCompositor *comp, GObject *client,
 	bar_redraw_all(self);
 }
 
+/*
+ * An output went (unplugged, undocked).  Emitted while the GowlMonitor
+ * is still alive and already off the compositor's list; the compositor
+ * drops its reference straight after, and nothing here holds one.
+ *
+ * The bar kept three borrowed pointers to monitors -- the open panel's,
+ * the tip's and the toast layer's -- and never heard that one went, so
+ * a dropdown left open on an external screen when it was unplugged
+ * rendered, served its plugin and took keys against a freed monitor
+ * (and the tip did the same within 420 ms of an unplug).  And the gone
+ * output's bar surfaces stayed in the scene for good, at the old
+ * coordinates -- over the live bar when the left screen of two went --
+ * one full-width buffer per bar leaked per plug for a dock that names
+ * outputs afresh each time.
+ */
+static void
+bar_on_monitor_removed(GowlCompositor *comp, GowlMonitor *mon,
+                       gpointer user_data)
+{
+	GowlModuleBar *self = GOWL_MODULE_BAR(user_data);
+	const gchar *name;
+	gint bi;
+
+	(void)comp;
+
+	if (mon == NULL)
+		return;
+
+	if (self->panel.item != NULL && self->panel.monitor == (gpointer)mon) {
+		BarItem *item = self->panel.item;
+		gpointer previous;
+
+		/* Not bar_panel_close(): it redraws, and a redraw from
+		   inside the unplug is a pass over outputs mid-removal.
+		   The plugin is still told -- the monitor is alive for the
+		   length of this handler. */
+		bar_panel_clear_state(self);
+		previous = bar_plugin_serve(item->plugin, mon);
+		bar_guarded(self, item->plugin, bar_panel_closed_body,
+		            item->plugin, "it faulted as its panel closed");
+		gowl_bar_plugin_set_monitor(item->plugin, previous);
+	}
+
+	if (self->tip.monitor == (gpointer)mon) {
+		bar_tip_hide(self);
+		self->tip.monitor = NULL;
+	}
+
+	if (self->toast_layer.monitor == (gpointer)mon)
+		bar_toast_destroy_surface(self);
+
+	name = gowl_monitor_get_name(mon);
+	for (bi = 0; bi < GOWL_BAR_POSITION_COUNT; bi++) {
+		GowlBarInstance *bar = &self->bars[bi];
+
+		if (name != NULL && bar->surfaces != NULL)
+			g_hash_table_remove(bar->surfaces, name);
+		/* Identity only, but a new monitor allocated at the same
+		   address would otherwise match it. */
+		if (bar->laid_out_for == (gpointer)mon)
+			bar->laid_out_for = NULL;
+	}
+
+	g_atomic_int_set(&self->redraw_pending, 1);
+}
+
 /* After a GPU reset.  Every bar, panel, tip and toast was a texture on
    the renderer that just went away, and the scene kept none of their
    pixels.  Forget what was drawn, so each is painted again rather than
@@ -6485,6 +7631,8 @@ bar_on_startup(GowlStartupHandler *handler, gpointer compositor)
 		G_CALLBACK(bar_on_client_changed), self);
 	self->renderer_replaced_id = g_signal_connect(compositor,
 		"renderer-replaced", G_CALLBACK(bar_on_renderer_replaced), self);
+	self->monitor_removed_id = g_signal_connect(compositor,
+		"monitor-removed", G_CALLBACK(bar_on_monitor_removed), self);
 
 	/* The slot methods go on whatever IPC server there is now, and
 	   follow the compositor to the next one: registering only here
@@ -6596,6 +7744,11 @@ gowl_module_bar_finalize(GObject *object)
 	g_free(self->notify_dnd_allow);
 	g_clear_pointer(&self->plugin_dirs, g_strfreev);
 	g_clear_pointer(&self->scanned_dirs, g_hash_table_unref);
+	/* After the pool is drained above: nothing can queue any more. */
+	g_clear_pointer(&self->inbox_toasts, g_ptr_array_unref);
+	g_clear_pointer(&self->inbox_refresh, g_ptr_array_unref);
+	g_mutex_clear(&self->inbox_lock);
+	g_clear_pointer(&self->toast_keys, g_hash_table_unref);
 
 	g_clear_object(&self->measure_layout);
 	if (self->measure_cr != NULL) {
@@ -6952,6 +8105,14 @@ gowl_module_bar_init(GowlModuleBar *self)
 	/* Four threads is plenty: the async pollers are subprocess waits,
 	   not computation, and a deeper pool only means more concurrent
 	   `podman ps' invocations. */
+	g_mutex_init(&self->inbox_lock);
+	self->inbox_toasts = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)gowl_bar_toast_free);
+	self->inbox_refresh = g_ptr_array_new();
+	self->toast_keys = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                         g_free, NULL);
+	bar_private_key_init(self);
+
 	self->worker_pool = g_thread_pool_new(bar_work_run, NULL, 4, FALSE,
 	                                      NULL);
 

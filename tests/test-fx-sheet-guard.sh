@@ -36,9 +36,14 @@ while read -r f; do
 	[ -n "$f" ] || continue
 	rel=${f#"$root"/}
 
-	# Only care about sweeps that hide the WINDOW layers -- an effect
-	# hiding one specific layer for its own reasons is not a capture.
-	if ! grep -q "GOWL_SCENE_LAYER_TILE" "$f"; then
+	# Only care about sweeps that hide the WINDOW layers, or that pick
+	# which tag's windows show (a tag capture: the cube, every tag
+	# transition, the overview's tiles) -- an effect hiding one specific
+	# layer for its own reasons is not a capture.  The tag captures were
+	# missed by the first version of this guard, and so the overview's
+	# grid ended up as both faces of the cube that ran after its zoom.
+	if ! grep -q "GOWL_SCENE_LAYER_TILE" "$f" \
+		&& ! grep -q "gowl_fx_vis_show_tags" "$f"; then
 		continue
 	fi
 	checked=$((checked + 1))

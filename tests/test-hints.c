@@ -567,11 +567,16 @@ test_every_key_is_swallowed(void)
 	                                                XKB_KEY_F5, TRUE));
 	g_assert_true(gowl_module_manager_dispatch_key(r.modules, 0,
 	                                                XKB_KEY_Shift_L, TRUE));
-	/* The release of whatever opened it, which must not be read as a
-	 * label -- the first thing to reach a module after the key that
-	 * opened the overlay is that key coming back up. */
+	/* The release of a key it swallowed is swallowed too... */
 	g_assert_true(gowl_module_manager_dispatch_key(r.modules, 0,
-	                                                XKB_KEY_a, FALSE));
+	                                                XKB_KEY_F5, FALSE));
+	/* ...but the release of one whose press it never saw -- whatever
+	 * opened it, or a key held in a window when it opened -- goes on to
+	 * the window.  It used to be swallowed, and a window that saw the
+	 * press and never the release repeats that key forever.  Neither is
+	 * read as a label. */
+	g_assert_false(gowl_module_manager_dispatch_key(r.modules, 0,
+	                                                 XKB_KEY_a, FALSE));
 	g_assert_cmpuint(overlay_buffers(&r), ==, 2);
 
 	/* A letter outside the alphabet cancels rather than sitting there,
@@ -782,6 +787,48 @@ test_an_empty_desktop_shows_nothing(void)
 	rig_down(&r);
 }
 
+/*
+ * `q' is a label key when a label uses it.  It also cancels, and that
+ * check came first: with the default alphabet the tenth window is `q',
+ * and with pairs every label holding a `q' could not be typed.  An
+ * alphabet of "aq" makes three windows enough.
+ */
+static void
+test_q_is_a_label_when_one_uses_it(void)
+{
+	Rig r;
+
+	if (!rig_up(&r, "hints-keys: \"aq\"\n")) {
+		rig_down(&r);
+		g_test_skip("no headless compositor");
+		return;
+	}
+	add_client(&r, monitor_at(&r, 0), 0, 0,   300, 600, 1);
+	add_client(&r, monitor_at(&r, 0), 300, 0, 300, 600, 1);
+	add_client(&r, monitor_at(&r, 0), 600, 0, 300, 600, 1);
+
+	g_free(ipc(&r, "hints-show", NULL));
+	g_assert_cmpuint(overlay_buffers(&r), ==, 3);
+	/* The first half of `qa': narrows, does not cancel. */
+	g_assert_true(key(&r, XKB_KEY_q));
+	g_assert_cmpuint(overlay_buffers(&r), ==, 3);
+	g_assert_true(key(&r, XKB_KEY_Escape));
+	g_assert_cmpuint(overlay_buffers(&r), ==, 0);
+	rig_down(&r);
+
+	/* With no `q' in the alphabet it still cancels. */
+	if (!rig_up(&r, "hints-keys: \"ab\"\n")) {
+		rig_down(&r);
+		return;
+	}
+	add_client(&r, monitor_at(&r, 0), 0, 0, 400, 600, 1);
+	g_free(ipc(&r, "hints-show", NULL));
+	g_assert_cmpuint(overlay_buffers(&r), ==, 1);
+	g_assert_true(key(&r, XKB_KEY_q));
+	g_assert_cmpuint(overlay_buffers(&r), ==, 0);
+	rig_down(&r);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -799,6 +846,8 @@ main(int argc, char **argv)
 	                test_the_labels_do_not_move);
 	g_test_add_func("/hints/a-letter-picks-its-window",
 	                test_a_letter_picks_its_window);
+	g_test_add_func("/hints/q-is-a-label-when-one-uses-it",
+	                test_q_is_a_label_when_one_uses_it);
 	g_test_add_func("/hints/every-key-is-swallowed",
 	                test_every_key_is_swallowed);
 	g_test_add_func("/hints/pairs-when-the-alphabet-runs-out",

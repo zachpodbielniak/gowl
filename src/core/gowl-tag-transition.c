@@ -87,6 +87,12 @@ typedef struct {
 	gboolean valid;
 	gchar   *pick;        /* NULL: no transition for this switch */
 	gchar   *last_random; /* so "random" does not repeat itself */
+
+	/* A switch another effect has already animated (the overview's
+	 * zoom): no transition runs for it.  Kept apart from @valid, which
+	 * a registry change clears. */
+	gboolean claimed;
+	guint32  claimed_tagset;
 } GowlTagTransitionPick;
 
 static void
@@ -436,6 +442,53 @@ gowl_compositor_cycle_tag_transition(GowlCompositor *self, gint direction)
 	                                                        : "prev");
 }
 
+static GowlTagTransitionPick *
+pick_get(GowlMonitor *monitor)
+{
+	GowlTagTransitionPick *p;
+
+	p = g_object_get_data(G_OBJECT(monitor), GOWL_TAG_TRANSITION_PICK_KEY);
+	if (p == NULL) {
+		p = g_new0(GowlTagTransitionPick, 1);
+		g_object_set_data_full(G_OBJECT(monitor),
+		                       GOWL_TAG_TRANSITION_PICK_KEY, p, pick_free);
+	}
+	return p;
+}
+
+/**
+ * gowl_compositor_tag_transition_claim:
+ * @self: the compositor
+ * @monitor: an output
+ * @tagset: the tags @monitor is about to view
+ *
+ * Says that the coming switch of @monitor to @tagset is animated by the
+ * caller, so no tag transition runs for it: the overview zooms into the
+ * tile it was given, and a cube turning between two pictures of the
+ * overview after the zoom has landed is the bug this exists for.  Call
+ * BEFORE gowl_compositor_view_tags(); the claim ends at the output's
+ * next different tag set.
+ */
+void
+gowl_compositor_tag_transition_claim(
+	GowlCompositor *self,
+	GowlMonitor    *monitor,
+	guint32         tagset
+){
+	GowlTagTransitionPick *p;
+
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	if (monitor == NULL || tagset == 0)
+		return;
+	/* Nothing changes when the output already shows it, and a claim on
+	 * the current tags would swallow the NEXT switch back to them. */
+	if (monitor->tagset[monitor->seltags] == tagset)
+		return;
+	p = pick_get(monitor);
+	p->claimed = TRUE;
+	p->claimed_tagset = tagset;
+}
+
 /**
  * gowl_compositor_tag_transition_pick:
  * @self: the compositor
@@ -463,11 +516,12 @@ gowl_compositor_tag_transition_pick(GowlCompositor *self, GowlMonitor *monitor)
 		return NULL;
 
 	cur = monitor->tagset[monitor->seltags];
-	p = g_object_get_data(G_OBJECT(monitor), GOWL_TAG_TRANSITION_PICK_KEY);
-	if (p == NULL) {
-		p = g_new0(GowlTagTransitionPick, 1);
-		g_object_set_data_full(G_OBJECT(monitor),
-		                       GOWL_TAG_TRANSITION_PICK_KEY, p, pick_free);
+	p = pick_get(monitor);
+	if (p->claimed) {
+		if (p->claimed_tagset == cur)
+			return NULL;
+		/* The output has moved on since: the claim was for one switch. */
+		p->claimed = FALSE;
 	}
 	if (p->valid && p->tagset == cur)
 		return p->pick;

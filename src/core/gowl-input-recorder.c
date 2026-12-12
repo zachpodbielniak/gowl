@@ -118,6 +118,10 @@ struct _GowlInputRecorder {
 	/* every distinct suppression reason seen during this recording */
 	GHashTable         *suppress_reasons;
 
+	/* owners holding the keyboard inside the compositor itself (a bar
+	 * panel's text field), set of pointers; see hold_private */
+	GHashTable         *private_holders;
+
 	/* why the last recording ended, a static literal or NULL */
 	const gchar        *stop_reason;
 
@@ -291,6 +295,7 @@ gowl_input_recorder_finalize(GObject *object)
 	g_clear_pointer(&self->deny_patterns, g_strfreev);
 	g_clear_pointer(&self->deny_specs, unref_ptr_array);
 	g_clear_pointer(&self->suppress_reasons, unref_hash_table);
+	g_clear_pointer(&self->private_holders, unref_hash_table);
 
 	G_OBJECT_CLASS(gowl_input_recorder_parent_class)->finalize(object);
 }
@@ -331,6 +336,8 @@ gowl_input_recorder_init(GowlInputRecorder *self)
 	self->stop_reason      = NULL;
 	self->suppress_reasons = g_hash_table_new_full(
 		g_str_hash, g_str_equal, g_free, NULL);
+	self->private_holders  = g_hash_table_new(g_direct_hash,
+	                                          g_direct_equal);
 	self->deny_patterns    = g_strdupv((gchar **)default_deny_patterns);
 	self->deny_specs       = NULL;
 	rebuild_deny_specs(self);
@@ -531,6 +538,9 @@ gowl_input_recorder_suppress_reason(GowlInputRecorder *self,
 	if (locked)
 		return "the session is locked";
 
+	if (g_hash_table_size(self->private_holders) > 0)
+		return "the keyboard is in a compositor text field";
+
 	if (matches_deny(self, app_id))
 		return "the focused window's app-id is on the deny list";
 
@@ -538,6 +548,42 @@ gowl_input_recorder_suppress_reason(GowlInputRecorder *self,
 		return "the focused window's title is on the deny list";
 
 	return NULL;
+}
+
+/**
+ * gowl_input_recorder_hold_private:
+ * @self: a #GowlInputRecorder
+ * @owner: who holds it (any pointer; released by the same one)
+ *
+ * Marks the keyboard as taken by the compositor itself -- a bar
+ * panel's text field, which has no client, app-id or title for the
+ * deny list to match, so the window underneath was judged instead and
+ * a password typed into the panel was recorded.  While any owner holds
+ * it, every event is suppressed.  Holding twice is holding once.
+ */
+void
+gowl_input_recorder_hold_private(GowlInputRecorder *self,
+                                 gconstpointer      owner)
+{
+	g_return_if_fail(GOWL_IS_INPUT_RECORDER(self));
+
+	g_hash_table_add(self->private_holders, (gpointer)owner);
+}
+
+/**
+ * gowl_input_recorder_release_private:
+ * @self: a #GowlInputRecorder
+ * @owner: the owner given to gowl_input_recorder_hold_private()
+ *
+ * Lets go of a hold; nothing for an owner that holds none.
+ */
+void
+gowl_input_recorder_release_private(GowlInputRecorder *self,
+                                    gconstpointer      owner)
+{
+	g_return_if_fail(GOWL_IS_INPUT_RECORDER(self));
+
+	g_hash_table_remove(self->private_holders, owner);
 }
 
 /* ---------------------------------------------------------------

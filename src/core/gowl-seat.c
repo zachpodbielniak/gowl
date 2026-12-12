@@ -488,9 +488,11 @@ gowl_seat_send_mouse_move(
 		struct wlr_cursor *wlr_cur;
 
 		wlr_cur = (struct wlr_cursor *)cur->wlr_cursor;
+		/* warp_closest, in layout pixels: warp_absolute takes 0..1
+		 * device coordinates, so this sent every point past (1, 1)
+		 * to the bottom-right corner. */
 		if (wlr_cur != NULL)
-			wlr_cursor_warp_absolute(wlr_cur, NULL,
-				x / 1.0, y / 1.0);
+			wlr_cursor_warp_closest(wlr_cur, NULL, x, y);
 	}
 }
 
@@ -1007,8 +1009,8 @@ gowl_primary_text_source_impl = {
  * yank, or -- through gowl_seat_get_clipboard() -- possibly the
  * compositor's.
  */
-static gchar *
-read_text_from_source_pipe(int read_fd)
+static GString *
+read_bytes_from_source_pipe(int read_fd)
 {
 	GString *buf;
 	gchar tmp[4096];
@@ -1065,7 +1067,22 @@ read_text_from_source_pipe(int read_fd)
 	}
 	close(read_fd);
 
-	if (failed || buf->len == 0) {
+	if (failed) {
+		g_string_free(buf, TRUE);
+		return NULL;
+	}
+	return buf;
+}
+
+/* The text form of the read above: an empty answer is no text. */
+static gchar *
+read_text_from_source_pipe(int read_fd)
+{
+	GString *buf = read_bytes_from_source_pipe(read_fd);
+
+	if (buf == NULL)
+		return NULL;
+	if (buf->len == 0) {
 		g_string_free(buf, TRUE);
 		return NULL;
 	}
@@ -1583,6 +1600,12 @@ gowl_seat_set_primary_selection(
  * drains the data.
  * ------------------------------------------------------------------ */
 
+/* The internal form of a read's completion that keeps the length:
+   what a snapshot of non-text forms (an image, a file list) needs, where
+   a C string would stop at the first NUL.  @bytes is %NULL on failure
+   and may be empty on success. */
+typedef void (*GowlSeatBytesReadFn) (GBytes *bytes, gpointer user_data);
+
 struct _GowlSeatClipboardRead {
 	int                           read_fd;
 	GString                      *buf;
@@ -1590,6 +1613,7 @@ struct _GowlSeatClipboardRead {
 	struct wl_event_source       *source;
 	struct wl_event_source       *deadline;
 	GowlSeatClipboardReadCallback callback;
+	GowlSeatBytesReadFn           bytes_callback; /* instead of callback */
 	gpointer                      user_data;
 };
 
@@ -1624,6 +1648,19 @@ static void
 gowl_seat_async_read_finish(GowlSeatClipboardRead *ctx, gboolean ok)
 {
 	gchar *text;
+
+	/* A bytes read: the whole buffer, its length kept, an empty one
+	   included (an empty form is still a form) */
+	if (ctx->bytes_callback != NULL) {
+		GBytes *bytes = NULL;
+
+		if (ok && ctx->buf != NULL)
+			bytes = g_bytes_new(ctx->buf->str, ctx->buf->len);
+		(void)gowl_seat_async_read_release(ctx, FALSE);
+		ctx->bytes_callback(bytes, ctx->user_data);
+		g_free(ctx);
+		return;
+	}
 
 	text = gowl_seat_async_read_release(ctx, ok);
 	ctx->callback(text, ctx->user_data);
@@ -1742,6 +1779,7 @@ gowl_seat_start_async_read(struct wl_event_loop          *loop,
                            gsize                          max_bytes,
                            guint                          timeout_ms,
                            GowlSeatClipboardReadCallback  cb,
+                           GowlSeatBytesReadFn            bytes_cb,
                            gpointer                       user_data)
 {
 	GowlSeatClipboardRead *ctx;
@@ -1761,6 +1799,7 @@ gowl_seat_start_async_read(struct wl_event_loop          *loop,
 	ctx->max_bytes = max_bytes > 0 ? max_bytes
 	                 : GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES;
 	ctx->callback  = cb;
+	ctx->bytes_callback = bytes_cb;
 	ctx->user_data = user_data;
 
 	ctx->source = wl_event_loop_add_fd(loop, read_fd,
@@ -1820,7 +1859,7 @@ gowl_seat_read_clipboard_start(
 	wlr_data_source_send(source, mime, fds[1]);
 
 	return gowl_seat_start_async_read(loop, fds[0], max_bytes, timeout_ms,
-	                                  callback, user_data);
+	                                  callback, NULL, user_data);
 }
 
 GowlSeatClipboardRead *
@@ -1859,7 +1898,7 @@ gowl_seat_read_primary_selection_start(
 	wlr_primary_selection_source_send(source, mime, fds[1]);
 
 	return gowl_seat_start_async_read(loop, fds[0], max_bytes, timeout_ms,
-	                                  callback, user_data);
+	                                  callback, NULL, user_data);
 }
 
 gboolean
@@ -1883,6 +1922,410 @@ gowl_seat_read_primary_selection_async(
 	return gowl_seat_read_primary_selection_start(self, loop, 0, 0,
 	                                              callback,
 	                                              user_data) != NULL;
+}
+
+/* ------------------------------------------------------------------
+ * Clipboard snapshots: every form of the clipboard, to put back later
+ *
+ * Something that borrows the clipboard -- gabbrev pasting an
+ * expansion, cmacs's edit field pasting a field's new text -- has to
+ * put the person's own clipboard back afterwards.  Saving it as text
+ * lost everything that was not text: a copied screenshot or file came
+ * back as nothing at all, and a rich copy came back flattened.  A
+ * snapshot reads every MIME type the source offers, as bytes, and
+ * remembers whether the source asked not to be kept
+ * (GOWL_SEAT_TRANSIENT_MIME), so a password manager's copy goes back
+ * marked the same way instead of as an ordinary copy the history keeps.
+ * ------------------------------------------------------------------ */
+
+struct _GowlSeatClipboardSnapshot {
+	GPtrArray *mime_types;   /* gchar*, offered order */
+	GPtrArray *data;         /* GBytes*, same order */
+	gboolean   transient;
+};
+
+static GowlSeatClipboardSnapshot *
+gowl_seat_clipboard_snapshot_new(gboolean transient)
+{
+	GowlSeatClipboardSnapshot *snap;
+
+	snap = g_new0(GowlSeatClipboardSnapshot, 1);
+	snap->mime_types = g_ptr_array_new_with_free_func(g_free);
+	snap->data = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)g_bytes_unref);
+	snap->transient = transient;
+	return snap;
+}
+
+/* Takes @bytes. */
+static void
+gowl_seat_clipboard_snapshot_add(GowlSeatClipboardSnapshot *snap,
+                                 const gchar *mime, GBytes *bytes)
+{
+	g_ptr_array_add(snap->mime_types, g_strdup(mime));
+	g_ptr_array_add(snap->data, bytes);
+}
+
+void
+gowl_seat_clipboard_snapshot_free(GowlSeatClipboardSnapshot *snap)
+{
+	if (snap == NULL)
+		return;
+	g_ptr_array_unref(snap->mime_types);
+	g_ptr_array_unref(snap->data);
+	g_free(snap);
+}
+
+gboolean
+gowl_seat_clipboard_snapshot_is_transient(
+	const GowlSeatClipboardSnapshot *snap)
+{
+	g_return_val_if_fail(snap != NULL, FALSE);
+	return snap->transient;
+}
+
+guint
+gowl_seat_clipboard_snapshot_get_n_forms(
+	const GowlSeatClipboardSnapshot *snap)
+{
+	g_return_val_if_fail(snap != NULL, 0);
+	return snap->mime_types->len;
+}
+
+const gchar *
+gowl_seat_clipboard_snapshot_get_mime_type(
+	const GowlSeatClipboardSnapshot *snap,
+	guint                            i)
+{
+	g_return_val_if_fail(snap != NULL, NULL);
+	g_return_val_if_fail(i < snap->mime_types->len, NULL);
+	return g_ptr_array_index(snap->mime_types, i);
+}
+
+GBytes *
+gowl_seat_clipboard_snapshot_get_data(
+	const GowlSeatClipboardSnapshot *snap,
+	guint                            i)
+{
+	g_return_val_if_fail(snap != NULL, NULL);
+	g_return_val_if_fail(i < snap->data->len, NULL);
+	return g_ptr_array_index(snap->data, i);
+}
+
+void
+gowl_seat_set_clipboard_snapshot(
+	GowlSeat                        *self,
+	const GowlSeatClipboardSnapshot *snap,
+	gboolean                         transient
+){
+	g_return_if_fail(GOWL_IS_SEAT(self));
+	g_return_if_fail(snap != NULL);
+
+	if (snap->mime_types->len == 0)
+		return;
+	/* A copy that asked not to be kept goes back asking the same,
+	   whatever the caller would otherwise do */
+	gowl_seat_set_offers_selection(self,
+		(const gchar * const *)snap->mime_types->pdata,
+		(GBytes * const *)snap->data->pdata,
+		snap->mime_types->len, transient || snap->transient);
+}
+
+/* The source's MIME types worth saving, in its order: all of them but
+   the transient hint (which is a flag, recorded in @out_transient), at
+   most GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_FORMS. */
+static gchar **
+source_snapshot_types(struct wlr_data_source *source, gboolean *out_transient)
+{
+	GPtrArray *types;
+	char **mime;
+
+	*out_transient = FALSE;
+	types = g_ptr_array_new();
+	wl_array_for_each(mime, &source->mime_types) {
+		if (*mime == NULL || **mime == '\0')
+			continue;
+		if (strcmp(*mime, GOWL_SEAT_TRANSIENT_MIME) == 0) {
+			*out_transient = TRUE;
+			continue;
+		}
+		if (types->len >= GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_FORMS)
+			continue;
+		g_ptr_array_add(types, g_strdup(*mime));
+	}
+	g_ptr_array_add(types, NULL);
+	return (gchar **)g_ptr_array_free(types, FALSE);
+}
+
+gchar **
+gowl_seat_get_clipboard_mime_types(GowlSeat *self, gboolean *out_transient)
+{
+	struct wlr_seat *seat;
+	gboolean transient = FALSE;
+	gchar **types = NULL;
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), NULL);
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat != NULL && seat->selection_source != NULL)
+		types = source_snapshot_types(seat->selection_source, &transient);
+	if (out_transient != NULL)
+		*out_transient = transient;
+	return types;
+}
+
+gint
+gowl_seat_open_clipboard_mime(GowlSeat *self, const gchar *mime)
+{
+	struct wlr_seat *seat;
+	struct wlr_data_source *source;
+	int fds[2];
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), -1);
+	g_return_val_if_fail(mime != NULL, -1);
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL || seat->selection_source == NULL)
+		return -1;
+	source = seat->selection_source;
+	if (!mime_array_contains(&source->mime_types, mime))
+		return -1;
+	if (pipe(fds) != 0)
+		return -1;
+	wlr_data_source_send(source, mime, fds[1]);
+	/* As gowl_seat_open_clipboard(): the request leaves now */
+	if (seat->display != NULL)
+		wl_display_flush_clients(seat->display);
+	return fds[0];
+}
+
+GBytes *
+gowl_seat_read_selection_fd_bytes(gint fd)
+{
+	GString *buf;
+	gsize len;
+
+	if (fd < 0)
+		return NULL;
+	buf = read_bytes_from_source_pipe(fd);
+	if (buf == NULL)
+		return NULL;
+	len = buf->len;
+	return g_bytes_new_take(g_string_free(buf, FALSE), len);
+}
+
+void
+gowl_seat_clear_clipboard(GowlSeat *self)
+{
+	struct wlr_seat *seat;
+
+	g_return_if_fail(GOWL_IS_SEAT(self));
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL || seat->selection_source == NULL)
+		return;
+	/* Announced by the compositor's set_selection listener, which
+	   announces every clear (on_seat_set_sel) */
+	wlr_seat_set_selection(seat, NULL, wl_display_next_serial(seat->display));
+}
+
+struct _GowlSeatClipboardSnapshotRead {
+	GowlSeat                           *seat;      /* a reference */
+	struct wl_event_loop               *loop;
+	struct wlr_data_source             *source;    /* NULL once gone */
+	struct wl_listener                  source_destroy;
+	gchar                             **types;
+	guint                               next;
+	GowlSeatClipboardSnapshot          *snap;
+	GowlSeatClipboardRead              *current;
+	struct wl_event_source             *kick;
+	gsize                               budget;
+	gint64                              deadline_us;
+	GowlSeatClipboardSnapshotCallback   callback;
+	gpointer                            user_data;
+};
+
+/* Lets go of everything but the snapshot, which is returned. */
+static GowlSeatClipboardSnapshot *
+snapshot_read_release(GowlSeatClipboardSnapshotRead *ctx)
+{
+	GowlSeatClipboardSnapshot *snap;
+
+	if (ctx->current != NULL)
+		gowl_seat_clipboard_read_cancel(ctx->current);
+	ctx->current = NULL;
+	if (ctx->kick != NULL)
+		wl_event_source_remove(ctx->kick);
+	ctx->kick = NULL;
+	if (ctx->source != NULL)
+		wl_list_remove(&ctx->source_destroy.link);
+	ctx->source = NULL;
+	g_strfreev(ctx->types);
+	ctx->types = NULL;
+	g_clear_object(&ctx->seat);
+	snap = ctx->snap;
+	ctx->snap = NULL;
+	return snap;
+}
+
+/* The snapshot is as complete as it will get: to the caller, and the
+   record freed BEFORE the callback, so a callback that drops its handle
+   (or starts another snapshot) touches nothing of this one. */
+static void
+snapshot_read_finish(GowlSeatClipboardSnapshotRead *ctx)
+{
+	GowlSeatClipboardSnapshotCallback callback = ctx->callback;
+	gpointer user_data = ctx->user_data;
+	GowlSeatClipboardSnapshot *snap;
+
+	snap = snapshot_read_release(ctx);
+	g_free(ctx);
+	if (snap != NULL && snap->mime_types->len == 0) {
+		g_message("gowl-seat: no form of the clipboard could be read; "
+		          "nothing saved");
+		gowl_seat_clipboard_snapshot_free(snap);
+		snap = NULL;
+	}
+	callback(snap, user_data);
+}
+
+static void snapshot_read_next(GowlSeatClipboardSnapshotRead *ctx);
+
+/* The clipboard's source went away mid-snapshot: what was read is all
+   there will be (a later source is another clipboard). */
+static void
+snapshot_on_source_destroy(struct wl_listener *listener, void *data)
+{
+	GowlSeatClipboardSnapshotRead *ctx;
+
+	(void)data;
+	ctx = wl_container_of(listener, ctx, source_destroy);
+	wl_list_remove(&ctx->source_destroy.link);
+	ctx->source = NULL;
+}
+
+static void
+snapshot_on_form(GBytes *bytes, gpointer user_data)
+{
+	GowlSeatClipboardSnapshotRead *ctx = user_data;
+	const gchar *mime = ctx->types[ctx->next];
+
+	ctx->current = NULL;
+	if (bytes != NULL) {
+		gsize size = g_bytes_get_size(bytes);
+
+		ctx->budget = size < ctx->budget ? ctx->budget - size : 0;
+		gowl_seat_clipboard_snapshot_add(ctx->snap, mime, bytes);
+	} else {
+		/* Too big, too slow, or refused: that form is left out and
+		   the others still go back */
+		g_message("gowl-seat: clipboard form %s could not be saved; "
+		          "left out", mime);
+	}
+	ctx->next++;
+	snapshot_read_next(ctx);
+}
+
+/* Starts the read of the next form, or finishes. */
+static void
+snapshot_read_next(GowlSeatClipboardSnapshotRead *ctx)
+{
+	while (ctx->types[ctx->next] != NULL) {
+		struct wlr_seat *seat = (struct wlr_seat *)ctx->seat->wlr_seat;
+		gint64 left_ms;
+		int fds[2];
+
+		/* The clipboard changed or its owner went: stop here */
+		if (ctx->source == NULL || seat == NULL
+		    || seat->selection_source != ctx->source)
+			break;
+		left_ms = (ctx->deadline_us - g_get_monotonic_time()) / 1000;
+		if (left_ms <= 0) {
+			g_message("gowl-seat: clipboard snapshot ran out of "
+			          "time; %u form(s) left out",
+			          g_strv_length(ctx->types + ctx->next));
+			break;
+		}
+		if (ctx->budget == 0)
+			break;
+		if (pipe(fds) != 0) {
+			ctx->next++;
+			continue;
+		}
+		wlr_data_source_send(ctx->source, ctx->types[ctx->next], fds[1]);
+		ctx->current = gowl_seat_start_async_read(ctx->loop, fds[0],
+			MIN(ctx->budget, GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES),
+			(guint)left_ms, NULL, snapshot_on_form, ctx);
+		if (ctx->current != NULL)
+			return;
+		ctx->next++;
+	}
+	snapshot_read_finish(ctx);
+}
+
+/* The first read starts from the loop, so the callback is never run
+   from inside gowl_seat_snapshot_clipboard_start(). */
+static void
+snapshot_on_kick(void *data)
+{
+	GowlSeatClipboardSnapshotRead *ctx = data;
+
+	/* An idle source is gone once it has run */
+	ctx->kick = NULL;
+	snapshot_read_next(ctx);
+}
+
+GowlSeatClipboardSnapshotRead *
+gowl_seat_snapshot_clipboard_start(
+	GowlSeat                           *self,
+	struct wl_event_loop               *loop,
+	gsize                               max_bytes,
+	guint                               timeout_ms,
+	GowlSeatClipboardSnapshotCallback   callback,
+	gpointer                            user_data)
+{
+	GowlSeatClipboardSnapshotRead *ctx;
+	struct wlr_seat *seat;
+	gboolean transient;
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), NULL);
+	g_return_val_if_fail(loop != NULL, NULL);
+	g_return_val_if_fail(callback != NULL, NULL);
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL || seat->selection_source == NULL)
+		return NULL;
+
+	ctx = g_new0(GowlSeatClipboardSnapshotRead, 1);
+	ctx->seat = g_object_ref(self);
+	ctx->loop = loop;
+	ctx->source = seat->selection_source;
+	ctx->source_destroy.notify = snapshot_on_source_destroy;
+	wl_signal_add(&ctx->source->events.destroy, &ctx->source_destroy);
+	ctx->types = source_snapshot_types(ctx->source, &transient);
+	ctx->snap = gowl_seat_clipboard_snapshot_new(transient);
+	ctx->budget = max_bytes > 0 ? max_bytes
+	              : GOWL_SEAT_CLIPBOARD_SNAPSHOT_MAX_BYTES;
+	ctx->deadline_us = g_get_monotonic_time() + (gint64)(timeout_ms > 0
+		? timeout_ms : GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS) * 1000;
+	ctx->callback = callback;
+	ctx->user_data = user_data;
+	ctx->kick = wl_event_loop_add_idle(loop, snapshot_on_kick, ctx);
+	if (ctx->kick == NULL) {
+		gowl_seat_clipboard_snapshot_free(snapshot_read_release(ctx));
+		g_free(ctx);
+		return NULL;
+	}
+	return ctx;
+}
+
+void
+gowl_seat_clipboard_snapshot_read_cancel(GowlSeatClipboardSnapshotRead *read)
+{
+	if (read == NULL)
+		return;
+	gowl_seat_clipboard_snapshot_free(snapshot_read_release(read));
+	g_free(read);
 }
 
 void

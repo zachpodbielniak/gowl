@@ -64,6 +64,7 @@
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_gamma_control_v1.h>
 #include <wlr/backend/libinput.h>
+#include <wlr/util/transform.h>
 #include <libinput.h>
 
 /**
@@ -193,11 +194,15 @@ static void on_layout_change      (struct wl_listener *listener, void *data);
 static void on_output_mgr_apply   (struct wl_listener *listener, void *data);
 static void on_output_mgr_test    (struct wl_listener *listener, void *data);
 static void on_xdg_activation_request(struct wl_listener *listener, void *data);
+static void activate_client_as(GowlCompositor *self, GowlClient *c,
+                               gboolean may_focus);
 static void gowl_compositor_publish_output_config(GowlCompositor *self);
 static void on_gpu_reset          (struct wl_listener *listener, void *data);
 static void on_request_cursor     (struct wl_listener *listener, void *data);
 static void on_request_set_sel    (struct wl_listener *listener, void *data);
 static void on_request_set_psel   (struct wl_listener *listener, void *data);
+static void on_seat_set_sel       (struct wl_listener *listener, void *data);
+static void on_seat_set_psel      (struct wl_listener *listener, void *data);
 static void on_request_start_drag (struct wl_listener *listener, void *data);
 static void on_start_drag         (struct wl_listener *listener, void *data);
 static void end_interactive       (GowlCompositor *self, guint32 time_msec);
@@ -297,6 +302,10 @@ static gboolean            client_is_x11   (GowlClient *c);
 static gboolean            client_is_unmanaged(GowlClient *c);
 static gboolean            client_wants_focus (GowlClient *c);
 static gboolean            layer_grab_active  (GowlCompositor *self);
+static void layer_grant_keyboard(GowlCompositor *self, GowlLayerSurface *ls,
+                                 gboolean exclusive);
+static void layer_focus_on_click(GowlCompositor *self,
+                                 struct wlr_surface *surface);
 static struct wlr_surface *client_surface  (GowlClient *c);
 
 /* decoration callbacks */
@@ -308,6 +317,16 @@ static void on_popup_commit           (struct wl_listener *listener, void *data)
 
 /* laptop-lid output management */
 static gboolean read_initial_lid_closed(void);
+static gboolean output_mgr_config_ok(GowlCompositor *self,
+                                     struct wlr_output_configuration_v1 *config);
+
+/* One per switch device: see on_lid_toggle(). */
+typedef struct {
+	GowlCompositor     *compositor;
+	struct wl_listener  toggle;
+	struct wl_listener  destroy;
+} GowlSwitchDevice;
+
 static void on_lid_toggle             (struct wl_listener *listener, void *data);
 static void on_lid_switch_destroy     (struct wl_listener *listener, void *data);
 static void gowl_compositor_update_lid_outputs(GowlCompositor *self);
@@ -351,6 +370,7 @@ static gboolean constraint_resolve_target  (GowlCompositor *self,
                                             gdouble        *y);
 static void     capture_focus_forget       (GowlCompositor *self);
 static void     capture_focus_restore      (GowlCompositor *self);
+static GowlClient *keyboard_focused_client (GowlCompositor *self);
 static GowlClient *client_for_surface      (GowlCompositor *self,
                                             struct wlr_surface *surface);
 static void     absolute_motion_note       (GowlCompositor *self,
@@ -411,6 +431,12 @@ static GowlMonitor *xytomon       (GowlCompositor *self,
 /* Macros ported from dwl */
 /* Least travel, in layout pixels, for a configured swipe to count. */
 #define GOWL_GESTURE_SWIPE_THRESHOLD (60.0)
+
+/* The data of every xdg-activation token gowl mints for its own
+ * launches (gowl_compositor_launch_environ()): the address of this
+ * byte, which no client-made token (data NULL) can carry. */
+static gchar gowl_activation_token_mark;
+#define GOWL_ACTIVATION_TOKEN_OURS ((void *)&gowl_activation_token_mark)
 
 #define VISIBLEON(C, M)  ((M) && (C)->mon == (M) && \
 	((C)->isoverlay ? (C)->overlay_visible : \
@@ -516,6 +542,8 @@ remove_compositor_listeners(GowlCompositor *self)
 	listener_remove(&self->request_cursor);
 	listener_remove(&self->request_set_sel);
 	listener_remove(&self->request_set_psel);
+	listener_remove(&self->seat_set_sel);
+	listener_remove(&self->seat_set_psel);
 	listener_remove(&self->request_start_drag);
 	listener_remove(&self->start_drag);
 	listener_remove(&self->drag_destroy);
@@ -579,6 +607,16 @@ gowl_compositor_dispose(GObject *object)
 
 	/* Release GObject sub-object wrappers */
 	g_clear_object(&self->seat);
+	/* A GowlCursor can outlive us: (gowl-cursor) in cmacs, or a module,
+	 * holds a reference.  Its mode getter and setter read through
+	 * these, so they go before the compositor does; with them NULL the
+	 * getter answers from the object's own field and the setter is a
+	 * no-op. */
+	if (self->cursor_obj != NULL) {
+		self->cursor_obj->compositor      = NULL;
+		self->cursor_obj->wlr_cursor      = NULL;
+		self->cursor_obj->xcursor_manager = NULL;
+	}
 	g_clear_object(&self->cursor_obj);
 	g_clear_object(&self->kb_group_obj);
 	/* The tray's bus thread holds a source on the event loop that is
@@ -1500,6 +1538,8 @@ gowl_compositor_get_config(GowlCompositor *self)
  * other output-callback code further down. */
 static void
 apply_monitor_yaml_config(GowlCompositor *self, GowlMonitor *m);
+static gboolean
+monitor_lid_holds_off(GowlCompositor *self, GowlMonitor *m);
 
 /**
  * gowl_compositor_apply_monitor_configs:
@@ -2037,8 +2077,18 @@ lock_cover_sync(GowlCompositor *self)
 		 * backdrop over every screen for the whole lock. */
 		if (!m->wlr_output->enabled)
 			continue;
-		if (!gowl_frame_sink_has_frame(self->lock_sink,
-		                               m->wlr_output->name))
+		/* Where the frame IS, not only that there is one: it keeps
+		 * the box of its last push, so after a mode, scale,
+		 * transform or position change made while locked the newly
+		 * exposed part of the output showed the desktop until the
+		 * producer -- a timer on Emacs's main thread, which may be
+		 * busy or hung -- pushed a frame of the new size.  The
+		 * backdrop now comes back here, in the compositor, on the
+		 * resize itself (backdrops_sync() runs after m->m changed). */
+		if (!gowl_frame_sink_covers(self->lock_sink,
+		                            m->wlr_output->name,
+		                            m->m.x, m->m.y,
+		                            m->m.width, m->m.height))
 			covered = FALSE;
 	}
 	wlr_scene_node_set_enabled(&self->locked_bg->node, !covered);
@@ -2155,18 +2205,57 @@ on_recording_changed(GowlInputRecorder *recorder,
 static void
 recording_note(GowlCompositor *self, const GowlRecordedEvent *event)
 {
-	GowlClient  *focused;
-	const gchar *app_id;
-	const gchar *title;
-	const gchar *reason;
+	GowlClient         *focused;
+	struct wlr_surface *surface;
+	const gchar        *app_id = NULL;
+	const gchar        *title = NULL;
+	const gchar        *reason;
 
 	if (self->input_recorder == NULL
 	    || !gowl_input_recorder_is_active(self->input_recorder))
 		return;
 
-	focused = focustop(self, self->selmon);
-	app_id  = focused != NULL ? gowl_client_get_app_id(focused) : NULL;
-	title   = focused != NULL ? gowl_client_get_title(focused) : NULL;
+	/*
+	 * Judged by where the keyboard really goes -- the seat's focused
+	 * surface -- and not by the top window of the selected monitor.
+	 * Those differ exactly when it matters: a keyboard-interactive
+	 * layer surface (a prompt, a launcher), an X11 popup holding a
+	 * grab.  The deny list was matched against the unrelated window
+	 * underneath, which passed.  A layer surface is judged by its
+	 * namespace; a bar panel's own text field holds the recorder
+	 * private itself (gowl_input_recorder_hold_private()).
+	 */
+	surface = self->wlr_seat != NULL
+	          ? self->wlr_seat->keyboard_state.focused_surface : NULL;
+	focused = surface != NULL ? keyboard_focused_client(self) : NULL;
+	/* A subsurface or an xdg popup belongs to the window it hangs
+	 * off: walk up to it (bounded; popups nest a few levels). */
+	if (focused == NULL && surface != NULL) {
+		gint depth;
+
+		for (depth = 0; depth < 16; depth++) {
+			struct wlr_xdg_popup *popup;
+
+			surface = wlr_surface_get_root_surface(surface);
+			focused = client_for_surface(self, surface);
+			if (focused != NULL)
+				break;
+			popup = wlr_xdg_popup_try_from_wlr_surface(surface);
+			if (popup == NULL || popup->parent == NULL)
+				break;
+			surface = popup->parent;
+		}
+	}
+	if (focused != NULL) {
+		app_id = gowl_client_get_app_id(focused);
+		title  = gowl_client_get_title(focused);
+	} else if (surface != NULL) {
+		struct wlr_layer_surface_v1 *ls;
+
+		ls = wlr_layer_surface_v1_try_from_wlr_surface(surface);
+		if (ls != NULL)
+			app_id = ls->namespace;
+	}
 
 	reason = gowl_input_recorder_suppress_reason(
 		self->input_recorder, self->locked, app_id, title);
@@ -2195,6 +2284,48 @@ recording_note_motion(GowlCompositor *self, gdouble dx, gdouble dy)
 	rec.x    = self->wlr_cursor->x;
 	rec.y    = self->wlr_cursor->y;
 	recording_note(self, &rec);
+}
+
+/**
+ * gowl_compositor_note_input_activity:
+ * @self: a #GowlCompositor
+ *
+ * One funnel for "the user did something".  It used to be called from
+ * the key, button and wheel paths only, so a mouse move did not wake
+ * outputs dpms had switched off, ext-idle-notify clients saw a seat in
+ * use with only the mouse or a pen as idle, and the screenlock module's
+ * auto-lock (reset from the key path alone) locked the session in the
+ * face of someone reading and scrolling.  Motion, gestures and tablet
+ * tools call it too now.
+ *
+ * Cheap enough for every motion event: a couple of timer updates and a
+ * walk of the (usually one) lock handlers.  The lock handlers are told
+ * only while unlocked -- activity on the lock screen must not re-arm an
+ * auto-lock that has already fired.
+ *
+ * Input a program injected (gowl_compositor_inject_*(): an agent's
+ * desktop tools, broadcast, macros, a hotkey's Send) is NOT presence
+ * and is ignored here: an agent working the desktop, or a stuck
+ * injector, must not keep an unattended session from auto-locking, nor
+ * wake outputs dpms has turned off.  The RemoteDesktop/KVM ingress is a
+ * person at another keyboard and notes itself through
+ * gowl_compositor_note_remote_presence().
+ */
+void
+gowl_compositor_note_input_activity(GowlCompositor *self)
+{
+	if (self->inject_depth > 0)
+		return;
+	gowl_compositor_note_remote_presence(self);
+}
+
+void
+gowl_compositor_note_remote_presence(GowlCompositor *self)
+{
+	if (self->idle_mgr != NULL)
+		gowl_idle_manager_note_activity(self->idle_mgr);
+	if (!self->locked && self->module_mgr != NULL)
+		gowl_module_manager_notify_lock_activity(self->module_mgr);
 }
 
 /**
@@ -2274,8 +2405,29 @@ on_recording_config_notify(GObject    *config,
 /* ---------------------------------------------------------------
  * Input injection (RemoteDesktop portal backend).  These synthesize
  * input as if from a real device, driving the cursor + seat directly.
- * Used only by the gowl-input-capture protocol's inject object.
+ * Used by the gowl-input-capture protocol's inject object (which also
+ * notes presence) and by embedders (cmacs's agent tools, broadcast,
+ * macros), whose input does not count as presence: inject_depth.
  * --------------------------------------------------------------- */
+
+/*
+ * Every caller of compositor_handle_key() records the physical key it
+ * is deciding for the length of the call, so a module key handler --
+ * told only the keysym -- can ask (gowl_compositor_get_current_keycode()):
+ * an overlay matches a release to the press it swallowed by key, since
+ * Shift or AltGr let go first changes the release's keysym
+ * (gowl-key-claims.h).  Returns the previous value for the caller to
+ * put back: a bind run inside the decision can inject a key of its own.
+ */
+static guint32
+current_keycode_enter(GowlCompositor *self, guint32 keycode)
+{
+	guint32 prev;
+
+	prev = self->current_keycode;
+	self->current_keycode = keycode + 1;
+	return prev;
+}
 
 /* Monotonic milliseconds for synthesized input event timestamps. */
 static guint32
@@ -2316,6 +2468,7 @@ gowl_compositor_inject_pointer_motion(
 	 * locked the pointer reads THIS and nothing else, so an injected
 	 * motion that skipped it left a locked client with no input at all.
 	 */
+	self->inject_depth++;
 	relative_pointer_send(self, inject_now_msec(), dx, dy, dx, dy);
 
 	/* And the cursor only where it is allowed to go.  Injected motion is
@@ -2333,6 +2486,7 @@ gowl_compositor_inject_pointer_motion(
 	}
 
 	gowl_compositor_motionnotify(self, inject_now_msec());
+	self->inject_depth--;
 	gowl_compositor_inject_frame(self);
 }
 
@@ -2358,10 +2512,12 @@ gowl_compositor_inject_pointer_motion_absolute(
 		gdouble tx = extents.x + nx * extents.width;
 		gdouble ty = extents.y + ny * extents.height;
 
+		self->inject_depth++;
 		compositor_handle_motion_absolute(self, NULL, tx, ty,
 		                                  inject_now_msec(), NULL, NULL);
 		gowl_compositor_motionnotify(self, inject_now_msec());
 		absolute_motion_note(self, tx, ty);
+		self->inject_depth--;
 	}
 	gowl_compositor_inject_frame(self);
 }
@@ -2455,10 +2611,12 @@ gowl_compositor_inject_pointer_warp(
 	 * the edge rather than be dropped.  Losing a pointer to a rounding
 	 * disagreement is a much worse failure than a pixel of clamping.
 	 */
+	self->inject_depth++;
 	compositor_handle_motion_absolute(self, NULL, x, y, inject_now_msec(),
 	                                  NULL, NULL);
 	gowl_compositor_motionnotify(self, inject_now_msec());
 	absolute_motion_note(self, x, y);
+	self->inject_depth--;
 	gowl_compositor_inject_frame(self);
 }
 
@@ -2485,10 +2643,12 @@ gowl_compositor_inject_button(
 	 * compositor_handle_button() forwards to the seat itself when
 	 * nothing claims the click, so the pass-through case is unchanged.
 	 */
+	self->inject_depth++;
 	compositor_handle_button(self, button,
 		pressed ? WL_POINTER_BUTTON_STATE_PRESSED
 		        : WL_POINTER_BUTTON_STATE_RELEASED,
 		inject_now_msec(), TRUE);
+	self->inject_depth--;
 	/* Self-framing: a sender that never emits a frame of its own still
 	   produces clicks the client can act on. */
 	gowl_compositor_inject_frame(self);
@@ -2541,6 +2701,7 @@ gowl_compositor_inject_key(
 	gboolean        pressed
 ){
 	struct wlr_keyboard *kb;
+	guint32 prev_code;
 
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 
@@ -2605,10 +2766,14 @@ gowl_compositor_inject_key(
 	 * compositor_handle_key() forwards to the client itself when
 	 * nothing claims the key, so the pass-through case is unchanged.
 	 */
+	self->inject_depth++;
+	prev_code = current_keycode_enter(self, keycode);
 	compositor_handle_key(self, kb, keycode,
 		pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
 		        : WL_KEYBOARD_KEY_STATE_RELEASED,
 		inject_now_msec(), TRUE);
+	self->current_keycode = prev_code;
+	self->inject_depth--;
 }
 
 void
@@ -3070,12 +3235,19 @@ gowl_compositor_is_locked(GowlCompositor *self)
  * resolved again, which while locked finds a lock surface or nothing
  * (see xytonode()), so the window that had it is sent leave rather than
  * the next click.
+ *
+ * Pens first: a stroke holds wlroots' implicit tool grab, which kept
+ * sending every pen motion, pressure change and barrel button to the
+ * window behind the lock until the pen was lifted.  Each is ended the
+ * way it went down and the tool taken out of proximity; the hit test
+ * then routes the pen to the lock surface like the mouse.
  */
 static void
 lock_take_pointer(GowlCompositor *self)
 {
 	if (self->wlr_seat == NULL || self->wlr_cursor == NULL)
 		return;
+	gowl_tablet_end_strokes(self, 0);
 	end_interactive(self, 0);
 	gowl_compositor_motionnotify(self, 0);
 }
@@ -3657,9 +3829,12 @@ gowl_compositor_lock_session(GowlCompositor *self)
  * The sleep inhibitor is taken when the compositor starts, so turning
  * the setting off afterwards -- from Lisp, from a reload -- would
  * otherwise leave the inhibitor held and the machine still locking
- * before a suspend.  Restarting the client is heavier than flipping a
- * flag, but this is a setting somebody changes once, and it keeps the
- * inhibitor's lifetime tied to one place.
+ * before a suspend.  The bus thread is asked to take or drop it; it is
+ * never stopped and joined here, because this runs on the compositor
+ * thread (under cmacs, under the gowl lock) and the join waits for
+ * whatever the bus thread is doing -- its startup's synchronous bus
+ * calls, or a suspend's wait for the lock this very thread must put
+ * up.  Unchanged, it does nothing.
  */
 void
 gowl_compositor_apply_lock_config(GowlCompositor *self)
@@ -3672,8 +3847,7 @@ gowl_compositor_apply_lock_config(GowlCompositor *self)
 		return;
 	inhibit = self->config == NULL
 		|| gowl_config_get_lock_on_suspend(self->config);
-	gowl_logind_stop(self->logind);
-	gowl_logind_start(self->logind, inhibit);
+	gowl_logind_set_inhibit_sleep(self->logind, inhibit);
 }
 
 /**
@@ -4242,41 +4416,68 @@ gowl_compositor_emit_stage_changed(
 }
 
 /*
- * screenshot_normalize:
- * @pixels: a copy of a buffer's pixels, 4 bytes each
+ * screenshot_pack:
+ * @data: a buffer's pixels, as wlr_buffer_begin_data_ptr_access()
+ *   handed them over
  * @width: its width in pixels
  * @height: its height in pixels
  * @stride: its stride in bytes
  * @fmt: the DRM format the buffer said it is
  *
  * Every screenshot is ARGB8888 ([B, G, R, A] in memory, cairo's
- * ARGB32) from here on.  A buffer read straight from memory is in
- * whatever format it has, and an X format's fourth byte is padding,
- * not alpha: a pixman output is XRGB8888, so an XRGB8888 client
- * (Xwayland, weston-simple-shm) copied into it left that byte at 0,
- * and the screenshot came out fully transparent where the window was.
- * X formats get an opaque alpha; the ABGR/XBGR byte orders get their
- * red and blue swapped.
+ * ARGB32), tightly packed (stride = width * 4), from here on: every
+ * consumer -- gowl_compositor_save_png(), the IPC result, the
+ * screenshot module, the recorder's ffmpeg pipe -- reads width * 4
+ * bytes a row.  A buffer read straight from memory is in whatever
+ * format it has.  A client may attach an RGB565 or BGR888 shm buffer
+ * (the renderers accept them), and copying that verbatim handed every
+ * consumer a buffer half or three quarters the size it reads: a heap
+ * over-read, into a PNG a model was then shown.  So only the four
+ * 8888 formats are copied here, and anything else returns %NULL for
+ * the caller to read through the renderer in ARGB8888 instead.
+ *
+ * An X format's fourth byte is padding, not alpha: a pixman output is
+ * XRGB8888, so an XRGB8888 client (Xwayland, weston-simple-shm) copied
+ * into it left that byte at 0, and the screenshot came out fully
+ * transparent where the window was.  X formats get an opaque alpha;
+ * the ABGR/XBGR byte orders get their red and blue swapped.
+ *
+ * Returns: (transfer full) (nullable): width * height * 4 bytes, or
+ *   %NULL when @fmt is not an 8888 format or the sizes are nonsense
  */
-static void
-screenshot_normalize(
-	guint8   *pixels,
-	gint      width,
-	gint      height,
-	size_t    stride,
-	uint32_t  fmt
+static guint8 *
+screenshot_pack(
+	const void *data,
+	gint        width,
+	gint        height,
+	size_t      stride,
+	uint32_t    fmt
 ){
 	gboolean opaque;
 	gboolean swap;
+	guint8 *pixels;
+	gsize row_bytes;
 	gint x, y;
+
+	if (fmt != DRM_FORMAT_ARGB8888 && fmt != DRM_FORMAT_XRGB8888 &&
+	    fmt != DRM_FORMAT_ABGR8888 && fmt != DRM_FORMAT_XBGR8888)
+		return NULL;
+	if (width <= 0 || height <= 0)
+		return NULL;
+	row_bytes = (gsize)width * 4;
+	if (stride < row_bytes)
+		return NULL;
 
 	opaque = fmt == DRM_FORMAT_XRGB8888 || fmt == DRM_FORMAT_XBGR8888;
 	swap = fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888;
-	if (!opaque && !swap)
-		return;
+	pixels = g_malloc(row_bytes * (gsize)height);
 	for (y = 0; y < height; y++) {
-		guint8 *row = pixels + (gsize)y * stride;
+		guint8 *row = pixels + (gsize)y * row_bytes;
 
+		memcpy(row, (const guint8 *)data + (gsize)y * stride,
+		       row_bytes);
+		if (!opaque && !swap)
+			continue;
 		for (x = 0; x < width; x++) {
 			guint8 *px = row + (gsize)x * 4;
 
@@ -4290,6 +4491,124 @@ screenshot_normalize(
 				px[3] = 0xff;
 		}
 	}
+	return pixels;
+}
+
+/*
+ * screenshot_read_texture:
+ * @tex: a texture
+ *
+ * Reads @tex back as tightly packed ARGB8888 through the renderer,
+ * whatever the format of the buffer behind it.
+ *
+ * Returns: (transfer full) (nullable): width * height * 4 bytes
+ */
+static guint8 *
+screenshot_read_texture(
+	struct wlr_texture *tex
+){
+	struct wlr_texture_read_pixels_options opts;
+	guint8 *pixels;
+	size_t stride;
+
+	if (tex == NULL || tex->width == 0 || tex->height == 0)
+		return NULL;
+	stride = (size_t)tex->width * 4;
+	pixels = g_malloc(stride * (size_t)tex->height);
+	memset(&opts, 0, sizeof(opts));
+	opts.data   = pixels;
+	opts.format = DRM_FORMAT_ARGB8888;
+	opts.stride = (uint32_t)stride;
+	if (!wlr_texture_read_pixels(tex, &opts)) {
+		g_free(pixels);
+		return NULL;
+	}
+	return pixels;
+}
+
+/*
+ * screenshot_upright:
+ * @output: (nullable): the output the pixels were rendered for
+ * @pixels: (transfer full): the output buffer, packed ARGB8888, in
+ *   the buffer's own (native) orientation
+ * @width: (inout): the buffer's width on entry, the picture's on return
+ * @height: (inout): the buffer's height on entry, the picture's on return
+ *
+ * An output's buffer has the output transform already applied: on a
+ * quarter-turned 1080x1920 panel it is 1920x1080 and sideways.  Every
+ * screenshot reader works in layout (logical) coordinates -- the
+ * region crop, screenshot_all's placement, the recorder, pick-colour
+ * and OCR -- so this undoes the transform once, here, as
+ * gowl_fx_capture() does for the fx captures.
+ *
+ * wlr_scene places a logical box in the buffer with
+ * wlr_box_transform(box, invert(transform), logical size), so the same
+ * call answers where an upright pixel came from; since every transform
+ * is an axis swap plus reflections, that mapping is affine and three
+ * calls (the origin and one step along each axis) give all of it.
+ *
+ * Returns: (transfer full): the upright picture as a #GBytes
+ */
+static GBytes *
+screenshot_upright(
+	struct wlr_output *output,
+	guint8            *pixels,
+	gint              *width,
+	gint              *height
+){
+	enum wl_output_transform t;
+	enum wl_output_transform inv;
+	struct wlr_box o, sx, sy, in;
+	guint32 *src, *dst;
+	gint bw, bh, lw, lh;
+	gint ux, uy;
+	glong ax, ay, dxx, dxy, dyx, dyy;
+
+	bw = *width;
+	bh = *height;
+	t = output != NULL ? output->transform : WL_OUTPUT_TRANSFORM_NORMAL;
+	if (t == WL_OUTPUT_TRANSFORM_NORMAL || bw <= 0 || bh <= 0)
+		return g_bytes_new_take(pixels, (gsize)bw * 4 * (gsize)bh);
+
+	/* Odd transforms are the quarter turns, which swap the axes. */
+	lw = (t & WL_OUTPUT_TRANSFORM_90) ? bh : bw;
+	lh = (t & WL_OUTPUT_TRANSFORM_90) ? bw : bh;
+	inv = wlr_output_transform_invert(t);
+
+	in.x = 0; in.y = 0; in.width = 1; in.height = 1;
+	wlr_box_transform(&o, &in, inv, lw, lh);
+	in.x = lw > 1 ? 1 : 0;
+	wlr_box_transform(&sx, &in, inv, lw, lh);
+	in.x = 0;
+	in.y = lh > 1 ? 1 : 0;
+	wlr_box_transform(&sy, &in, inv, lw, lh);
+	ax = o.x;
+	ay = o.y;
+	dxx = sx.x - o.x;
+	dxy = sx.y - o.y;
+	dyx = sy.x - o.x;
+	dyy = sy.y - o.y;
+
+	src = (guint32 *)pixels;
+	dst = g_malloc((gsize)lw * 4 * (gsize)lh);
+	for (uy = 0; uy < lh; uy++) {
+		for (ux = 0; ux < lw; ux++) {
+			glong nx = ax + ux * dxx + uy * dyx;
+			glong ny = ay + ux * dxy + uy * dyy;
+
+			/* Cannot be outside for a real transform; a guard
+			 * costs less than trusting that. */
+			if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) {
+				dst[(gsize)uy * lw + ux] = 0;
+				continue;
+			}
+			dst[(gsize)uy * lw + ux] = src[(gsize)ny * bw + nx];
+		}
+	}
+	g_free(pixels);
+	*width = lw;
+	*height = lh;
+	return g_bytes_new_take(dst, (gsize)lw * 4 * (gsize)lh);
 }
 
 /**
@@ -4320,8 +4639,10 @@ gowl_compositor_read_scene_output(
 		struct wlr_buffer *buffer;
 		void *data;
 		uint32_t fmt;
-		size_t stride, size;
+		size_t stride;
 		guint8 *pixels;
+		GBytes *shot;
+		gint bw, bh;
 
 		if (so == NULL) {
 			if (width != NULL)  *width  = 0;
@@ -4363,52 +4684,38 @@ gowl_compositor_read_scene_output(
 
 		buffer = state.buffer;
 
-		if (width != NULL)  *width  = buffer->width;
-		if (height != NULL) *height = buffer->height;
+		bw = buffer->width;
+		bh = buffer->height;
+		pixels = NULL;
 
-		/* Try direct CPU readback first (works for SHM buffers) */
+		/* Try direct CPU readback first (works for SHM buffers).  A
+		 * 10-bit or other non-8888 swapchain is not copied as is
+		 * (screenshot_pack refuses it): it falls through to the
+		 * texture read, which converts to ARGB8888. */
 		if (wlr_buffer_begin_data_ptr_access(buffer,
 		        WLR_BUFFER_DATA_PTR_ACCESS_READ,
 		        &data, &fmt, &stride)) {
-			size = stride * (size_t)buffer->height;
-			pixels = g_malloc(size);
-			memcpy(pixels, data, size);
+			pixels = screenshot_pack(data, bw, bh, stride, fmt);
 			wlr_buffer_end_data_ptr_access(buffer);
-			screenshot_normalize(pixels, buffer->width, buffer->height,
-			                     stride, fmt);
-			wlr_output_state_finish(&state);
-			return g_bytes_new_take(pixels, size);
 		}
 
 		/* Fallback: GPU texture readback (for DMA-BUF / nested) */
-		{
+		if (pixels == NULL) {
 			struct wlr_texture *tex;
 
 			tex = wlr_texture_from_buffer(self->renderer, buffer);
-			if (tex != NULL) {
-				struct wlr_texture_read_pixels_options opts;
-
-				stride = (size_t)buffer->width * 4;
-				size   = stride * (size_t)buffer->height;
-				pixels = g_malloc(size);
-
-				memset(&opts, 0, sizeof(opts));
-				opts.data   = pixels;
-				opts.format = DRM_FORMAT_ARGB8888;
-				opts.stride = (uint32_t)stride;
-
-				if (wlr_texture_read_pixels(tex, &opts)) {
-					wlr_texture_destroy(tex);
-					wlr_output_state_finish(&state);
-					return g_bytes_new_take(pixels, size);
-				}
-
-				g_free(pixels);
+			pixels = screenshot_read_texture(tex);
+			if (tex != NULL)
 				wlr_texture_destroy(tex);
-			}
 		}
 
 		wlr_output_state_finish(&state);
+		if (pixels != NULL) {
+			shot = screenshot_upright(so->output, pixels, &bw, &bh);
+			if (width != NULL)  *width  = bw;
+			if (height != NULL) *height = bh;
+			return shot;
+		}
 		if (width != NULL)  *width  = 0;
 		if (height != NULL) *height = 0;
 		g_set_error_literal(error, G_IO_ERROR,
@@ -4480,8 +4787,9 @@ gowl_compositor_screenshot_output(
  *
  * Captures a screenshot of a specific client surface.
  *
- * Returns: (transfer full) (nullable): a #GBytes containing RGBA
- *   pixel data, or %NULL on error
+ * Returns: (transfer full) (nullable): a #GBytes of ARGB8888 pixels,
+ *   tightly packed (width * height * 4 bytes, whatever format the
+ *   client's buffer is in), or %NULL on error
  */
 GBytes *
 gowl_compositor_screenshot_client(
@@ -4518,29 +4826,39 @@ gowl_compositor_screenshot_client(
 	}
 
 	buffer = &surface->buffer->base;
+	pixels = NULL;
 
-	if (!wlr_buffer_begin_data_ptr_access(buffer,
+	/* The client chose this buffer's format.  An 8888 shm buffer is
+	 * copied straight out; anything else (RGB565, BGR888, 10-bit, a
+	 * dmabuf) is read through the surface's texture in ARGB8888, so
+	 * the result is always width * height * 4 bytes, packed. */
+	if (wlr_buffer_begin_data_ptr_access(buffer,
 	        WLR_BUFFER_DATA_PTR_ACCESS_READ,
 	        &data, &fmt, &stride)) {
+		pixels = screenshot_pack(data, buffer->width, buffer->height,
+		                         stride, fmt);
+		wlr_buffer_end_data_ptr_access(buffer);
+	}
+	if (pixels == NULL) {
+		struct wlr_texture *tex;
+
+		tex = wlr_surface_get_texture(surface);
+		if (tex != NULL && (gint)tex->width == buffer->width &&
+		    (gint)tex->height == buffer->height)
+			pixels = screenshot_read_texture(tex);
+	}
+	if (pixels == NULL) {
 		if (width != NULL)  *width  = 0;
 		if (height != NULL) *height = 0;
 		g_set_error_literal(error, G_IO_ERROR,
 		                    G_IO_ERROR_FAILED,
-		                    "Cannot access client buffer data");
+		                    "Cannot read the client's buffer");
 		return NULL;
 	}
 
 	if (width != NULL)  *width  = buffer->width;
 	if (height != NULL) *height = buffer->height;
-
-	/* Copy pixel data — 4 bytes per pixel (ARGB/XRGB). */
-	size = stride * (size_t)buffer->height;
-	pixels = g_malloc(size);
-	memcpy(pixels, data, size);
-
-	wlr_buffer_end_data_ptr_access(buffer);
-	screenshot_normalize(pixels, buffer->width, buffer->height, stride, fmt);
-
+	size = (size_t)buffer->width * 4 * (size_t)buffer->height;
 	return g_bytes_new_take(pixels, size);
 }
 
@@ -4931,6 +5249,20 @@ gowl_compositor_save_png(
 	g_return_val_if_fail(path != NULL, FALSE);
 
 	src = g_bytes_get_data(rgba_data, &src_size);
+
+	/* The sizes come from callers that cannot all be trusted to agree
+	 * with the data (a Lisp DEFUN takes all three as arguments): a 0
+	 * height divided below, and a height or width larger than the
+	 * data read past its end row by row.  Every row is width * 4
+	 * bytes, so the data must hold at least height of them. */
+	if (width <= 0 || height <= 0 || width > 32767 || height > 32767 ||
+	    src_size / (gsize)height < (gsize)width * 4) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+		            "screenshot data (%" G_GSIZE_FORMAT " bytes) does "
+		            "not hold a %dx%d ARGB8888 image",
+		            src_size, width, height);
+		return FALSE;
+	}
 	src_stride = (gint)(src_size / (gsize)height);
 
 	surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
@@ -5325,8 +5657,12 @@ gowl_compositor_start(
 	LISTEN(&self->xdg_shell->events.new_popup,
 	       &self->new_xdg_popup, on_new_xdg_popup);
 
-	/* 10. Layer shell (panels, overlays) */
-	self->layer_shell = wlr_layer_shell_v1_create(self->wl_display, 3);
+	/* 10. Layer shell (panels, overlays).  Version 4 is on_demand
+	 * keyboard interactivity, which gowl handles as the protocol means
+	 * it (focus when picked, no grab: layer_grant_keyboard).  At 3 a
+	 * panel or drawer that wants on_demand could only ask for
+	 * exclusive, and then held the keyboard for as long as it was up. */
+	self->layer_shell = wlr_layer_shell_v1_create(self->wl_display, 4);
 	LISTEN(&self->layer_shell->events.new_surface,
 	       &self->new_layer_surface, on_new_layer_surface);
 
@@ -5455,6 +5791,13 @@ gowl_compositor_start(
 	       &self->request_set_sel, on_request_set_sel);
 	LISTEN(&self->wlr_seat->events.request_set_primary_selection,
 	       &self->request_set_psel, on_request_set_psel);
+	/* A selection cleared without a request -- its owner exited or
+	 * destroyed its source -- is announced from here (see
+	 * on_seat_set_sel()). */
+	LISTEN(&self->wlr_seat->events.set_selection,
+	       &self->seat_set_sel, on_seat_set_sel);
+	LISTEN(&self->wlr_seat->events.set_primary_selection,
+	       &self->seat_set_psel, on_seat_set_psel);
 	LISTEN(&self->wlr_seat->events.request_start_drag,
 	       &self->request_start_drag, on_request_start_drag);
 	LISTEN(&self->wlr_seat->events.start_drag,
@@ -5506,6 +5849,7 @@ gowl_compositor_start(
 	self->cursor_obj = gowl_cursor_new();
 	self->cursor_obj->wlr_cursor      = self->wlr_cursor;
 	self->cursor_obj->xcursor_manager = self->xcursor_mgr;
+	self->cursor_obj->compositor      = self;
 
 	self->kb_group_obj = gowl_keyboard_group_new();
 	self->kb_group_obj->wlr_group = self->wlr_kb_group;
@@ -5607,6 +5951,7 @@ gowl_compositor_start(
 		struct wlr_xdg_activation_v1 *act;
 
 		act = wlr_xdg_activation_v1_create(self->wl_display);
+		self->xdg_activation = act;
 		if (act != NULL) {
 			LISTEN(&act->events.request_activate,
 			       &self->xdg_activation_request,
@@ -6205,6 +6550,51 @@ gowl_compositor_apply_frame_geometry(
 	gowl_effects_client_placed(self, c);
 }
 
+/*
+ * client_place_popups:
+ *
+ * Puts @c's popup tree where its content is.  @c->scene_surface's
+ * origin is the window geometry origin (wlr_scene_xdg_surface offsets
+ * the surface inside it), which is what an xdg popup's position is
+ * relative to; every place that moves the content calls this after.
+ */
+static void
+client_place_popups(GowlClient *c)
+{
+	if (c->popups == NULL || c->scene_surface == NULL)
+		return;
+	wlr_scene_node_set_position(&c->popups->node,
+		c->scene_surface->node.x, c->scene_surface->node.y);
+	/* Moving the content is also when a decorator redraws its frame. */
+	wlr_scene_node_raise_to_top(&c->popups->node);
+}
+
+/*
+ * raise_all_client_popups:
+ *
+ * Puts every window's popup tree back on top of its frame.  Modules
+ * draw into c->scene too -- floatdesk's title bar, a decorator's frame
+ * -- and they raise their own node to the top whenever they redraw
+ * (a title change, a focus change, an arrange), which put it over any
+ * menu the window had open: the part of a header-bar menu that hung
+ * over the title bar vanished behind it and its clicks went to the
+ * bar.  Run after each signal those redraws hang off, so the popups
+ * are last whatever a handler restacked; a raise of a node that is
+ * already on top costs nothing.
+ */
+static void
+raise_all_client_popups(GowlCompositor *self)
+{
+	GList *l;
+
+	for (l = self->clients; l != NULL; l = l->next) {
+		GowlClient *c = (GowlClient *)l->data;
+
+		if (c->popups != NULL)
+			wlr_scene_node_raise_to_top(&c->popups->node);
+	}
+}
+
 gboolean
 gowl_compositor_clip_client_geometry(GowlCompositor *self, GowlClient *c, const struct wlr_box *box)
 {
@@ -6241,6 +6631,7 @@ gowl_compositor_clip_client_geometry(GowlCompositor *self, GowlClient *c, const 
 	clip.y += gy - content.y;
 	wlr_scene_node_set_position(&c->scene_surface->node,
 		content.x - visible.x, content.y - visible.y);
+	client_place_popups(c);
 	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
 	wlr_scene_node_set_enabled(&c->scene_surface->node, TRUE);
 	return TRUE;
@@ -6281,6 +6672,12 @@ resize_client(
 	    && (interact || c->isfloating || c->isfullscreen
 	        || !gowl_layout_allows_overflow(self, c->mon)))
 		applybounds(c, bbox);
+	/* A layout allowed to overflow the output (scrolling) skips
+	 * applybounds, and with it the one minimum size every other path
+	 * gets: a narrow column under wide gaps came out smaller than its
+	 * own borders, and the content size below went negative. */
+	c->geom.width = MAX(c->geom.width, 1 + 2 * (gint)c->bw);
+	c->geom.height = MAX(c->geom.height, 1 + 2 * (gint)c->bw);
 
 	/* A scene-effect provider may own presentation, while the client
 	 * still receives exactly one configure for the final layout size. */
@@ -6295,6 +6692,7 @@ resize_client(
 	top = GOWL_CLIENT_INSET_TOP(c);
 	wlr_scene_node_set_position(&c->scene_surface->node, c->bw,
 	                            (gint)c->bw + top);
+	client_place_popups(c);
 
 	/* Send configure to the underlying surface */
 #ifdef GOWL_HAVE_XWAYLAND
@@ -6312,7 +6710,7 @@ resize_client(
 	} else
 #endif
 	{
-		gint cw = c->geom.width - 2 * (gint)c->bw;
+		gint cw = MAX(1, c->geom.width - 2 * (gint)c->bw);
 		gint ch = MAX(1, c->geom.height - 2 * (gint)c->bw - top);
 
 		/* A pointer MOVE tells an xdg client nothing -- it has no
@@ -6455,6 +6853,7 @@ setfullscreen(
 	gboolean        fullscreen
 ){
 	gint border_width;
+	gboolean was_fullscreen;
 
 	if (c->isoverlay)
 		return;
@@ -6466,8 +6865,22 @@ setfullscreen(
 	 * it was fullscreen. */
 	if (fullscreen && c->isembedded)
 		return;
+	/* This is also the "re-apply" path: setmon() calls it with the
+	 * state the window already has, and a taskbar or the socket may
+	 * ask for fullscreen twice.  Only a real transition may touch the
+	 * restore box, or it is overwritten with the fullscreen box and
+	 * leaving fullscreen keeps the window covering the output. */
+	was_fullscreen = c->isfullscreen;
 	c->isfullscreen = fullscreen;
 	gowl_foreign_toplevel_client_fullscreen(c, fullscreen);
+
+	/* Fullscreen mid-drag (F11, a video player's double-click) drops
+	 * the move or resize: every motion would otherwise drag or resize
+	 * the fullscreen window off its output until the button came up.
+	 * begin_interactive() refuses a fullscreen window at the start;
+	 * this is the same rule for one that became fullscreen after. */
+	if (fullscreen)
+		gowl_compositor_abandon_interactive(self, c);
 
 	if (c->mon == NULL)
 		return;
@@ -6495,8 +6908,21 @@ setfullscreen(
 	client_restack(self, c);
 
 	if (fullscreen) {
-		c->prev = c->geom;
+		if (!was_fullscreen) {
+			c->prev = c->geom;
+			/* A pinned window is on every tag only while it is not
+			 * fullscreen (GOWL_CLIENT_PINNED); going fullscreen it
+			 * stays on the tag it is being looked at on, not on
+			 * whichever tag it was first pinned from. */
+			if (c->issticky && c->isfloating
+			    && c->mon->tagset[c->mon->seltags] != 0)
+				c->tags = c->mon->tagset[c->mon->seltags];
+		}
 		resize_client(self, c, c->mon->m, FALSE);
+	} else if (!was_fullscreen) {
+		/* Not leaving anything: keep the box it has (the border
+		 * width above still has to be applied to it). */
+		resize_client(self, c, c->geom, FALSE);
 	} else {
 		/*
 		 * A window that mapped straight into fullscreen -- which is
@@ -6576,7 +7002,17 @@ setmon(
 		return;
 
 	c->mon = m;
-	c->prev = c->geom;
+	/* The box to leave fullscreen to.  A fullscreen window's geom is
+	 * the output it covers, so it must not become the restore box: it
+	 * moves with the window to the new output instead. */
+	if (!c->isfullscreen) {
+		c->prev = c->geom;
+	} else if (oldmon != NULL && m != NULL) {
+		c->prev.x += m->m.x - oldmon->m.x;
+		c->prev.y += m->m.y - oldmon->m.y;
+	} else if (wlr_box_empty(&c->prev)) {
+		c->prev = c->geom;
+	}
 	gowl_foreign_toplevel_client_monitor(c, oldmon, m);
 
 	/* Arrange old monitor */
@@ -6923,6 +7359,13 @@ gowl_compositor_arrange(
 		if (c->mon == m) {
 			gboolean vis = VISIBLEON(c, m);
 
+			/* Held down by an effect sheet (a fullscreen window
+			 * under a running transition or the overview): the
+			 * sheet restores it when it goes, by this answer.
+			 * Turning it on here popped it over the effect. */
+			if (gowl_fx_sheet_claim_visibility(c, vis))
+				continue;
+
 			/* A window becoming visible fades in rather than
 			 * appearing.  Only on the transition --- arrange runs on
 			 * every layout change, and re-fading an already-visible
@@ -6990,6 +7433,7 @@ gowl_compositor_arrange(
 		gowl_idle_manager_check_inhibitors(self->idle_mgr);
 
 	g_signal_emit_by_name(self, "arranged", m);
+	raise_all_client_popups(self);
 }
 
 /**
@@ -7154,6 +7598,21 @@ gowl_compositor_show_client(
 
 	if (client == NULL)
 		return;
+
+	/* A swallowed terminal is on no tag, hidden behind the program it
+	 * launched; focusing it would put the keyboard into a shell nobody
+	 * can see.  Going to it means going to that program. */
+	if (client->isswallowed) {
+		GowlClient *by = g_weak_ref_get(&client->swallowed_by);
+
+		if (by == NULL || by->isswallowed) {
+			g_clear_object(&by);
+			return;
+		}
+		gowl_compositor_show_client(self, by);
+		g_object_unref(by);
+		return;
+	}
 
 	/* A minimized window is on no tag either; going to it means taking
 	 * it back to the tags it was minimized from. */
@@ -7409,6 +7868,11 @@ gowl_compositor_get_selected_monitor(GowlCompositor *self)
  * Places a fixed overlay without arranging other clients. Its owner alone
  * controls geometry and visibility. Effects may animate the transition;
  * keyboard focus is transferred immediately and hidden overlays ignore input.
+ *
+ * Showing a mapped window that is not an overlay takes it as one with
+ * the bookkeeping gowl_compositor_adopt_overlay() does (taskbars, the
+ * state gowl_compositor_release_overlay() gives back, the output it
+ * leaves re-tiled), in overlay group 0.
  */
 void
 gowl_compositor_present_overlay(GowlCompositor *self, GowlClient *c,
@@ -7446,6 +7910,32 @@ gowl_compositor_present_overlay(GowlCompositor *self, GowlClient *c,
 	}
 
 	if (visible) {
+		GowlMonitor *left_mon = NULL;
+		gboolean     taken = FALSE;
+
+		/* Taking an ordinary window back as an overlay -- a dropdown
+		 * whose module was switched off and on again, or whose window
+		 * unmapped and mapped again, both of which release it -- needs
+		 * what gowl_compositor_adopt_overlay() does besides the flag:
+		 * record what release gives back, leave the taskbars, and
+		 * re-tile the output it leaves.  Only the flag used to be set, so
+		 * the window stayed on taskbars as a normal one and a later
+		 * release restored state recorded for some earlier life. */
+		if (!c->isoverlay && g_list_find(self->clients, c) != NULL
+		    && c != self->mapping_client) {
+			if (c->isfullscreen)
+				setfullscreen(self, c, FALSE);
+			gowl_compositor_abandon_interactive(self, c);
+			c->overlay_was_floating = c->isfloating;
+			c->overlay_float_box = c->geom;
+			if (c->mon != NULL) {
+				c->overlay_float_box.x -= c->mon->w.x;
+				c->overlay_float_box.y -= c->mon->w.y;
+			}
+			c->overlay_group = 0;
+			left_mon = c->mon;
+			taken = TRUE;
+		}
 		if (!c->isoverlay || c->mon != monitor || !wlr_box_equal(&c->geom, &target)) {
 			gowl_effects_client_event(self, c, GOWL_SCENE_EFFECT_DESTROY, NULL, FALSE);
 			c->isoverlay = TRUE;
@@ -7459,6 +7949,11 @@ gowl_compositor_present_overlay(GowlCompositor *self, GowlClient *c,
 		c->overlay_anchor = CLAMP(anchor, 0, 3);
 		wlr_scene_node_reparent(&c->scene->node, self->layers[GOWL_SCENE_LAYER_OVERLAY]);
 		wlr_scene_node_raise_to_top(&c->scene->node);
+		if (taken) {
+			gowl_foreign_toplevel_client_relist(self, c, FALSE);
+			if (left_mon != NULL)
+				gowl_compositor_arrange(self, left_mon);
+		}
 	} else {
 		c->tags = 0;
 	}
@@ -8205,6 +8700,7 @@ gowl_compositor_position_embedded(
 	wlr_scene_node_set_position(&client->scene->node, x, y);
 	wlr_scene_node_set_position(&client->scene_surface->node,
 	                            (gint)client->bw, (gint)client->bw);
+	client_place_popups(client);
 
 	/* Request the client to render at this size */
 	client->resize = wlr_xdg_toplevel_set_size(client->xdg_toplevel,
@@ -8420,6 +8916,7 @@ gowl_compositor_focus_client(
 			gowl_seat_set_focused_client(self->seat, NULL);
 		g_signal_emit(self, compositor_signals[SIGNAL_FOCUS_CHANGED],
 		              0, NULL);
+		raise_all_client_popups(self);
 
 		/* Push empty title to IPC subscribers */
 		if (self->ipc != NULL) {
@@ -8468,6 +8965,7 @@ gowl_compositor_focus_client(
 
 	/* Emit compositor-level focus-changed signal */
 	g_signal_emit(self, compositor_signals[SIGNAL_FOCUS_CHANGED], 0, c);
+	raise_all_client_popups(self);
 
 	/* Push title to IPC subscribers */
 	if (self->ipc != NULL) {
@@ -8564,6 +9062,15 @@ apply_monitor_yaml_config(GowlCompositor *self, GowlMonitor *m)
 	        name, mc->width, mc->height, mc->refresh,
 	        mc->x, mc->y, mc->scale, mc->transform, mc->enabled);
 
+	/* On first and off last, so the mode, scale and position below
+	 * land on a running output in the layout.  Applied after the
+	 * enable, the mode is no longer undone by it; and a lid-closed
+	 * panel (on is the lid policy's call, not the config's -- see
+	 * gowl_compositor_update_lid_outputs()) keeps its mode for when it
+	 * comes back, because gowl_monitor_set_mode() stores it on an
+	 * output that is off. */
+	if (mc->enabled == 1 && !monitor_lid_holds_off(self, m))
+		gowl_compositor_set_output_enabled(self, m, TRUE);
 	if (mc->width > 0 && mc->height > 0) {
 		gint refresh_mhz = (gint)(mc->refresh * 1000.0);
 		gowl_monitor_set_mode(m, mc->width, mc->height,
@@ -8575,8 +9082,8 @@ apply_monitor_yaml_config(GowlCompositor *self, GowlMonitor *m)
 		gowl_monitor_set_transform(m, mc->transform);
 	if (mc->x != G_MININT && mc->y != G_MININT)
 		gowl_monitor_set_position(m, mc->x, mc->y);
-	if (mc->enabled == 0 || mc->enabled == 1)
-		gowl_compositor_set_output_enabled(self, m, mc->enabled != 0);
+	if (mc->enabled == 0)
+		gowl_compositor_set_output_enabled(self, m, FALSE);
 	/* HDR before adaptive sync: both end in an output commit, and a
 	 * colour-space change is the one that has to be settled before the
 	 * first frame is drawn in it. */
@@ -8698,8 +9205,11 @@ monitor_pick_other(
 	for (k = self->monitors; k != NULL; k = k->next) {
 		GowlMonitor *cand = (GowlMonitor *)k->data;
 
-		if (cand != m && cand->in_layout
-		    && gowl_monitor_get_enabled(cand))
+		/* A blanked output (DPMS) is a home too: its windows stay
+		 * with it and it comes straight back.  Skipping it left the
+		 * windows of a screen unplugged while the others slept on
+		 * no output at all. */
+		if (cand != m && gowl_monitor_is_usable(cand))
 			return cand;
 	}
 	return NULL;
@@ -8754,6 +9264,17 @@ monitor_leave_layout(
 		if (c->mon == m)
 			setmon(self, c, to, c->tags);
 	}
+
+	/*
+	 * And the effects, which otherwise never hear of it: a dark output
+	 * emits no frames, and a frame hook is where a tube, a transition
+	 * or the overview ends.  Their sheets stayed parked at its old
+	 * rectangle, over whatever screen a profile moved there, holding
+	 * the windows they hid.  After the windows have moved, so the
+	 * re-tile of this output above cannot leave a backdrop entry
+	 * behind; per-output state is rebuilt lazily when it comes back.
+	 */
+	gowl_effects_monitor_removed(self, m);
 
 	/* Re-tile the survivor and re-focus its top client so the moved
 	 * surfaces get a fresh configure and a valid output-enter on the
@@ -8855,6 +9376,112 @@ gowl_compositor_set_output_enabled(
 	return TRUE;
 }
 
+/*
+ * gowl_monitor_is_usable:
+ * @m: a monitor
+ *
+ * Whether windows, focus and the selection may go to @m: it is still
+ * plugged in, in the output layout, and either lit or only blanked
+ * (DPMS -- it stays in the layout with its windows and comes straight
+ * back).  A lid-closed panel or an output switched off is not: it is
+ * out of the layout and shows nothing.
+ */
+gboolean
+gowl_monitor_is_usable(GowlMonitor *m)
+{
+	if (m == NULL || m->wlr_output == NULL || !m->in_layout)
+		return FALSE;
+	return m->wlr_output->enabled || m->powered_off;
+}
+
+/*
+ * gowl_compositor_monitor_in_direction:
+ * @self: the compositor
+ * @from: the output to start from
+ * @dir: > 0 for the next output in the list, otherwise the previous
+ *
+ * The next (or previous) output from @from, wrapping, that windows and
+ * focus may go to (gowl_monitor_is_usable()).  The focus-monitor and
+ * move-to-monitor actions walked the list raw, so docked with the lid
+ * shut Super+. selected the dark panel -- new windows then mapped there
+ * unseen -- and Super+Shift+. moved a window onto it, where it
+ * vanished.  @from itself when there is no other.
+ *
+ * Returns: (transfer none): the output, or @from
+ */
+GowlMonitor *
+gowl_compositor_monitor_in_direction(
+	GowlCompositor *self,
+	GowlMonitor    *from,
+	gint            dir
+){
+	GList *cur, *k;
+
+	cur = g_list_find(self->monitors, from);
+	if (cur == NULL)
+		return from;
+	for (k = cur;;) {
+		if (dir > 0)
+			k = k->next != NULL ? k->next : self->monitors;
+		else
+			k = k->prev != NULL ? k->prev
+			                    : g_list_last(self->monitors);
+		if (k == cur)
+			return from;
+		if (gowl_monitor_is_usable((GowlMonitor *)k->data))
+			return (GowlMonitor *)k->data;
+	}
+}
+
+/*
+ * lid_count_external_outputs:
+ *
+ * The external outputs the lid policy may count on.  A blanked one
+ * (DPMS) counts: it was counted as absent, so an external dropping
+ * hot-plug detection in standby -- common -- left "no external" and
+ * lit the internal panel under the closed lid for the rest of the
+ * night, with the departed screen's windows moved onto it.
+ */
+static gint
+lid_count_external_outputs(GowlCompositor *self)
+{
+	GList *l;
+	gint n = 0;
+
+	for (l = self->monitors; l != NULL; l = l->next) {
+		GowlMonitor *m = (GowlMonitor *)l->data;
+
+		if (m->wlr_output == NULL
+		    || gowl_name_is_internal_panel(gowl_monitor_get_name(m)))
+			continue;
+		if (gowl_monitor_get_enabled(m)
+		    || (m->powered_off && m->in_layout))
+			n++;
+	}
+	return n;
+}
+
+/*
+ * monitor_lid_holds_off:
+ *
+ * Whether the lid policy wants @m off right now: an internal panel
+ * with the lid shut and an external to show things on.  Switching it
+ * on anyway (the `monitors:' config saying `enabled: true') lit it
+ * under the closed lid until the next lid or hotplug event.
+ */
+static gboolean
+monitor_lid_holds_off(
+	GowlCompositor *self,
+	GowlMonitor    *m
+){
+	if (self->config != NULL && !gowl_config_get_manage_lid(self->config))
+		return FALSE;
+	if (!gowl_name_is_internal_panel(gowl_monitor_get_name(m)))
+		return FALSE;
+	return !gowl_lid_internal_should_enable(self->lid_closed,
+	                                        lid_count_external_outputs(self));
+}
+
 /**
  * gowl_compositor_update_lid_outputs:
  *
@@ -8883,13 +9510,9 @@ gowl_compositor_update_lid_outputs(GowlCompositor *self)
 	if (self->config != NULL && !gowl_config_get_manage_lid(self->config))
 		return;
 
-	/* Count enabled external (non-internal) outputs. */
-	for (l = self->monitors; l != NULL; l = l->next) {
-		GowlMonitor *m = (GowlMonitor *)l->data;
-		if (!gowl_name_is_internal_panel(gowl_monitor_get_name(m))
-		    && gowl_monitor_get_enabled(m))
-			ext_enabled++;
-	}
+	/* Count the external (non-internal) outputs that are there,
+	 * blanked ones included: see lid_count_external_outputs(). */
+	ext_enabled = lid_count_external_outputs(self);
 
 	for (l = self->monitors; l != NULL; l = l->next) {
 		GowlMonitor *m = (GowlMonitor *)l->data;
@@ -8945,6 +9568,12 @@ gowl_compositor_update_lid_outputs(GowlCompositor *self)
 			 * branch above), so it is reused as-is. */
 			gowl_monitor_set_enabled(m, TRUE);
 			monitor_join_layout(self, m);
+			/* Its `monitors:' entry again: monitor_join_layout()
+			 * places an output with no pending position
+			 * automatically, so a docked panel reopened on the
+			 * wrong side of the external, wherever the config
+			 * put it. */
+			apply_monitor_yaml_config(self, m);
 		}
 	}
 }
@@ -8959,10 +9588,15 @@ static void
 on_lid_toggle(struct wl_listener *listener, void *data)
 {
 	GowlCompositor *self;
+	GowlSwitchDevice *sd;
 	struct wlr_switch_toggle_event *ev;
 
-	self = wl_container_of(listener, self, lid_toggle);
+	sd = wl_container_of(listener, sd, toggle);
+	self = sd->compositor;
 	ev = (struct wlr_switch_toggle_event *)data;
+
+	/* Every switch device reports here (a tablet-mode switch too);
+	 * only the lid's events are the lid. */
 
 	if (ev->switch_type != WLR_SWITCH_TYPE_LID)
 		return;
@@ -8981,14 +9615,14 @@ on_lid_toggle(struct wl_listener *listener, void *data)
 static void
 on_lid_switch_destroy(struct wl_listener *listener, void *data)
 {
-	GowlCompositor *self;
+	GowlSwitchDevice *sd;
 
-	self = wl_container_of(listener, self, lid_switch_destroy);
+	sd = wl_container_of(listener, sd, destroy);
 	(void)data;
 
-	wl_list_remove(&self->lid_toggle.link);
-	wl_list_remove(&self->lid_switch_destroy.link);
-	self->lid_switch = NULL;
+	wl_list_remove(&sd->toggle.link);
+	wl_list_remove(&sd->destroy.link);
+	g_free(sd);
 }
 
 /* Parse a "WxH" output-size string (e.g. "1920x1080") into pixels.  Returns
@@ -9840,10 +10474,15 @@ on_monitor_destroy(struct wl_listener *listener, void *data)
 	/* Clear wlr_output back-pointer */
 	m->wlr_output->data = NULL;
 
-	/* Notify wallpaper providers before tearing down the scene output */
-	if (self->module_mgr != NULL)
+	/* Notify wallpaper providers before tearing down the scene output,
+	 * and a lock module, whose prompt on this output would otherwise
+	 * stay where the screen was. */
+	if (self->module_mgr != NULL) {
 		gowl_module_manager_dispatch_wallpaper_output_destroy(
 			self->module_mgr, m);
+		gowl_module_manager_dispatch_lock_output_destroy(
+			self->module_mgr, m);
+	}
 
 	/* Drop any external raw frames keyed to this monitor. */
 	gowl_compositor_clear_wallpaper_frame(self, gowl_monitor_get_name(m));
@@ -9877,6 +10516,12 @@ on_monitor_destroy(struct wl_listener *listener, void *data)
 				setmon(self, c, self->selmon, c->tags);
 		}
 	}
+
+	/* Once more for the effects: setmon() re-tiled this output while
+	 * its windows still named it, and every backdrop that tile reached
+	 * (blur, glass, water, rain, the backdrop host) made a fresh entry
+	 * for a monitor about to be freed.  Idempotent for the rest. */
+	gowl_effects_monitor_removed(self, m);
 
 	/* Destroy fullscreen bg */
 	if (m->fullscreen_bg != NULL)
@@ -10114,6 +10759,17 @@ on_output_mgr_apply(struct wl_listener *listener, void *data)
 	self = wl_container_of(listener, self, output_mgr_apply);
 	config = (struct wlr_output_configuration_v1 *)data;
 
+	/* Tested as a whole first, and refused as a whole: applied head by
+	 * head and property by property, an impossible mode used to fail
+	 * half way, with the heads and properties before it already
+	 * changed and no way back. */
+	if (!output_mgr_config_ok(self, config)) {
+		wlr_output_configuration_v1_send_failed(config);
+		wlr_output_configuration_v1_destroy(config);
+		gowl_compositor_publish_output_config(self);
+		return;
+	}
+
 	wl_list_for_each(head, &config->heads, link) {
 		GList *l;
 		GowlMonitor *m = NULL;
@@ -10141,10 +10797,9 @@ on_output_mgr_apply(struct wl_listener *listener, void *data)
 			continue;
 		}
 
-		if (!gowl_monitor_get_enabled(m)
-		    && !gowl_compositor_set_output_enabled(self, m, TRUE))
-			ok = FALSE;
-
+		/* The mode before the switch-on: on an output that is off,
+		 * gowl_monitor_set_mode() keeps it and the enable comes up
+		 * in it -- one modeset, not the old mode and then this one. */
 		if (head->state.mode != NULL) {
 			if (!gowl_monitor_set_mode(m,
 			        head->state.mode->width,
@@ -10159,6 +10814,10 @@ on_output_mgr_apply(struct wl_listener *listener, void *data)
 			        head->state.custom_mode.refresh))
 				ok = FALSE;
 		}
+
+		if (!gowl_monitor_get_enabled(m)
+		    && !gowl_compositor_set_output_enabled(self, m, TRUE))
+			ok = FALSE;
 		if (!gowl_monitor_set_transform(m,
 		        (gint)head->state.transform))
 			ok = FALSE;
@@ -10179,24 +10838,29 @@ on_output_mgr_apply(struct wl_listener *listener, void *data)
 }
 
 /*
- * on_output_mgr_test:
+ * output_mgr_config_ok:
+ * @self: the compositor
+ * @config: a requested output configuration
  *
- * A client asked us to validate a configuration without applying it.
- * We accept any configuration that only references outputs we know
- * about; the real validation happens on apply (the
- * gowl_monitor_set_* mutators commit and report).  Always reply so
- * the client never hangs waiting for feedback.
+ * Whether @config could be applied: every head names an output gowl
+ * knows, every enabled head's scale is one gowl_monitor_set_scale()
+ * takes, and the backend accepts the whole configuration together
+ * (wlr_backend_test(): modes, transforms, the lot, as one).
+ *
+ * This used to check only that the outputs were known, so `test'
+ * said yes to a mode the output cannot do.  kanshi and wdisplays use
+ * test to pick a configuration that works; they picked that one, and
+ * apply then failed half way through.
  */
-static void
-on_output_mgr_test(struct wl_listener *listener, void *data)
-{
-	GowlCompositor *self;
-	struct wlr_output_configuration_v1 *config;
+static gboolean
+output_mgr_config_ok(
+	GowlCompositor                     *self,
+	struct wlr_output_configuration_v1 *config
+){
 	struct wlr_output_configuration_head_v1 *head;
+	struct wlr_backend_output_state *states;
+	size_t n = 0, i;
 	gboolean ok = TRUE;
-
-	self = wl_container_of(listener, self, output_mgr_test);
-	config = (struct wlr_output_configuration_v1 *)data;
 
 	wl_list_for_each(head, &config->heads, link) {
 		GList *l;
@@ -10210,10 +10874,41 @@ on_output_mgr_test(struct wl_listener *listener, void *data)
 			}
 		}
 		if (!found)
-			ok = FALSE;
+			return FALSE;
+		if (head->state.enabled
+		    && !(head->state.scale >= GOWL_MONITOR_SCALE_MIN
+		         && head->state.scale <= GOWL_MONITOR_SCALE_MAX))
+			return FALSE;
 	}
 
-	if (ok)
+	states = wlr_output_configuration_v1_build_state(config, &n);
+	if (states == NULL)
+		return FALSE;
+	if (n > 0)
+		ok = wlr_backend_test(self->backend, states, n);
+	for (i = 0; i < n; i++)
+		wlr_output_state_finish(&states[i].base);
+	free(states);
+	return ok;
+}
+
+/*
+ * on_output_mgr_test:
+ *
+ * A client asked us to validate a configuration without applying it:
+ * see output_mgr_config_ok().  Always reply so the client never hangs
+ * waiting for feedback.
+ */
+static void
+on_output_mgr_test(struct wl_listener *listener, void *data)
+{
+	GowlCompositor *self;
+	struct wlr_output_configuration_v1 *config;
+
+	self = wl_container_of(listener, self, output_mgr_test);
+	config = (struct wlr_output_configuration_v1 *)data;
+
+	if (output_mgr_config_ok(self, config))
 		wlr_output_configuration_v1_send_succeeded(config);
 	else
 		wlr_output_configuration_v1_send_failed(config);
@@ -10269,7 +10964,108 @@ on_xdg_activation_request(struct wl_listener *listener, void *data)
 	if (c == NULL || gowl_client_get_embedded(c))
 		return;
 
-	gowl_compositor_activate_client(self, c);
+	/*
+	 * A token proves user intent only when it names a seat: the
+	 * client created it with the serial of an input event it was
+	 * given, and wlroots checked that serial (and, with a surface,
+	 * that the surface had the keyboard) when it was committed.  An
+	 * unseated token is free for any client to make at any moment, so
+	 * honouring it let any window on screen take the keyboard from the
+	 * one being typed into -- a password field included -- whenever it
+	 * liked.  It is marked urgent instead, as sway does.
+	 */
+	activate_client_as(self, c,
+		event->token != NULL
+		&& (event->token->seat != NULL
+		    || event->token->data == GOWL_ACTIVATION_TOKEN_OURS));
+}
+
+/**
+ * gowl_compositor_launch_environ:
+ * @self: a #GowlCompositor
+ * @envp: (transfer full) (array zero-terminated=1): the environment
+ *   the program will be started with
+ *
+ * Adds a fresh xdg-activation token to @envp, as XDG_ACTIVATION_TOKEN
+ * and DESKTOP_STARTUP_ID, for a program gowl is starting on the
+ * person's behalf (a spawn bind, the menu, the IPC `spawn' method, an
+ * embedder's launcher).  Must run on the compositor's thread, or with
+ * the embedder's lock held.
+ *
+ * Why: an unseated activation token -- one any client can make at any
+ * moment -- only marks a window urgent, because honouring it let any
+ * program take the keyboard from the window being typed into.  But
+ * starting a single-instance program that is already running (a
+ * browser, an Emacs client frame, most GTK applications) is exactly
+ * that case: the new process hands its activation request to the
+ * running one, which asks with whatever token it got, and without one
+ * from gowl that is an unseated token of its own.  A token gowl minted
+ * is proof the launch was the person's, and on_xdg_activation_request()
+ * honours it like a seated one (sway does the same for its `exec').
+ * It expires with wlroots' token timeout like any other.
+ *
+ * With no activation global any inherited token is removed instead: a
+ * stale one from gowl's own parent must not be passed on.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the environment
+ */
+gchar **
+gowl_compositor_launch_environ(
+	GowlCompositor *self,
+	gchar         **envp
+){
+	struct wlr_xdg_activation_token_v1 *tok;
+	const gchar *name;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), envp);
+
+	envp = g_environ_unsetenv(envp, "XDG_ACTIVATION_TOKEN");
+	envp = g_environ_unsetenv(envp, "DESKTOP_STARTUP_ID");
+	if (self->xdg_activation == NULL)
+		return envp;
+	tok = wlr_xdg_activation_token_v1_create(self->xdg_activation);
+	if (tok == NULL)
+		return envp;
+	/* The mark that it is ours; client-made tokens leave data NULL. */
+	tok->data = GOWL_ACTIVATION_TOKEN_OURS;
+	name = wlr_xdg_activation_token_v1_get_name(tok);
+	if (name == NULL)
+		return envp;
+	envp = g_environ_setenv(envp, "XDG_ACTIVATION_TOKEN", name, TRUE);
+	envp = g_environ_setenv(envp, "DESKTOP_STARTUP_ID", name, TRUE);
+	return envp;
+}
+
+/**
+ * gowl_compositor_spawn_command_line:
+ * @self: a #GowlCompositor
+ * @command: a command line, split as by the shell (g_shell_parse_argv)
+ * @error: (nullable): return location for a #GError
+ *
+ * Starts @command in the background with an activation token from
+ * gowl_compositor_launch_environ(), searching PATH -- what
+ * g_spawn_command_line_async() does, plus the token.  The spawn bind
+ * and the menu's launch rows go through it.
+ *
+ * Returns: %TRUE if the program was started
+ */
+gboolean
+gowl_compositor_spawn_command_line(
+	GowlCompositor *self,
+	const gchar    *command,
+	GError        **error
+){
+	g_auto(GStrv) argv = NULL;
+	g_auto(GStrv) envp = NULL;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+	g_return_val_if_fail(command != NULL, FALSE);
+
+	if (!g_shell_parse_argv(command, NULL, &argv, error))
+		return FALSE;
+	envp = gowl_compositor_launch_environ(self, g_get_environ());
+	return g_spawn_async(NULL, argv, envp, G_SPAWN_SEARCH_PATH,
+	                     NULL, NULL, NULL, error);
 }
 
 /**
@@ -10297,11 +11093,28 @@ gowl_compositor_activate_client(
 	GowlCompositor *self,
 	GowlClient     *c
 ){
-	const gchar *policy = "smart";
-	gboolean visible;
-
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 	g_return_if_fail(GOWL_IS_CLIENT(c));
+
+	activate_client_as(self, c, TRUE);
+}
+
+/*
+ * activate_client_as:
+ * @may_focus: FALSE when the request carries no proof that the user
+ *   asked for it (an unseated xdg-activation token): the window is
+ *   then only ever marked urgent, whatever the policy says.
+ *
+ * The body of gowl_compositor_activate_client().
+ */
+static void
+activate_client_as(
+	GowlCompositor *self,
+	GowlClient     *c,
+	gboolean        may_focus
+){
+	const gchar *policy = "smart";
+	gboolean visible;
 
 	if (c->isembedded || c->mon == NULL)
 		return;
@@ -10310,6 +11123,9 @@ gowl_compositor_activate_client(
 
 	if (g_strcmp0(policy, "none") == 0)
 		return;
+
+	if (!may_focus)
+		policy = "urgent";
 
 	/* Pinned by a pointer confinement: another program asking to be
 	 * activated is a focus steal, and a steal is what switches a game
@@ -10416,6 +11232,19 @@ on_layout_change(struct wl_listener *listener, void *data)
 
 	/* A lock client's surfaces move with the outputs they are on. */
 	gowl_compositor_arrange_lock_surfaces(self);
+
+	/* And so does the built-in lock's prompt, which has no client to
+	 * tell: every output, so one that left the layout loses its prompt
+	 * (the handler drops it) and one that joined -- plugged in while
+	 * locked -- gets one.  These two dispatches had no caller at all,
+	 * so a prompt sat at an unplugged screen's old coordinates over a
+	 * live one, and a new screen had none.  A no-op unless a lock
+	 * module holds the lock. */
+	if (self->module_mgr != NULL && self->locked) {
+		for (l = self->monitors; l != NULL; l = l->next)
+			gowl_module_manager_dispatch_lock_output(
+				self->module_mgr, self, l->data);
+	}
 
 	/* Re-publish the output-management configuration so portal
 	 * backends (xdg-desktop-portal-wlr) and wlr-randr see the new
@@ -10620,17 +11449,19 @@ on_new_input(struct wl_listener *listener, void *data)
 		               wlr_pointer_from_input_device(device));
 		break;
 	case WLR_INPUT_DEVICE_SWITCH: {
-		/* Track the first lid switch so we can power the internal
-		 * panel off/on as the lid is shut and opened. */
+		/* Listen to every switch so the internal panel can be
+		 * powered off/on as the lid is shut and opened.  Not only the
+		 * first: on a convertible the tablet-mode switch can come
+		 * first, and the lid's events were then never heard.  The
+		 * toggle handler keeps the lid's own. */
 		struct wlr_switch *sw = wlr_switch_from_input_device(device);
-		if (self->lid_switch == NULL) {
-			self->lid_switch = sw;
-			LISTEN(&sw->events.toggle,
-			       &self->lid_toggle, on_lid_toggle);
-			LISTEN(&device->events.destroy,
-			       &self->lid_switch_destroy, on_lid_switch_destroy);
-			gowl_compositor_update_lid_outputs(self);
-		}
+		GowlSwitchDevice *sd = g_new0(GowlSwitchDevice, 1);
+
+		sd->compositor = self;
+		LISTEN(&sw->events.toggle, &sd->toggle, on_lid_toggle);
+		LISTEN(&device->events.destroy, &sd->destroy,
+		       on_lid_switch_destroy);
+		gowl_compositor_update_lid_outputs(self);
 		break;
 	}
 	default:
@@ -11182,6 +12013,9 @@ on_cursor_swipe_begin(struct wl_listener *listener, void *data)
 		wl_container_of(listener, self, cursor_swipe_begin);
 	struct wlr_pointer_swipe_begin_event *ev = data;
 
+	/* A gesture is the user at the machine (idle, dpms, auto-lock). */
+	gowl_compositor_note_input_activity(self);
+
 	self->gesture_claimant = NULL;
 	/* A configured gesture comes before the modules: the user bound
 	 * it, the cube merely offers.  Summed here, decided at the end. */
@@ -11222,6 +12056,8 @@ on_cursor_swipe_update(struct wl_listener *listener, void *data)
 		wl_container_of(listener, self, cursor_swipe_update);
 	struct wlr_pointer_swipe_update_event *ev = data;
 
+	gowl_compositor_note_input_activity(self);
+
 	if (self->gesture_bound) {
 		self->gesture_dx += ev->dx;
 		self->gesture_dy += ev->dy;
@@ -11242,6 +12078,8 @@ on_cursor_swipe_end(struct wl_listener *listener, void *data)
 	GowlCompositor *self =
 		wl_container_of(listener, self, cursor_swipe_end);
 	struct wlr_pointer_swipe_end_event *ev = data;
+
+	gowl_compositor_note_input_activity(self);
 
 	if (self->gesture_bound) {
 		self->gesture_bound = FALSE;
@@ -11276,6 +12114,8 @@ on_cursor_pinch_begin(struct wl_listener *listener, void *data)
 	GowlCompositor *self =
 		wl_container_of(listener, self, cursor_pinch_begin);
 	struct wlr_pointer_pinch_begin_event *ev = data;
+
+	gowl_compositor_note_input_activity(self);
 
 	self->pinch_claimant = NULL;
 	self->pinch_bound = gesture_bound_for(self, GOWL_GESTURE_PINCH,
@@ -11314,6 +12154,8 @@ on_cursor_pinch_update(struct wl_listener *listener, void *data)
 		wl_container_of(listener, self, cursor_pinch_update);
 	struct wlr_pointer_pinch_update_event *ev = data;
 
+	gowl_compositor_note_input_activity(self);
+
 	if (self->pinch_bound) {
 		/* libinput's scale is absolute since the pinch began. */
 		self->pinch_scale = ev->scale;
@@ -11336,6 +12178,8 @@ on_cursor_pinch_end(struct wl_listener *listener, void *data)
 	GowlCompositor *self =
 		wl_container_of(listener, self, cursor_pinch_end);
 	struct wlr_pointer_pinch_end_event *ev = data;
+
+	gowl_compositor_note_input_activity(self);
 
 	if (self->pinch_bound) {
 		self->pinch_bound = FALSE;
@@ -11366,6 +12210,8 @@ on_cursor_hold_begin(struct wl_listener *listener, void *data)
 	GowlCompositor *self =
 		wl_container_of(listener, self, cursor_hold_begin);
 	struct wlr_pointer_hold_begin_event *ev = data;
+
+	gowl_compositor_note_input_activity(self);
 	wlr_pointer_gestures_v1_send_hold_begin(self->pointer_gestures,
 		self->wlr_seat, ev->time_msec, ev->fingers);
 }
@@ -11376,6 +12222,8 @@ on_cursor_hold_end(struct wl_listener *listener, void *data)
 	GowlCompositor *self =
 		wl_container_of(listener, self, cursor_hold_end);
 	struct wlr_pointer_hold_end_event *ev = data;
+
+	gowl_compositor_note_input_activity(self);
 	wlr_pointer_gestures_v1_send_hold_end(self->pointer_gestures,
 		self->wlr_seat, ev->time_msec, ev->cancelled);
 }
@@ -11846,8 +12694,12 @@ run_keybind_entry(
 	case GOWL_ACTION_SPAWN:
 		if (kb->arg != NULL) {
 			GError *err = NULL;
-			if (!g_spawn_command_line_async(kb->arg,
-			                               &err)) {
+			/* With an activation token: re-launching a
+			 * program that is already running brings its
+			 * window up (gowl_compositor_launch_environ). */
+			if (!gowl_compositor_spawn_command_line(self,
+			                                        kb->arg,
+			                                        &err)) {
 				g_warning("spawn '%s': %s",
 				          kb->arg, err->message);
 				g_error_free(err);
@@ -12063,28 +12915,16 @@ run_keybind_entry(
 		 * Ported from dwl's focusmon().
 		 */
 		GowlMonitor *target;
-		GList *cur, *next;
 		gint dir;
 
 		if (self->selmon == NULL || kb->arg == NULL)
 			return TRUE;
 
 		dir = atoi(kb->arg);
-		cur = g_list_find(self->monitors, self->selmon);
-		if (cur == NULL)
-			return TRUE;
-
-		if (dir > 0) {
-			next = cur->next;
-			if (next == NULL)
-				next = self->monitors;
-		} else {
-			next = cur->prev;
-			if (next == NULL)
-				next = g_list_last(self->monitors);
-		}
-
-		target = (GowlMonitor *)next->data;
+		/* Outputs that are off or out of the layout are passed
+		 * over: see gowl_compositor_monitor_in_direction(). */
+		target = gowl_compositor_monitor_in_direction(self,
+			self->selmon, dir);
 		if (target != self->selmon) {
 			self->selmon = target;
 			gowl_compositor_focus_client(self,
@@ -12100,7 +12940,6 @@ run_keybind_entry(
 		 */
 		GowlClient *sel;
 		GowlMonitor *target;
-		GList *cur, *next;
 		gint dir;
 
 		sel = focustop(self, self->selmon);
@@ -12108,21 +12947,8 @@ run_keybind_entry(
 			return TRUE;
 
 		dir = atoi(kb->arg);
-		cur = g_list_find(self->monitors, self->selmon);
-		if (cur == NULL)
-			return TRUE;
-
-		if (dir > 0) {
-			next = cur->next;
-			if (next == NULL)
-				next = self->monitors;
-		} else {
-			next = cur->prev;
-			if (next == NULL)
-				next = g_list_last(self->monitors);
-		}
-
-		target = (GowlMonitor *)next->data;
+		target = gowl_compositor_monitor_in_direction(self,
+			self->selmon, dir);
 		if (target != self->selmon)
 			setmon(self, sel, target, 0);
 		return TRUE;
@@ -12553,6 +13379,40 @@ run_keybind_entry(
 
 		if (kb->arg == NULL || *kb->arg == '\0')
 			return TRUE;
+		if (g_str_has_prefix(kb->arg, "id:")) {
+			/* One window by its id: the menu's window list (it
+			 * used `focus ID', which is xdg-activation's policy and
+			 * under the default `smart' only marked a window on
+			 * another tag urgent).  Refused, as window.focus refuses
+			 * them, for windows nobody may be taken to: a staged
+			 * (agent) or embedded one, whose place is its owner's,
+			 * a hidden overlay, which its module shows, and a
+			 * swallowed terminal, a shell hidden behind the program
+			 * it started (showing it is the program's exit). */
+			guint64 want;
+			gchar  *end = NULL;
+			GList  *l;
+
+			pattern = kb->arg + strlen("id:");
+			want = g_ascii_strtoull(pattern, &end, 10);
+			target = NULL;
+			if (end != pattern && end != NULL && *end == '\0') {
+				for (l = self->clients; l != NULL; l = l->next) {
+					GowlClient *c = l->data;
+
+					if ((guint64)c->id == want) {
+						target = c;
+						break;
+					}
+				}
+			}
+			if (target == NULL || target->isstaged
+			    || target->isembedded || target->isswallowed
+			    || (target->isoverlay && !target->overlay_visible))
+				return FALSE;
+			gowl_compositor_show_client(self, target);
+			return TRUE;
+		}
 		if (g_str_has_prefix(kb->arg, "title:")) {
 			pattern = kb->arg + strlen("title:");
 			target = gowl_compositor_find_client_by_title(self, pattern);
@@ -12838,9 +13698,34 @@ compositor_handle_key(
 		       keycode, (guint)syms[0], mods, GOWL_CLEANMASK(mods));
 	}
 
-	/* Notify idle system of activity */
-	if (self->idle_mgr != NULL)
+	/* Notify idle system of activity -- not for a key a program
+	 * injected (gowl_compositor_note_input_activity() says why). */
+	if (self->idle_mgr != NULL && self->inject_depth == 0)
 		gowl_idle_manager_note_activity(self->idle_mgr);
+
+	/* VT switching (Ctrl+Alt+Fn, which xkb turns into
+	 * XF86Switch_VT_n).  The kernel does not switch on its own while
+	 * the compositor holds the VT in graphics mode, so on a seat
+	 * session this is the only keyboard way to a text console -- and
+	 * the documented way out of a wedged lock, which is why it comes
+	 * ahead of the lock branch, every bind, every module filter and
+	 * keyboard-shortcuts-inhibit.  Real keys only: a software KVM or
+	 * an injected key does not get to switch this seat's VT.  Without
+	 * a session (nested, headless) the keysym is an ordinary key. */
+	if (!synthetic && self->session != NULL
+	    && state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		for (i = 0; i < nsyms; i++) {
+			if (syms[i] >= XKB_KEY_XF86Switch_VT_1
+			    && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
+				wl_event_source_timer_update(
+					self->key_repeat_source, 0);
+				wlr_session_change_vt(self->session,
+					(unsigned int)(syms[i]
+					- XKB_KEY_XF86Switch_VT_1 + 1));
+				return;
+			}
+		}
+	}
 
 	/* When the session is locked, nothing that could reach a desktop
 	 * window may run: no compositor keybinds beyond the ones marked
@@ -12896,8 +13781,9 @@ compositor_handle_key(
 		return;
 	}
 
-	/* Notify lock handlers of activity for idle timer reset */
-	if (self->module_mgr != NULL)
+	/* Notify lock handlers of activity for idle timer reset; an
+	 * injected key is not the person at the machine. */
+	if (self->module_mgr != NULL && self->inject_depth == 0)
 		gowl_module_manager_notify_lock_activity(self->module_mgr);
 
 	/*
@@ -13206,6 +14092,31 @@ compositor_handle_key(
 		wl_event_source_timer_update(self->key_repeat_source, 0);
 	}
 }
+
+/**
+ * gowl_compositor_get_current_keycode:
+ * @self: a #GowlCompositor
+ * @keycode: (out) (optional): the evdev keycode (not offset by 8)
+ *
+ * The physical key the compositor is deciding right now -- valid inside
+ * a module's key handler, which is given only the keysym.
+ *
+ * Returns: %TRUE inside a key's decision, %FALSE otherwise (a bind run
+ *   by gowl_compositor_dispatch_keybind(), a test calling a handler)
+ */
+gboolean
+gowl_compositor_get_current_keycode(
+	GowlCompositor *self,
+	guint          *keycode
+){
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+
+	if (self->current_keycode == 0)
+		return FALSE;
+	if (keycode != NULL)
+		*keycode = self->current_keycode - 1;
+	return TRUE;
+}
 /* The keyboard group's wlr_keyboard, which real and injected keys are
    read in; NULL before there is a group. */
 static struct wlr_keyboard *
@@ -13228,11 +14139,15 @@ gowl_compositor_handle_virtual_key(
 	guint32              state,
 	guint32              time_msec
 ){
+	guint32 prev_code;
+
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 
 	if (self->wlr_seat == NULL)
 		return;
+	prev_code = current_keycode_enter(self, keycode);
 	compositor_handle_key(self, kb, keycode, state, time_msec, TRUE);
+	self->current_keycode = prev_code;
 }
 
 /**
@@ -13248,12 +14163,15 @@ on_kb_key(struct wl_listener *listener, void *data)
 {
 	GowlCompositor *self;
 	struct wlr_keyboard_key_event *event;
+	guint32 prev_code;
 
 	self = wl_container_of(listener, self, kb_key);
 	event = (struct wlr_keyboard_key_event *)data;
 
+	prev_code = current_keycode_enter(self, event->keycode);
 	compositor_handle_key(self, group_keyboard(self), event->keycode,
 	                      event->state, event->time_msec, FALSE);
+	self->current_keycode = prev_code;
 }
 
 /*
@@ -13268,8 +14186,12 @@ gowl_compositor_remap_handle_key(
 	guint32         state,
 	guint32         time_msec
 ){
+	guint32 prev_code;
+
 	self->remap_feeding = TRUE;
+	prev_code = current_keycode_enter(self, keycode);
 	compositor_handle_key(self, group_keyboard(self), keycode, state, time_msec, FALSE);
+	self->current_keycode = prev_code;
 	self->remap_feeding = FALSE;
 }
 
@@ -13470,6 +14392,21 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 	sx = sy = 0;
 	c = NULL;
 	surface = NULL;
+
+	/* A gowl_cursor_set_mode(NORMAL) from another thread ends the drag
+	 * here, before this motion could carry the window further. */
+	gowl_compositor_service_cursor_request(self);
+
+	/* GowlCursor::motion -- every move of the cursor ends here, a
+	 * mouse's or a pen's.  Only when it actually moved; never while
+	 * locked (a handler has no business following the pointer over
+	 * the lock screen -- the recorder withholds the same) and never
+	 * for motion a program injected, which a handler could not tell
+	 * apart from the person's. */
+	if (self->cursor_obj != NULL && !self->locked
+	    && self->inject_depth == 0)
+		gowl_cursor_emit_motion(self->cursor_obj, self->wlr_cursor->x,
+		                        self->wlr_cursor->y);
 
 	/* Update drag icon position */
 	if (self->drag_icon != NULL)
@@ -14090,6 +15027,7 @@ compositor_handle_motion_absolute(GowlCompositor          *self,
 	gdouble wx = tx;
 	gdouble wy = ty;
 
+	gowl_compositor_note_input_activity(self);
 	absolute_motion_delta(self, tx, ty, &dx, &dy);
 
 	/* The relative stream first and unconditionally: a locked client
@@ -14845,6 +15783,8 @@ compositor_handle_motion_relative(
 ){
 	gboolean was_active;
 
+	gowl_compositor_note_input_activity(self);
+
 	/* Record the RAW delta before wlr_cursor_move clamps the cursor to
 	 * the layout; motionnotify tests prev + this delta against barriers so
 	 * a push past a screen edge still registers as a crossing. */
@@ -15232,6 +16172,23 @@ gowl_compositor_end_tool_grab(
 	self->grab_tool = NULL;
 }
 
+/*
+ * Act on a gowl_cursor_set_mode(NORMAL) made from any thread (it only
+ * sets cursor_abandon_request): end a move or resize where the window
+ * is.  Runs at the head of every pointer motion and button, on the
+ * compositor's thread, so the drag never advances past the request.
+ */
+void
+gowl_compositor_service_cursor_request(GowlCompositor *self)
+{
+	if (!g_atomic_int_compare_and_exchange(&self->cursor_abandon_request,
+	                                       1, 0))
+		return;
+	if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)
+		gowl_compositor_abandon_interactive(self, self->grabbed_client);
+}
+
 /**
  * gowl_compositor_abandon_interactive:
  * @self: the compositor
@@ -15306,8 +16263,12 @@ compositor_handle_button(
 	gboolean    grab_ended;
 	gboolean    was_held;
 
-	if (self->idle_mgr != NULL)
-		gowl_idle_manager_note_activity(self->idle_mgr);
+	gowl_compositor_service_cursor_request(self);
+	gowl_compositor_note_input_activity(self);
+	/* ::button: a physical button, outside the lock screen only (see
+	 * ::motion in motionnotify). */
+	if (self->cursor_obj != NULL && !self->locked && !synthetic)
+		gowl_cursor_emit_button(self->cursor_obj, button, state);
 
 	if (self->input_recorder != NULL && !synthetic) {
 		GowlRecordedEvent    rec;
@@ -15513,10 +16474,16 @@ compositor_handle_button(
 		 * Embedded clients receive pointer events but do not
 		 * steal keyboard focus — Emacs keybinds take priority.
 		 */
-		xytonode(self, self->wlr_cursor->x, self->wlr_cursor->y,
-		         NULL, &c, NULL, NULL);
-		if (c != NULL && !gowl_client_get_embedded(c))
-			gowl_compositor_focus_client(self, c, TRUE);
+		{
+			struct wlr_surface *under = NULL;
+
+			xytonode(self, self->wlr_cursor->x,
+			         self->wlr_cursor->y, &under, &c, NULL, NULL);
+			if (c != NULL && !gowl_client_get_embedded(c))
+				gowl_compositor_focus_client(self, c, TRUE);
+			else if (c == NULL && under != NULL)
+				layer_focus_on_click(self, under);
+		}
 
 		/* Pointer binds (the `mousebinds:' section).  The shipped
 		 * two are Super+Button1 move-window and Super+Button3
@@ -15665,6 +16632,12 @@ on_cursor_button(struct wl_listener *listener, void *data)
 	                                 event->time_msec))
 		return;
 
+	/* Which device holds what, for the release an unplugged mouse
+	 * never sends (gowl-input-config.c). */
+	gowl_input_config_note_button(self, &event->pointer->base,
+	                              event->button,
+	                              event->state
+	                              == WL_POINTER_BUTTON_STATE_PRESSED);
 	compositor_handle_button(self, event->button, event->state,
 	                         event->time_msec, FALSE);
 }
@@ -15700,8 +16673,11 @@ compositor_handle_axis(
 	GowlCompositor                *self,
 	struct wlr_pointer_axis_event *event
 ){
-	if (self->idle_mgr != NULL)
-		gowl_idle_manager_note_activity(self->idle_mgr);
+	gowl_compositor_note_input_activity(self);
+	/* ::axis: injected scroll never comes this way; not while locked. */
+	if (self->cursor_obj != NULL && !self->locked)
+		gowl_cursor_emit_axis(self->cursor_obj,
+		                      (guint)event->orientation, event->delta);
 
 	if (self->input_recorder != NULL) {
 		GowlRecordedEvent rec;
@@ -15882,6 +16858,15 @@ on_request_cursor(struct wl_listener *listener, void *data)
 	self = wl_container_of(listener, self, request_cursor);
 	event = (struct wlr_seat_pointer_request_set_cursor_event *)data;
 
+	/* A move or resize owns the cursor image: the window that started
+	 * a client-side drag keeps pointer focus through it (the grab sends
+	 * no motion), and its own cursor updates replaced `grabbing' or
+	 * `se-resize' mid-drag.  dwl refuses them outside its normal and
+	 * pressed modes for the same reason. */
+	if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)
+		return;
+
 	/* Only honour cursor changes from the focused client */
 	if (self->wlr_seat->pointer_state.focused_client == event->seat_client)
 		wlr_cursor_set_surface(self->wlr_cursor,
@@ -15912,15 +16897,26 @@ on_request_set_shape(struct wl_listener *listener, void *data)
 	event = (struct wlr_cursor_shape_manager_v1_request_set_shape_event *)
 		data;
 
-	/* Tablet tools carry their own cursor; this is the pointer's. */
-	if (event->device_type
-	    != WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER)
+	/* A move or resize owns the cursor image (see on_request_cursor). */
+	if (self->cursor_mode == GOWL_CURSOR_MODE_MOVE
+	    || self->cursor_mode == GOWL_CURSOR_MODE_RESIZE)
 		return;
 
-	/* Same rule as wl_pointer.set_cursor: only the client the pointer
-	   is actually over may change it. */
-	if (self->wlr_seat->pointer_state.focused_client != event->seat_client)
+	if (event->device_type
+	    == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_TABLET_TOOL) {
+		/* A pen's shape: honoured from the client the pen is over.
+		 * These used to be dropped, so a pen over a GTK4 canvas
+		 * showed whatever the mouse had last left. */
+		if (event->seat_client == NULL
+		    || !gowl_tablet_tool_owns_cursor(event->tablet_tool,
+		                                     event->seat_client->client))
+			return;
+	} else if (self->wlr_seat->pointer_state.focused_client
+	           != event->seat_client) {
+		/* Same rule as wl_pointer.set_cursor: only the client the
+		 * pointer is actually over may change it. */
 		return;
+	}
 
 	name = wlr_cursor_shape_v1_name(event->shape);
 	if (name != NULL)
@@ -15940,8 +16936,10 @@ on_request_set_sel(struct wl_listener *listener, void *data)
 	wlr_seat_set_selection(self->wlr_seat,
 	                       event->source, event->serial);
 
-	/* Notify GObject layer that clipboard changed */
-	if (self->seat != NULL)
+	/* Notify GObject layer that clipboard changed.  A request to
+	   clear it is announced by on_seat_set_sel(), which sees every
+	   clear, so it is not said twice. */
+	if (self->seat != NULL && event->source != NULL)
 		gowl_seat_emit_clipboard_changed(self->seat);
 }
 
@@ -15957,8 +16955,44 @@ on_request_set_psel(struct wl_listener *listener, void *data)
 	wlr_seat_set_primary_selection(self->wlr_seat,
 	                               event->source, event->serial);
 
-	/* Notify GObject layer that primary selection changed */
-	if (self->seat != NULL)
+	/* Notify GObject layer that primary selection changed; a clear
+	   is announced by on_seat_set_psel() */
+	if (self->seat != NULL && event->source != NULL)
+		gowl_seat_emit_primary_selection_changed(self->seat);
+}
+
+/*
+ * The seat's selection changed, by whatever path.  Only a CLEAR is
+ * announced here: a set is announced where it is made (the request
+ * handler above, gowl_seat_set_clipboard() and friends), synchronously
+ * so a caller can bracket its own write.  A clear had no announcement
+ * at all when the owner went away -- wlroots drops the selection when
+ * its source is destroyed, through this event and no request -- so
+ * the clipboard history, the bar and cmacs's kill-ring sync went on
+ * describing a clipboard that no longer existed.
+ */
+static void
+on_seat_set_sel(struct wl_listener *listener, void *data)
+{
+	GowlCompositor *self;
+
+	(void)data;
+	self = wl_container_of(listener, self, seat_set_sel);
+	if (self->seat != NULL && self->wlr_seat != NULL
+	    && self->wlr_seat->selection_source == NULL)
+		gowl_seat_emit_clipboard_changed(self->seat);
+}
+
+/* on_seat_set_sel() for the primary selection. */
+static void
+on_seat_set_psel(struct wl_listener *listener, void *data)
+{
+	GowlCompositor *self;
+
+	(void)data;
+	self = wl_container_of(listener, self, seat_set_psel);
+	if (self->seat != NULL && self->wlr_seat != NULL
+	    && self->wlr_seat->primary_selection_source == NULL)
 		gowl_seat_emit_primary_selection_changed(self->seat);
 }
 
@@ -16043,6 +17077,11 @@ begin_interactive(GowlCompositor *self, GowlClient *c, gint mode,
                   guint32 edges)
 {
 	if (c == NULL || gowl_client_get_embedded(c) || c->isfullscreen || c->isoverlay)
+		return;
+	/* Never behind the lock: whatever asked, a window placed by a
+	 * drag nobody can see, and re-homed by end_interactive() at the
+	 * release, is not the lock screen's business. */
+	if (self->locked)
 		return;
 	/* Never an X11 override-redirect window (a menu, a tooltip, a
 	 * drag image): it is not managed, so nothing places it, no tiling
@@ -16179,9 +17218,10 @@ resize_flush(
  * edge; honouring a request that comes after the button is already up
  * -- a fast click, a stale serial, or a client that simply asks --
  * started a grab nothing would ever end, and the window stuck to the
- * pointer until the next click.  So the seat must hold a button, and
- * for xdg-shell it must be the press the serial names
- * (wlr_seat_validate_pointer_grab_serial()), given to this window.
+ * pointer until the next click.  So the seat must hold a button given
+ * to this window (pointer focus on its surface tree), for xdg-shell the
+ * press the serial names (wlr_seat_validate_pointer_grab_serial()), and
+ * never while the session is locked.
  *
  * A staged window never: its drag would grab the person's real pointer.
  * Nor an X11 override-redirect window, which is not managed and cannot
@@ -16199,12 +17239,17 @@ client_may_start_grab(
 	if (self == NULL || c == NULL || c->isstaged
 	    || client_is_unmanaged(c))
 		return FALSE;
+	if (self->locked)
+		return FALSE;
 	if (self->wlr_seat->pointer_state.button_count == 0)
 		return FALSE;
-	if (!check_serial)
-		return TRUE;
-	if (!wlr_seat_validate_pointer_grab_serial(self->wlr_seat, NULL,
-	                                           serial))
+	/* X11 has no serial to check, but the press must still be this
+	 * window's: a held button on ANOTHER window (or on the lock screen)
+	 * used to be enough for any X11 client's _NET_WM_MOVERESIZE, and
+	 * the window jumped under the pointer and followed it. */
+	if (check_serial
+	    && !wlr_seat_validate_pointer_grab_serial(self->wlr_seat, NULL,
+	                                              serial))
 		return FALSE;
 	focused = self->wlr_seat->pointer_state.focused_surface;
 	return focused != NULL
@@ -16589,8 +17634,14 @@ swallow_restore(
 		t->tags = c->tags;
 		if (t->isfloating != c->isfloating)
 			setfloating(self, t, c->isfloating);
+		/* A fullscreen program's geom is the output it covers; the
+		 * box it would come back to is prev, and that is the place
+		 * the terminal takes (not a floating window the size of the
+		 * whole output). */
 		if (c->isfloating)
-			resize_client(self, t, c->geom, FALSE);
+			resize_client(self, t,
+			              c->isfullscreen && !wlr_box_empty(&c->prev)
+			              ? c->prev : c->geom, FALSE);
 		self->clients = list_move_before(self->clients, t, c);
 	} else {
 		t->tags = t->swallow_tags != 0 ? t->swallow_tags
@@ -16738,6 +17789,10 @@ on_client_map(struct wl_listener *listener, void *data)
 	{
 		c->scene_surface = wlr_scene_xdg_surface_create(
 			c->scene, c->xdg_toplevel->base);
+		/* Its popups' tree: a sibling, so the content's clip does
+		 * not cut them, kept at the content's position
+		 * (client_place_popups) and raised as popups arrive. */
+		c->popups = wlr_scene_tree_create(c->scene);
 		wl_list_remove(&c->commit.link);
 		wl_signal_add(&c->xdg_toplevel->base->surface->events.commit,
 		              &c->commit);
@@ -16970,10 +18025,15 @@ on_client_map(struct wl_listener *listener, void *data)
 			target_tags = parent->tags;
 		}
 
+		/* An index naming an output that is off or out of the
+		 * layout (a lid-closed panel is often number 0 while
+		 * docked) is ignored: the window would map on a screen
+		 * that shows nothing. */
 		if (c->pending_rule_monitor >= 0) {
 			GList *ml = g_list_nth(self->monitors,
 			                        (guint)c->pending_rule_monitor);
-			if (ml != NULL)
+			if (ml != NULL
+			    && gowl_monitor_is_usable((GowlMonitor *)ml->data))
 				target_mon = (GowlMonitor *)ml->data;
 		}
 		if (c->pending_rule_tags != 0)
@@ -17001,7 +18061,9 @@ on_client_map(struct wl_listener *listener, void *data)
 						GList *ml = g_list_nth(
 							self->monitors,
 							(guint)pe->monitor);
-						if (ml != NULL)
+						if (ml != NULL
+						    && gowl_monitor_is_usable(
+							(GowlMonitor *)ml->data))
 							target_mon =
 								(GowlMonitor *)ml->data;
 					}
@@ -17136,6 +18198,7 @@ client_drop_scene(GowlClient *c)
 	wlr_scene_node_destroy(&c->scene->node);
 	c->scene = NULL;
 	c->scene_surface = NULL;
+	c->popups = NULL;
 }
 
 /*
@@ -17378,6 +18441,21 @@ on_client_destroy(struct wl_listener *listener, void *data)
 		wl_list_remove(&c->commit.link);
 		wl_list_remove(&c->map.link);
 		wl_list_remove(&c->unmap.link);
+
+		/*
+		 * The xdg-decoration object outlives the toplevel on every
+		 * client disconnect: the client's resources go in id order,
+		 * the toplevel before its decoration, and our destroy
+		 * listener runs before wlroots' own orphan handling.  Its
+		 * destroy then reached on_destroy_decoration(), which wrote
+		 * through this GowlClient after the unref below had freed it.
+		 * Taken off here, while @c is still alive.
+		 */
+		if (c->decoration != NULL) {
+			wl_list_remove(&c->set_decoration_mode.link);
+			wl_list_remove(&c->destroy_decoration.link);
+			c->decoration = NULL;
+		}
 	}
 
 	/* Drop any decorator-module state for this client (e.g. the
@@ -17553,6 +18631,7 @@ on_client_set_title(struct wl_listener *listener, void *data)
 		                     c->title != NULL ? c->title : "");
 	gowl_foreign_toplevel_client_title(c);
 	g_signal_emit_by_name(self, "client-title-changed", c);
+	raise_all_client_popups(self);
 
 	/* Refresh the screencast window list's title/app_id (no-op on
 	 * monitor-only wlroots).  The wlroots provider ADDS a window it
@@ -17903,6 +18982,31 @@ on_xwayland_ready(struct wl_listener *listener, void *data)
 }
 #endif /* GOWL_HAVE_XWAYLAND */
 
+/*
+ * GowlPopup:
+ *
+ * The compositor's hold on one xdg_popup, from its creation to its
+ * destruction.  It used to be a bare heap listener on the surface's
+ * commit that only its own handler took off -- so a popup destroyed
+ * before its first commit (a client killed between get_popup and the
+ * commit, or one that tears a popup down unshown) left it on the
+ * surface, and wlroots asserts that a surface's commit signal is empty
+ * when the surface goes: the whole session aborted.  The popup's own
+ * destroy now ends all of it.  It also listens for `reposition', which
+ * xdg_wm_base v3 clients (GTK4 popovers, browser menus that grow) use
+ * to move a popup that is already up; wlroots leaves the constraint to
+ * the compositor, and gowl only ever applied it at the first commit.
+ */
+typedef struct {
+	struct wlr_xdg_popup *popup;
+	struct wl_listener    commit;
+	struct wl_listener    reposition;
+	struct wl_listener    destroy;
+} GowlPopup;
+
+static void on_popup_reposition (struct wl_listener *listener, void *data);
+static void on_popup_destroy    (struct wl_listener *listener, void *data);
+
 /**
  * on_new_xdg_popup:
  *
@@ -17913,96 +19017,95 @@ static void
 on_new_xdg_popup(struct wl_listener *listener, void *data)
 {
 	struct wlr_xdg_popup *popup;
+	GowlPopup *p;
 
 	(void)listener;
 	popup = (struct wlr_xdg_popup *)data;
 
-	/* Register a heap-allocated commit listener; the callback will
-	 * create the scene surface on initial_commit and then free it. */
-	LISTEN_STATIC(&popup->base->surface->events.commit, on_popup_commit);
+	p = g_new0(GowlPopup, 1);
+	p->popup = popup;
+	LISTEN(&popup->base->surface->events.commit, &p->commit,
+	       on_popup_commit);
+	LISTEN(&popup->events.reposition, &p->reposition,
+	       on_popup_reposition);
+	LISTEN(&popup->events.destroy, &p->destroy, on_popup_destroy);
 }
 
-/**
- * on_popup_commit:
+/*
+ * popup_unconstrain:
+ * @popup: a popup that has had its initial commit
  *
- * Called on each commit of a popup surface.  On the initial commit,
- * creates the scene XDG surface under the parent's scene tree,
- * constrains the popup to the monitor bounds, then removes itself.
- * Ported from dwl's commitpopup().
+ * Keeps @popup inside the area its window may draw in, by the
+ * positioner's own rules.  wlroots wants the box in the coordinate
+ * space of the root toplevel's SURFACE -- its origin is the surface
+ * corner, which is the window geometry origin minus the geometry
+ * offset (a GTK window's invisible shadow) -- so the box is the area
+ * minus where that surface corner is drawn.  For a gowl window the
+ * window geometry is drawn at the frame corner plus the border and
+ * any title bar a module keeps (GOWL_CLIENT_INSET_TOP); the frame
+ * corner alone put the box out by exactly that much.
  */
 static void
-on_popup_commit(struct wl_listener *listener, void *data)
+popup_unconstrain(struct wlr_xdg_popup *popup)
 {
-	struct wlr_surface *surface;
-	struct wlr_xdg_popup *popup;
-	struct wlr_scene_tree *parent_tree;
+	struct wlr_surface *s;
 	struct wlr_box box;
 	GowlClient *c;
+	gint ox, oy;
 
-	surface = (struct wlr_surface *)data;
-	popup = wlr_xdg_popup_try_from_wlr_surface(surface);
-	if (popup == NULL)
-		goto done;
-
-	if (!popup->base->initial_commit)
-		return;
-
-	if (popup->parent == NULL)
-		goto done;
-
-	parent_tree = (struct wlr_scene_tree *)popup->parent->data;
-	if (parent_tree == NULL)
-		goto done;
-
-	popup->base->surface->data = wlr_scene_xdg_surface_create(
-		parent_tree, popup->base);
-
-	/* Walk up to find the owning client for constraining the popup
-	 * to the monitor bounds */
+	/* Walk up to the owning client.  A layer surface's popup has
+	 * none (c stays NULL) and is handled below. */
 	c = NULL;
-	{
-		struct wlr_surface *s;
+	for (s = popup->parent; s != NULL; ) {
+		struct wlr_xdg_surface *xdg;
+		struct wlr_xdg_popup *p;
 
-		for (s = popup->parent; s != NULL; ) {
-			struct wlr_xdg_surface *xdg;
-			struct wlr_xdg_popup *p;
+		xdg = wlr_xdg_surface_try_from_wlr_surface(s);
+		if (xdg == NULL)
+			break;
 
-			xdg = wlr_xdg_surface_try_from_wlr_surface(s);
-			if (xdg == NULL)
-				break;
-
-			if (xdg->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL) {
-				c = (GowlClient *)xdg->data;
-				break;
-			}
-
-			p = wlr_xdg_popup_try_from_wlr_surface(s);
-			if (p != NULL)
-				s = p->parent;
-			else
-				break;
+		if (xdg->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL) {
+			c = (GowlClient *)xdg->data;
+			break;
 		}
+
+		p = wlr_xdg_popup_try_from_wlr_surface(s);
+		if (p != NULL)
+			s = p->parent;
+		else
+			break;
 	}
 
-	/* Constrain popup to monitor bounds -- except a staged window's,
-	 * which is constrained to its own stage cell.  A staged window
-	 * keeps a c->mon but sits tens of thousands of pixels away from
-	 * it; the monitor box would slide the popup across onto the
-	 * person's real screen, drawn over their desktop and taking
-	 * their clicks.  The stage output is exactly the window's
-	 * geometry (borderless, gowl-stage.c), so the box is that. */
-	if (c != NULL && c->isstaged) {
-		box.x = 0;
-		box.y = 0;
-		box.width = c->geom.width;
-		box.height = c->geom.height;
-		wlr_xdg_popup_unconstrain_from_box(popup, &box);
-	} else if (c != NULL && c->mon != NULL) {
-		box = c->mon->w;
-		box.x -= c->geom.x;
-		box.y -= c->geom.y;
-		wlr_xdg_popup_unconstrain_from_box(popup, &box);
-	} else if (c == NULL) {
+	if (c != NULL) {
+		/* Where the root surface's corner is, relative to the
+		 * frame corner. */
+		ox = (gint)c->bw;
+		oy = (gint)c->bw + GOWL_CLIENT_INSET_TOP(c);
+		if (c->xdg_toplevel != NULL) {
+			ox -= c->xdg_toplevel->base->geometry.x;
+			oy -= c->xdg_toplevel->base->geometry.y;
+		}
+
+		/* A staged window's popup is kept inside its own stage
+		 * cell.  A staged window keeps a c->mon but sits tens of
+		 * thousands of pixels away from it; the monitor box would
+		 * slide the popup across onto the person's real screen,
+		 * drawn over their desktop and taking their clicks.  The
+		 * stage output is exactly the window's frame (gowl-stage.c),
+		 * so the box is that. */
+		if (c->isstaged) {
+			box.x = -ox;
+			box.y = -oy;
+			box.width = c->geom.width;
+			box.height = c->geom.height;
+			wlr_xdg_popup_unconstrain_from_box(popup, &box);
+		} else if (c->mon != NULL) {
+			box = c->mon->w;
+			box.x -= c->geom.x + ox;
+			box.y -= c->geom.y + oy;
+			wlr_xdg_popup_unconstrain_from_box(popup, &box);
+		}
+	} else {
 		/* A layer surface's popup: within its output, measured
 		 * from where the surface is (dwl does the same). */
 		struct wlr_layer_surface_v1 *lsurf =
@@ -18016,10 +19119,109 @@ on_popup_commit(struct wl_listener *listener, void *data)
 			wlr_xdg_popup_unconstrain_from_box(popup, &box);
 		}
 	}
+}
+
+/**
+ * on_popup_commit:
+ *
+ * Called on each commit of a popup surface until the initial one.
+ * On the initial commit, creates the scene XDG surface under the
+ * parent's popup tree, constrains the popup to the monitor bounds,
+ * then stops listening to commits (the popup's destroy still ends the
+ * rest).  Ported from dwl's commitpopup().
+ */
+static void
+on_popup_commit(struct wl_listener *listener, void *data)
+{
+	struct wlr_xdg_popup *popup;
+	struct wlr_xdg_toplevel *toplevel;
+	struct wlr_scene_tree *parent_tree;
+	GowlPopup *p;
+
+	p = wl_container_of(listener, p, commit);
+	popup = p->popup;
+	(void)data;
+
+	if (!popup->base->initial_commit)
+		return;
+
+	if (popup->parent == NULL)
+		goto done;
+
+	parent_tree = (struct wlr_scene_tree *)popup->parent->data;
+	if (parent_tree == NULL)
+		goto done;
+
+	/*
+	 * A toplevel's popups go in its own popup tree, not straight in
+	 * its frame.  The client places a popup relative to its window
+	 * geometry, and the frame's corner is the border's: a menu came
+	 * up a border width up and left of where it belonged, and under
+	 * a floating desktop's title bar a whole bar's height too high,
+	 * over the combo box that opened it.  The popup tree is kept where
+	 * the window's content is (client_place_popups).  Not the content
+	 * node itself: the clip set on that one would cut the popups.
+	 */
+	toplevel = wlr_xdg_toplevel_try_from_wlr_surface(popup->parent);
+	if (toplevel != NULL) {
+		GowlClient *c = (GowlClient *)toplevel->base->data;
+
+		if (c != NULL && c->scene == parent_tree && c->popups != NULL) {
+			parent_tree = c->popups;
+			client_place_popups(c);
+			wlr_scene_node_raise_to_top(&c->popups->node);
+		}
+	}
+
+	popup->base->surface->data = wlr_scene_xdg_surface_create(
+		parent_tree, popup->base);
+
+	popup_unconstrain(popup);
 
 done:
-	wl_list_remove(&listener->link);
-	g_free(listener);
+	/* Commits are of no more interest; the destroy takes the rest.
+	 * Re-initialised so that destroy's remove is harmless. */
+	wl_list_remove(&p->commit.link);
+	wl_list_init(&p->commit.link);
+}
+
+/*
+ * on_popup_reposition:
+ *
+ * xdg_popup.reposition: wlroots has computed the new geometry from the
+ * new positioner and leaves the constraint to us -- without this a
+ * popover that grows near a screen edge (or a staged window's, near
+ * its cell's) opened off the output or across onto the next one.
+ */
+static void
+on_popup_reposition(struct wl_listener *listener, void *data)
+{
+	GowlPopup *p;
+
+	p = wl_container_of(listener, p, reposition);
+	(void)data;
+
+	popup_unconstrain(p->popup);
+}
+
+/*
+ * on_popup_destroy:
+ *
+ * The popup is going: every listener of ours comes off its surface
+ * and the popup before wlroots frees them (and asserts on any left).
+ */
+static void
+on_popup_destroy(struct wl_listener *listener, void *data)
+{
+	GowlPopup *p;
+
+	p = wl_container_of(listener, p, destroy);
+	(void)data;
+
+	wl_list_remove(&p->commit.link);
+	wl_list_remove(&p->reposition.link);
+	wl_list_remove(&p->destroy.link);
+	g_free(p);
 }
 
 /* -----------------------------------------------------------
@@ -18139,21 +19341,7 @@ gowl_compositor_arrangelayers(
 		       == ls->wlr_layer_surface->surface)
 			return;
 
-		/* Drop any previous grab before clearing client focus,
-		 * so the focus_client() guard does not refuse our own
-		 * hand-off, then claim the grab BEFORE notifying enter.
-		 * From here until this surface unmaps, every other focus
-		 * change is refused -- that is what keeps a launcher
-		 * from ending up visible but deaf when an arrange, a
-		 * pointer enter, or a host embedder tries to refocus a
-		 * window a few milliseconds later. */
-		self->exclusive_layer = NULL;
-		gowl_compositor_focus_client(self, NULL, FALSE);
-		self->exclusive_layer = ls;
-
-		wlr_seat_keyboard_notify_enter(self->wlr_seat,
-			ls->wlr_layer_surface->surface,
-			NULL, 0, NULL);
+		layer_grant_keyboard(self, ls, TRUE);
 		return;
 	}
 
@@ -18169,6 +19357,88 @@ gowl_compositor_arrangelayers(
 		gowl_compositor_focus_client(self,
 			focustop(self, self->selmon), TRUE);
 	}
+}
+
+/*
+ * layer_grant_keyboard:
+ * @ls: a mapped layer surface that asks for the keyboard
+ * @exclusive: %TRUE for keyboard_interactive = exclusive, which holds
+ *   the keyboard until it unmaps or stops asking; %FALSE for on_demand,
+ *   which only receives it (on map, or when clicked) and loses it to
+ *   the next focus change like any window
+ *
+ * The one place a layer surface is given wl_keyboard focus.
+ *
+ * Exclusive: drop any previous grab before clearing client focus, so
+ * the focus_client() guard does not refuse our own hand-off, then
+ * claim the grab BEFORE notifying enter.  From here until the surface
+ * unmaps, every other focus change is refused -- that is what keeps a
+ * launcher from ending up visible but deaf when an arrange, a pointer
+ * enter, or a host embedder tries to refocus a window a few
+ * milliseconds later.
+ *
+ * On demand: it used to take that same grab, and a panel or dock that
+ * declares on_demand (it wants typing only when the user picks it)
+ * then held the keyboard for as long as it was up -- no click or key
+ * binding could focus a window again.  Now it is refused like any
+ * other focus change while the session is locked or another grab
+ * holds, and given no grab of its own.
+ */
+static void
+layer_grant_keyboard(
+	GowlCompositor   *self,
+	GowlLayerSurface *ls,
+	gboolean          exclusive
+){
+	if (ls->wlr_layer_surface == NULL)
+		return;
+	if (exclusive) {
+		self->exclusive_layer = NULL;
+		gowl_compositor_focus_client(self, NULL, FALSE);
+		self->exclusive_layer = ls;
+	} else {
+		if (self->locked || gowl_compositor_keyboard_is_grabbed(self))
+			return;
+		if (self->wlr_seat->keyboard_state.focused_surface
+		    == ls->wlr_layer_surface->surface)
+			return;
+		gowl_compositor_focus_client(self, NULL, FALSE);
+	}
+
+	/* No held keys: the key that opened a launcher must not reach it
+	 * as already pressed. */
+	wlr_seat_keyboard_notify_enter(self->wlr_seat,
+		ls->wlr_layer_surface->surface, NULL, 0, NULL);
+}
+
+/*
+ * layer_focus_on_click:
+ * @surface: the surface under the pointer at a button press, with no
+ *   window there
+ *
+ * A press on an on-demand layer surface (a panel's search field, a
+ * dock's run box) is the user picking it: it gets the keyboard, with
+ * no grab, so a later click on a window takes it back.
+ */
+static void
+layer_focus_on_click(
+	GowlCompositor     *self,
+	struct wlr_surface *surface
+){
+	struct wlr_layer_surface_v1 *lsurf;
+	GowlLayerSurface *ls;
+
+	lsurf = wlr_layer_surface_v1_try_from_wlr_surface(
+		wlr_surface_get_root_surface(surface));
+	if (lsurf == NULL)
+		return;
+	ls = (GowlLayerSurface *)lsurf->data;
+	if (ls == NULL || ls->wlr_layer_surface == NULL)
+		return;
+	if (gowl_layer_focus_on_demand(self->locked, ls->mapped,
+		    (guint32)lsurf->current.keyboard_interactive,
+		    (gint)lsurf->current.layer, TRUE))
+		layer_grant_keyboard(self, ls, FALSE);
 }
 
 /**
@@ -18275,6 +19545,7 @@ on_layer_commit(struct wl_listener *listener, void *data)
 	GowlCompositor *self;
 	struct wlr_scene_tree *target_layer;
 	struct wlr_layer_surface_v1_state old_state;
+	gboolean was_mapped;
 
 	ls = wl_container_of(listener, ls, commit);
 	self = ls->compositor;
@@ -18292,6 +19563,7 @@ on_layer_commit(struct wl_listener *listener, void *data)
 	if (ls->wlr_layer_surface->current.committed == 0 &&
 	    ls->mapped == ls->wlr_layer_surface->surface->mapped)
 		return;
+	was_mapped = ls->mapped;
 	ls->mapped = ls->wlr_layer_surface->surface->mapped;
 
 	/* Check if the surface moved to a different layer */
@@ -18303,6 +19575,19 @@ on_layer_commit(struct wl_listener *listener, void *data)
 	}
 
 	gowl_compositor_arrangelayers(self, ls->mon);
+
+	if (!was_mapped && ls->mapped) {
+		/* An on-demand drawer or launcher that just opened gets the
+		 * keyboard, without the grab an exclusive one holds. */
+		if (gowl_layer_focus_on_demand(self->locked, TRUE,
+			    (guint32)ls->wlr_layer_surface
+				->current.keyboard_interactive,
+			    (gint)ls->wlr_layer_surface->current.layer, FALSE))
+			layer_grant_keyboard(self, ls, FALSE);
+		/* GowlLayerSurface::map was declared and documented and
+		 * never emitted: a module waiting on it waited for ever. */
+		g_signal_emit_by_name(ls, "map");
+	}
 }
 
 /**
@@ -18344,6 +19629,8 @@ on_layer_unmap(struct wl_listener *listener, void *data)
 			focustop(self, self->selmon), TRUE);
 
 	gowl_compositor_motionnotify(self, 0);
+
+	g_signal_emit_by_name(ls, "unmap");
 }
 
 /**
@@ -18387,6 +19674,17 @@ on_layer_destroy(struct wl_listener *listener, void *data)
 	if (ls->mon != NULL)
 		ls->mon->layer_surfaces = g_list_remove(
 			ls->mon->layer_surfaces, ls);
+
+	/* Whoever holds a reference past this (a module, a Lisp wrapper)
+	 * is told now -- GowlLayerSurface::destroy was never emitted --
+	 * and afterwards finds the wlroots pointers gone rather than
+	 * dangling: they are freed when this returns. */
+	g_signal_emit_by_name(ls, "destroy");
+	ls->wlr_layer_surface = NULL;
+	ls->scene_layer_surface = NULL;
+	ls->scene = NULL;
+	ls->mapped = FALSE;
+	ls->mon = NULL;
 
 	g_debug("Layer surface destroyed");
 	g_object_unref(ls);
@@ -18520,6 +19818,56 @@ on_new_session_lock(struct wl_listener *listener, void *data)
 }
 
 /*
+ * lock_give_keyboard:
+ * @self: the compositor
+ * @surface: a session-lock surface
+ *
+ * The one place a session-lock surface is given the keyboard, both
+ * when it appears and when the surface that had it is gone.  No held
+ * keys are sent: a key pressed while the lock engaged must not reach
+ * the password prompt as already down.  tests/test-close-guard.sh
+ * counts this as the single lock-surface call site.
+ */
+static void
+lock_give_keyboard(
+	GowlCompositor     *self,
+	struct wlr_surface *surface
+){
+	wlr_seat_keyboard_notify_enter(self->wlr_seat, surface, NULL, 0, NULL);
+}
+
+/*
+ * lock_focus_remaining_surface:
+ *
+ * Gives the keyboard to a tracked lock surface, preferring one on an
+ * output in the layout.  Called when the surface that had it is gone.
+ */
+static void
+lock_focus_remaining_surface(GowlCompositor *self)
+{
+	GowlLockSurface *ls;
+	GowlLockSurface *pick = NULL;
+
+	wl_list_for_each(ls, &self->lock_surfaces, link) {
+		GowlMonitor *m;
+
+		if (ls->surface == NULL || ls->surface->surface == NULL)
+			continue;
+		m = ls->surface->output != NULL
+			? (GowlMonitor *)ls->surface->output->data : NULL;
+		if (m != NULL && m->in_layout) {
+			pick = ls;
+			break;
+		}
+		if (pick == NULL)
+			pick = ls;
+	}
+	if (pick == NULL)
+		return;
+	lock_give_keyboard(self, pick->surface->surface);
+}
+
+/*
  * A tracked lock surface has gone (the client dropped it, or the output
  * it belonged to was unplugged).  wlroots destroys its scene tree with
  * the surface, so there is nothing here but the bookkeeping.
@@ -18528,12 +19876,31 @@ static void
 on_lock_surface_destroy(struct wl_listener *listener, void *data)
 {
 	GowlLockSurface *ls;
+	GowlCompositor *self;
+	struct wlr_surface *focused;
+	gboolean had_keyboard;
 
 	(void)data;
 	ls = wl_container_of(listener, ls, destroy);
+	self = ls->compositor;
+	focused = self->wlr_seat->keyboard_state.focused_surface;
+	had_keyboard = focused == NULL || focused == ls->surface->surface;
 	wl_list_remove(&ls->destroy.link);
 	wl_list_remove(&ls->link);
 	g_free(ls);
+
+	/*
+	 * The keyboard goes to the lock surface made last, so with two
+	 * outputs it is usually the external's.  Unplug that one while
+	 * locked and its surface goes with it -- and nothing gave the
+	 * keyboard to the one left: a key reaches only the seat's focused
+	 * surface while locked, and a click does nothing, so the password
+	 * prompt on the laptop panel got no keys and the only way back in
+	 * was a VT switch.  Hand it to a remaining surface on an output
+	 * that is still in the layout.
+	 */
+	if (had_keyboard && self->cur_lock != NULL)
+		lock_focus_remaining_surface(self);
 }
 
 /**
@@ -18614,8 +19981,7 @@ on_lock_surface_create(struct wl_listener *listener, void *data)
 	}
 
 	/* Give the lock surface keyboard focus */
-	wlr_seat_keyboard_notify_enter(self->wlr_seat,
-		lock_surface->surface, NULL, 0, NULL);
+	lock_give_keyboard(self, lock_surface->surface);
 }
 
 /**

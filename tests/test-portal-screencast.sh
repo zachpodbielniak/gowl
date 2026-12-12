@@ -386,6 +386,20 @@ fi
 close_session
 echo "ok: a transient grant stays in memory"
 
+# A transient grant is "while the application runs": it is bound to the
+# connection that obtained it and dropped when that leaves the bus.
+# Every gdbus call here is its own connection, gone by now, so token5
+# must not restore -- it used to, silently, for the life of the portal.
+runs=$(chooser_runs)
+create test.app
+select_sources test.app "{'types': <uint32 1>, 'persist_mode': <uint32 1>, 'restore_data': <('gowl', uint32 1, <'$token5'>)>}"
+start test.app
+grep -q "uint32 0" "$RUNTIME/start.txt" || fail "Start after a gone grant: $(cat "$RUNTIME/start.txt")"
+[ "$(chooser_runs)" = $((runs + 1)) ] \
+	|| fail "a transient grant outlived the connection it was given to"
+close_session
+echo "ok: a transient grant dies with its connection"
+
 # --- Screenshot ------------------------------------------------------
 png_size () {
 	# The IHDR chunk: width and height, big-endian, at bytes 16..23.

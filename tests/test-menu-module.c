@@ -295,9 +295,35 @@ test_everything_is_swallowed_while_open(Fixture *f, gconstpointer data)
 	/* Including keys the menu does nothing with: a modal list that
 	 * lets F5 through is typing into the window underneath. */
 	g_assert_true(key(f, XKB_KEY_F5));
+	/* And the release of a key it took. */
+	g_assert_true(gowl_keybind_handler_handle_key(
+		GOWL_KEYBIND_HANDLER(f->module), 0, XKB_KEY_F5, FALSE));
+	/* Not the release of one it never saw pressed: a key held in a
+	 * terminal when a chooser card opened.  It was swallowed, and the
+	 * terminal, which saw the press, repeated the key forever. */
+	g_assert_false(gowl_keybind_handler_handle_key(
+		GOWL_KEYBIND_HANDLER(f->module), 0, XKB_KEY_a, FALSE));
+	/* Shift let go first: the press was `A', the release reads `a'. */
+	g_assert_true(key(f, XKB_KEY_A));
 	g_assert_true(gowl_keybind_handler_handle_key(
 		GOWL_KEYBIND_HANDLER(f->module), 0, XKB_KEY_a, FALSE));
 	g_free(run(f, "menu-close", NULL));
+}
+
+/* Open, the card holds the keyboard as a modal: a focused window that
+ * inhibits shortcuts (a VM viewer, a page with Keyboard Lock) used to
+ * take every key typed at the card.  Closed, it lets go. */
+static void
+test_open_card_is_keyboard_modal(Fixture *f, gconstpointer data)
+{
+	NEED_MODULE(f);
+
+	g_assert_false(gowl_compositor_get_keyboard_modal(f->comp));
+	g_free(run(f, "menu-open", NULL));
+	g_assert_true(is_open(f));
+	g_assert_true(gowl_compositor_get_keyboard_modal(f->comp));
+	g_free(run(f, "menu-close", NULL));
+	g_assert_false(gowl_compositor_get_keyboard_modal(f->comp));
 }
 
 static void
@@ -1367,6 +1393,8 @@ main(int argc, char *argv[])
 	g_test_add(path, Fixture, NULL, fixture_setup, fn, fixture_teardown)
 
 	ADD("/menu-module/toggles", test_menu_toggles);
+	ADD("/menu-module/open-card-is-keyboard-modal",
+	    test_open_card_is_keyboard_modal);
 	g_test_add_func("/menu-module/menu-path-adds-programs",
 	                test_menu_path_adds_programs);
 	ADD("/menu-module/toggling-to-another-route-moves",

@@ -37,11 +37,21 @@
 
 #include "gowl-core-private.h"
 #include <wlr/backend/libinput.h>
+#include <string.h>
+#include <time.h>
 
 typedef struct {
 	GowlCompositor          *compositor;
 	struct wlr_input_device *device;
 	struct wl_listener       destroy;
+	/*
+	 * The buttons this pointer has down, as the compositor was handed
+	 * them (see gowl_input_config_note_button()).  The compositor's own
+	 * held_buttons and the seat's count do not say which device pressed
+	 * what, and a mouse unplugged mid-press never sends its releases.
+	 */
+	guint32                  held[8];
+	guint                    held_count;
 } GowlTrackedDevice;
 
 static gboolean
@@ -317,12 +327,78 @@ static void
 on_tracked_device_destroy(struct wl_listener *listener, void *data)
 {
 	GowlTrackedDevice *t = wl_container_of(listener, t, destroy);
+	GowlCompositor    *comp = t->compositor;
+	guint32            held[G_N_ELEMENTS(t->held)];
+	guint              n;
+	guint              i;
 	(void)data;
 
+	/* Copied out before the record goes: the releases below run the
+	 * whole button path, which must not find this device still listed. */
+	n = t->held_count;
+	memcpy(held, t->held, n * sizeof held[0]);
+
 	wl_list_remove(&t->destroy.link);
-	t->compositor->input_devices =
-		g_list_remove(t->compositor->input_devices, t);
+	comp->input_devices = g_list_remove(comp->input_devices, t);
 	g_free(t);
+
+	/*
+	 * A pointer unplugged (or a Bluetooth mouse gone to sleep) with a
+	 * button down never sends that button's release.  The seat would
+	 * hold the press for good -- every later press of the same button,
+	 * from any device, dropped as a repeat -- and the compositor's
+	 * implicit grab would keep the pointer pinned to the window the
+	 * press went to.  Release what it held, through the normal path.
+	 */
+	for (i = 0; i < n; i++) {
+		struct timespec now;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		gowl_compositor_handle_pointer_button(comp, held[i],
+			WL_POINTER_BUTTON_STATE_RELEASED,
+			(guint32)(now.tv_sec * 1000 + now.tv_nsec / 1000000));
+	}
+}
+
+/**
+ * gowl_input_config_note_button:
+ * @self: the compositor
+ * @dev: the physical pointer the button came from
+ * @button: the button code
+ * @pressed: %TRUE for a press, %FALSE for a release
+ *
+ * Remembers which buttons @dev holds, so that unplugging it mid-press
+ * can release them (on_tracked_device_destroy()).  Untracked devices
+ * are ignored.
+ */
+void
+gowl_input_config_note_button(
+	GowlCompositor          *self,
+	struct wlr_input_device *dev,
+	guint32                  button,
+	gboolean                 pressed
+){
+	GList *l;
+
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	for (l = self->input_devices; l != NULL; l = l->next) {
+		GowlTrackedDevice *t = (GowlTrackedDevice *)l->data;
+		guint i;
+
+		if (t->device != dev)
+			continue;
+		for (i = 0; i < t->held_count; i++) {
+			if (t->held[i] != button)
+				continue;
+			if (!pressed)
+				t->held[i] = t->held[--t->held_count];
+			return;
+		}
+		if (pressed && t->held_count < G_N_ELEMENTS(t->held))
+			t->held[t->held_count++] = button;
+		return;
+	}
 }
 
 /**

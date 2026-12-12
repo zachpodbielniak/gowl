@@ -309,6 +309,99 @@ test_all_is_device_sized(void)
 	rig_down(&r);
 }
 
+/*
+ * A quarter-turned output: the output buffer is in the panel's native
+ * orientation (1920x1080 here) while the layout is 540x960 at scale 2.
+ * The screenshot used to come back sideways, and a region crop in
+ * layout coordinates cut the wrong place out of it.  The picture is
+ * now upright: device-sized in the turned shape, and the marker is
+ * where the layout says it is.
+ */
+static void
+test_rotated_output_is_upright(void)
+{
+	Rig r;
+	g_autoptr(GBytes) full = NULL;
+	g_autoptr(GBytes) mark = NULL;
+	g_autoptr(GBytes) clear = NULL;
+	gint w = 0, h = 0;
+
+	if (!rig_up(&r)) {
+		g_test_skip("no headless compositor at scale 2");
+		rig_down(&r);
+		return;
+	}
+	if (!gowl_monitor_set_transform(r.mon, 1)) {
+		g_test_skip("the headless output would not rotate");
+		rig_down(&r);
+		return;
+	}
+
+	full = gowl_compositor_screenshot_output(r.compositor, NULL,
+	           &w, &h, NULL);
+	g_assert_nonnull(full);
+	g_assert_cmpint(w, ==, LAYOUT_H * 2);
+	g_assert_cmpint(h, ==, LAYOUT_W * 2);
+	g_assert_cmpuint(g_bytes_get_size(full), ==, (gsize)w * 4 * h);
+
+	mark = gowl_compositor_screenshot_region(r.compositor, NULL,
+	           MARK_X, MARK_Y, MARK_W, MARK_H, &w, &h, NULL);
+	g_assert_nonnull(mark);
+	g_assert_cmpint(w, ==, MARK_W * 2);
+	g_assert_cmpint(h, ==, MARK_H * 2);
+	g_assert_true(all_of_colour(mark, w, h, TRUE));
+
+	/* Where the marker lands if the sideways buffer is read as
+	 * upright: (MARK_Y, layout height - MARK_X - MARK_W) turned
+	 * round.  Black now. */
+	clear = gowl_compositor_screenshot_region(r.compositor, NULL,
+	           0, 0, 100, 80, &w, &h, NULL);
+	g_assert_nonnull(clear);
+	g_assert_true(all_of_colour(clear, w, h, FALSE));
+
+	rig_down(&r);
+}
+
+/*
+ * gowl_compositor_save_png() is handed sizes by callers that cannot all
+ * be trusted to agree with the data (a Lisp DEFUN takes all three): a
+ * zero height divided by zero, and a size bigger than the data read
+ * past its end row by row.  Both are refused before anything is read.
+ */
+static void
+test_save_png_refuses_bad_sizes(void)
+{
+	g_autoptr(GBytes) tiny = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	guint8 px[2 * 2 * 4];
+	GError *error = NULL;
+
+	memset(px, 0x80, sizeof px);
+	tiny = g_bytes_new(px, sizeof px);
+	dir = g_dir_make_tmp("gowl-save-png-XXXXXX", NULL);
+	g_assert_nonnull(dir);
+	path = g_build_filename(dir, "shot.png", NULL);
+
+	g_assert_false(gowl_compositor_save_png(tiny, 2, 0, path, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(gowl_compositor_save_png(tiny, 0, 2, path, &error));
+	g_clear_error(&error);
+	g_assert_false(gowl_compositor_save_png(tiny, 64, 64, path, &error));
+	g_clear_error(&error);
+	g_assert_false(gowl_compositor_save_png(tiny, 3, 2, path, &error));
+	g_clear_error(&error);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+
+	/* The size the data really is still works. */
+	g_assert_true(gowl_compositor_save_png(tiny, 2, 2, path, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_REGULAR));
+	g_unlink(path);
+	g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -324,6 +417,10 @@ main(int argc, char *argv[])
 	                test_desktop_region_is_black);
 	g_test_add_func("/screenshot-scale/all/is-device-sized",
 	                test_all_is_device_sized);
+	g_test_add_func("/screenshot-scale/rotated/is-upright",
+	                test_rotated_output_is_upright);
+	g_test_add_func("/screenshot-scale/save-png/refuses-bad-sizes",
+	                test_save_png_refuses_bad_sizes);
 
 	return g_test_run();
 }

@@ -210,8 +210,13 @@ expo_run_free(GowlModuleExpo *mod, GowlExpoRun *run)
 static void
 expo_run_end(GowlModuleExpo *mod, GowlExpoRun *run)
 {
+	GowlCompositor *self;
+
 	mod->runs = g_list_remove(mod->runs, run);
 	expo_run_free(mod, run);
+	self = expo_compositor(mod);
+	if (mod->runs == NULL && self != NULL)
+		gowl_compositor_set_keyboard_modal(self, mod, FALSE);
 }
 
 static void
@@ -244,6 +249,10 @@ expo_capture_tile(GowlModuleExpo *mod, GowlCompositor *self, GowlMonitor *m,
 			gowl_fx_vis_set(vis, &self->rec_indicator[i]->node, FALSE);
 	}
 	gowl_fx_vis_show_tags(vis, self, m, 1u << tag_index);
+	/* Every effect sheet parked in the scene too: a sheet is a sibling
+	 * of the layers, opaque and on top, so the overview's grid, another
+	 * transition or a magnifier would otherwise BE the picture. */
+	gowl_fx_vis_hide_sheets(vis);
 
 	ok = gowl_fx_capture(mod->gl, self, m, out, divisor);
 
@@ -373,6 +382,10 @@ expo_open(GowlModuleExpo *mod, GowlCompositor *self, GowlMonitor *m,
 
 	run->progress = 0.0;
 	mod->runs = g_list_prepend(mod->runs, run);
+	/* Modal (gowl_compositor_set_keyboard_modal()): its keys reach it
+	 * even over a window that inhibits shortcuts. */
+	expo_bind(mod, self);   /* expo_run_end() clears it through this */
+	gowl_compositor_set_keyboard_modal(self, mod, TRUE);
 
 	if (scrubbing) {
 		run->scrubbing = TRUE;
@@ -421,7 +434,14 @@ expo_close(GowlModuleExpo *mod, GowlCompositor *self, GowlExpoRun *run,
 		 * nothing of the change is visible until it lifts -- and doing
 		 * it now means the desktop underneath is already correct when
 		 * the last frame of the zoom matches it exactly.
+		 *
+		 * And claimed first: the zoom IS this switch's animation.
+		 * Without the claim the selected tag transition noticed the
+		 * switch as well, and ran after the zoom landed -- a cube
+		 * turning between two pictures of the overview grid.
 		 */
+		gowl_compositor_tag_transition_claim(self, run->monitor,
+		                                     1u << tag);
 		gowl_compositor_view_tags(self, run->monitor, 1u << tag);
 	}
 

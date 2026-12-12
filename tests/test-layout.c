@@ -18,121 +18,203 @@
 
 #include "core/gowl-core-private.h"
 #include "core/gowl-layout-registry.h"
-#include "../modules/tile/gowl-layout-tile.h"
+#include "module/gowl-module-manager.h"
+#include "interfaces/gowl-layout-provider.h"
+#include <string.h>
 #include "../modules/monocle/gowl-layout-monocle.h"
 #include "../modules/float/gowl-layout-float.h"
 
-/* ---- Tile layout tests ---- */
+/* ---- Tile layout tests ----
+ *
+ * These drive gowl_compositor_layout_tile(), the function the tile
+ * module actually arranges with.  They used to test a pure helper
+ * (gowl_layout_tile) that nothing called and that had already diverged
+ * from it: no gaps, no vsplit, no portrait, and a different answer for
+ * nmaster 0.  Placement is the one thing intercepted, so the geometry
+ * read back is exactly what the layout asked for. */
+
+void gowl_compositor_layout_tile(GowlCompositor *self, GowlMonitor *m);
+
+/* Stands in for the compositor's placement (which needs a scene); this
+ * executable is linked with --export-dynamic, so tile.so binds to it. */
+void
+gowl_compositor_place_client(GowlCompositor *self, GowlClient *client,
+                             gint x, gint y, gint width, gint height)
+{
+	(void)self;
+	client->geom = (struct wlr_box){x, y, width, height};
+}
+
+typedef struct {
+	GowlCompositor *comp;
+	GowlMonitor    *mon;
+	GowlClient      clients[4];
+} TileFixture;
+
+/* @n tiled clients on a monitor whose usable area is @area. */
+static void
+tile_setup(TileFixture *f, gint n, gint nmaster, gfloat mfact,
+           struct wlr_box area)
+{
+	gint i;
+
+	memset(f, 0, sizeof(*f));
+	f->comp = gowl_compositor_new();
+	f->mon = g_object_new(GOWL_TYPE_MONITOR, NULL);
+	f->mon->compositor = f->comp;
+	f->mon->m = f->mon->w = area;
+	f->mon->tagset[0] = 1;
+	f->mon->nmaster = nmaster;
+	f->mon->mfact = mfact;
+	for (i = 0; i < n; i++) {
+		f->clients[i].mon = f->mon;
+		f->clients[i].tags = 1;
+		f->clients[i].compositor = f->comp;
+		f->comp->clients = g_list_append(f->comp->clients, &f->clients[i]);
+	}
+	gowl_compositor_layout_tile(f->comp, f->mon);
+}
+
+static void
+tile_teardown(TileFixture *f)
+{
+	g_list_free(f->comp->clients);
+	f->comp->clients = NULL;
+	g_object_unref(f->mon);
+	g_object_unref(f->comp);
+}
+
+static void
+assert_geom(GowlClient *c, gint x, gint y, gint w, gint h)
+{
+	g_assert_cmpint(c->geom.x, ==, x);
+	g_assert_cmpint(c->geom.y, ==, y);
+	g_assert_cmpint(c->geom.width, ==, w);
+	g_assert_cmpint(c->geom.height, ==, h);
+}
 
 static void
 test_tile_single_client(void)
 {
-	gint pos[4];
+	TileFixture f;
 
-	gowl_layout_tile(1, 1, 0.55, 0, 0, 1920, 1080, pos);
-
-	/* Single client in master takes full width */
-	g_assert_cmpint(pos[0], ==, 0);
-	g_assert_cmpint(pos[1], ==, 0);
-	g_assert_cmpint(pos[2], ==, 1920);
-	g_assert_cmpint(pos[3], ==, 1080);
+	tile_setup(&f, 1, 1, 0.55f, (struct wlr_box){0, 0, 1920, 1080});
+	/* Alone, the master takes the whole area, mfact or not. */
+	assert_geom(&f.clients[0], 0, 0, 1920, 1080);
+	tile_teardown(&f);
 }
 
 static void
 test_tile_two_clients(void)
 {
-	gint pos[8];
+	TileFixture f;
 
-	gowl_layout_tile(2, 1, 0.55, 0, 0, 1000, 1000, pos);
-
-	/* Master takes 55% width */
-	g_assert_cmpint(pos[0], ==, 0);    /* master x */
-	g_assert_cmpint(pos[1], ==, 0);    /* master y */
-	g_assert_cmpint(pos[2], ==, 550);  /* master w = 1000 * 0.55 */
-	g_assert_cmpint(pos[3], ==, 1000); /* master h */
-
-	/* Stack takes remaining 45% */
-	g_assert_cmpint(pos[4], ==, 550);  /* stack x */
-	g_assert_cmpint(pos[5], ==, 0);    /* stack y */
-	g_assert_cmpint(pos[6], ==, 450);  /* stack w */
-	g_assert_cmpint(pos[7], ==, 1000); /* stack h */
+	tile_setup(&f, 2, 1, 0.55f, (struct wlr_box){0, 0, 1000, 1000});
+	assert_geom(&f.clients[0], 0, 0, 550, 1000);
+	assert_geom(&f.clients[1], 550, 0, 450, 1000);
+	tile_teardown(&f);
 }
 
 static void
 test_tile_three_clients(void)
 {
-	gint pos[12];
+	TileFixture f;
 
-	gowl_layout_tile(3, 1, 0.5, 0, 0, 1000, 1000, pos);
-
-	/* Master: full height, 50% width */
-	g_assert_cmpint(pos[0], ==, 0);
-	g_assert_cmpint(pos[2], ==, 500);
-	g_assert_cmpint(pos[3], ==, 1000);
-
-	/* Stack client 1: top half of right side */
-	g_assert_cmpint(pos[4], ==, 500);
-	g_assert_cmpint(pos[5], ==, 0);
-	g_assert_cmpint(pos[6], ==, 500);
-	g_assert_cmpint(pos[7], ==, 500);
-
-	/* Stack client 2: bottom half of right side */
-	g_assert_cmpint(pos[8], ==, 500);
-	g_assert_cmpint(pos[9], ==, 500);
-	g_assert_cmpint(pos[10], ==, 500);
-	g_assert_cmpint(pos[11], ==, 500);
+	tile_setup(&f, 3, 1, 0.5f, (struct wlr_box){0, 0, 1000, 1000});
+	assert_geom(&f.clients[0], 0, 0, 500, 1000);
+	/* The stack splits its column top to bottom. */
+	assert_geom(&f.clients[1], 500, 0, 500, 500);
+	assert_geom(&f.clients[2], 500, 500, 500, 500);
+	tile_teardown(&f);
 }
 
 static void
 test_tile_two_masters(void)
 {
-	gint pos[12];
+	TileFixture f;
 
-	gowl_layout_tile(3, 2, 0.5, 0, 0, 1000, 1000, pos);
-
-	/* Master 1: top half of left side */
-	g_assert_cmpint(pos[0], ==, 0);
-	g_assert_cmpint(pos[1], ==, 0);
-	g_assert_cmpint(pos[2], ==, 500);
-	g_assert_cmpint(pos[3], ==, 500);
-
-	/* Master 2: bottom half of left side */
-	g_assert_cmpint(pos[4], ==, 0);
-	g_assert_cmpint(pos[5], ==, 500);
-	g_assert_cmpint(pos[6], ==, 500);
-	g_assert_cmpint(pos[7], ==, 500);
-
-	/* Stack: full height of right side */
-	g_assert_cmpint(pos[8], ==, 500);
-	g_assert_cmpint(pos[9], ==, 0);
-	g_assert_cmpint(pos[10], ==, 500);
-	g_assert_cmpint(pos[11], ==, 1000);
+	tile_setup(&f, 3, 2, 0.5f, (struct wlr_box){0, 0, 1000, 1000});
+	assert_geom(&f.clients[0], 0, 0, 500, 500);
+	assert_geom(&f.clients[1], 0, 500, 500, 500);
+	assert_geom(&f.clients[2], 500, 0, 500, 1000);
+	tile_teardown(&f);
 }
 
 static void
 test_tile_with_offset(void)
 {
-	gint pos[4];
+	TileFixture f;
 
-	gowl_layout_tile(1, 1, 0.55, 100, 50, 800, 600, pos);
+	/* The monitor's own place in the layout, not (0, 0). */
+	tile_setup(&f, 1, 1, 0.55f, (struct wlr_box){100, 50, 800, 600});
+	assert_geom(&f.clients[0], 100, 50, 800, 600);
+	tile_teardown(&f);
+}
 
-	g_assert_cmpint(pos[0], ==, 100);
-	g_assert_cmpint(pos[1], ==, 50);
-	g_assert_cmpint(pos[2], ==, 800);
-	g_assert_cmpint(pos[3], ==, 600);
+static void
+test_tile_more_masters_than_clients(void)
+{
+	TileFixture f;
+
+	/* nmaster above the count: every window is a master, and the
+	 * master column is the whole width -- no empty stack column. */
+	tile_setup(&f, 2, 3, 0.55f, (struct wlr_box){0, 0, 1000, 1000});
+	assert_geom(&f.clients[0], 0, 0, 1000, 500);
+	assert_geom(&f.clients[1], 0, 500, 1000, 500);
+	tile_teardown(&f);
+}
+
+static void
+test_tile_no_masters(void)
+{
+	TileFixture f;
+
+	/* nmaster 0: no master column at all, not an empty mfact-wide
+	 * one (which is what the old pure helper gave). */
+	tile_setup(&f, 2, 0, 0.55f, (struct wlr_box){0, 0, 1000, 1000});
+	assert_geom(&f.clients[0], 0, 0, 1000, 500);
+	assert_geom(&f.clients[1], 0, 500, 1000, 500);
+	tile_teardown(&f);
+}
+
+static void
+test_tile_portrait(void)
+{
+	TileFixture f;
+
+	/* A tall output turns the layout: master row on top. */
+	tile_setup(&f, 2, 1, 0.5f, (struct wlr_box){0, 0, 800, 1200});
+	assert_geom(&f.clients[0], 0, 0, 800, 600);
+	assert_geom(&f.clients[1], 0, 600, 800, 600);
+	tile_teardown(&f);
 }
 
 static void
 test_tile_zero_clients(void)
 {
-	/* Should not crash */
-	gowl_layout_tile(0, 1, 0.55, 0, 0, 1920, 1080, NULL);
+	TileFixture f;
+
+	/* Nothing to place: must not crash or divide by zero. */
+	tile_setup(&f, 0, 1, 0.55f, (struct wlr_box){0, 0, 1920, 1080});
+	tile_teardown(&f);
 }
 
 static void
 test_tile_symbol(void)
 {
-	g_assert_cmpstr(gowl_layout_tile_symbol(), ==, "[]=");
+	GowlCompositor *comp = gowl_compositor_new();
+	gchar *path;
+
+	comp->module_mgr = gowl_module_manager_new();
+	path = g_strdup_printf("%s/tile.so", GOWL_TEST_LAYOUT_MODULE_DIR);
+	g_assert_true(gowl_module_manager_load_module(comp->module_mgr, path,
+	                                              NULL));
+	g_free(path);
+	g_assert_cmpstr(gowl_layout_provider_get_symbol(GOWL_LAYOUT_PROVIDER(
+		gowl_module_manager_find_module(comp->module_mgr, "tile"))),
+		==, "[]=");
+	g_clear_object(&comp->module_mgr);
+	g_object_unref(comp);
 }
 
 /* ---- Monocle layout tests ---- */
@@ -257,6 +339,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/layout/tile/three-clients", test_tile_three_clients);
 	g_test_add_func("/layout/tile/two-masters", test_tile_two_masters);
 	g_test_add_func("/layout/tile/with-offset", test_tile_with_offset);
+	g_test_add_func("/layout/tile/more-masters-than-clients",
+	                test_tile_more_masters_than_clients);
+	g_test_add_func("/layout/tile/no-masters", test_tile_no_masters);
+	g_test_add_func("/layout/tile/portrait", test_tile_portrait);
 	g_test_add_func("/layout/tile/zero-clients", test_tile_zero_clients);
 	g_test_add_func("/layout/tile/symbol", test_tile_symbol);
 

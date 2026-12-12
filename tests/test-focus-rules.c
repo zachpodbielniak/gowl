@@ -109,13 +109,46 @@ test_layer_takes_keyboard_interactivity(void)
 	g_assert_false(gowl_layer_takes_keyboard(FALSE, TRUE, KI_NONE,
 	                                         LAYER_OVERLAY));
 
-	/* Both EXCLUSIVE (1) and ON_DEMAND (2) ask for the keyboard.
-	 * An on-demand surface still needs the grab held while it is up
-	 * -- dropping it is exactly the reported failure. */
+	/* EXCLUSIVE (1) holds the keyboard while it is up -- dropping it
+	 * was the reported launcher failure.  ON_DEMAND (2) holds no
+	 * grab: a panel that declared it kept the keyboard from every
+	 * window for as long as it was mapped. */
 	g_assert_true(gowl_layer_takes_keyboard(FALSE, TRUE, KI_EXCLUSIVE,
 	                                        LAYER_TOP));
-	g_assert_true(gowl_layer_takes_keyboard(FALSE, TRUE, KI_ON_DEMAND,
-	                                        LAYER_TOP));
+	g_assert_false(gowl_layer_takes_keyboard(FALSE, TRUE, KI_ON_DEMAND,
+	                                         LAYER_TOP));
+	g_assert_false(gowl_layer_takes_keyboard(FALSE, TRUE, KI_ON_DEMAND,
+	                                         LAYER_OVERLAY));
+}
+
+static void
+test_layer_focus_on_demand(void)
+{
+	/* On map: TOP and above, like a launcher's grab -- without it. */
+	g_assert_true(gowl_layer_focus_on_demand(FALSE, TRUE, KI_ON_DEMAND,
+	                                         LAYER_TOP, FALSE));
+	g_assert_true(gowl_layer_focus_on_demand(FALSE, TRUE, KI_ON_DEMAND,
+	                                         LAYER_OVERLAY, FALSE));
+	g_assert_false(gowl_layer_focus_on_demand(FALSE, TRUE, KI_ON_DEMAND,
+	                                          LAYER_BOTTOM, FALSE));
+
+	/* On a click: any layer -- the user picked it. */
+	g_assert_true(gowl_layer_focus_on_demand(FALSE, TRUE, KI_ON_DEMAND,
+	                                         LAYER_BOTTOM, TRUE));
+	g_assert_true(gowl_layer_focus_on_demand(FALSE, TRUE, KI_ON_DEMAND,
+	                                         LAYER_BACKGROUND, TRUE));
+
+	/* Only on-demand: none never, exclusive has its grab instead. */
+	g_assert_false(gowl_layer_focus_on_demand(FALSE, TRUE, KI_NONE,
+	                                          LAYER_TOP, TRUE));
+	g_assert_false(gowl_layer_focus_on_demand(FALSE, TRUE, KI_EXCLUSIVE,
+	                                          LAYER_TOP, TRUE));
+
+	/* Never unmapped, never under the lock. */
+	g_assert_false(gowl_layer_focus_on_demand(FALSE, FALSE, KI_ON_DEMAND,
+	                                          LAYER_TOP, TRUE));
+	g_assert_false(gowl_layer_focus_on_demand(TRUE, TRUE, KI_ON_DEMAND,
+	                                          LAYER_TOP, TRUE));
 }
 
 static void
@@ -441,6 +474,8 @@ main(int argc, char **argv)
 	                test_layer_takes_keyboard_interactivity);
 	g_test_add_func("/focus-rules/layer-takes-keyboard/lifecycle",
 	                test_layer_takes_keyboard_lifecycle);
+	g_test_add_func("/focus-rules/layer-focus-on-demand",
+	                test_layer_focus_on_demand);
 
 	g_test_add_func("/focus-rules/decide/allow-baseline",
 	                test_focus_allow_baseline);

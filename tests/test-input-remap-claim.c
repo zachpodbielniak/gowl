@@ -799,6 +799,36 @@ test_ipc_refusals_and_disable(
 	g_assert_null(pedal->group);
 }
 
+/*
+ * A command target that switches remapping off from its own press: the
+ * claim is re-decided inside the press, which frees the held entry (and
+ * for a game controller the whole record) the press was decided with.
+ * The press must not read either afterwards; under ASan/valgrind the
+ * old code was a use-after-free here.  The pedal is back in the group,
+ * and its release and next key go the normal way.
+ */
+static void
+test_command_disables_from_its_press(
+	Rig           *r,
+	gconstpointer  data
+){
+	struct wlr_keyboard *pedal;
+
+	(void)data;
+	RIG_UP(r);
+	ipc_ok(r, "inputremap-add {name: pedals, match: {name: \"Test Pedal\"}, "
+	          "map: {KEY_E: {command: \"inputremap-disable\"}}}");
+	pedal = plug_keyboard(r, "Test Pedal");
+	g_assert_null(pedal->group);
+	key(pedal, KEY_E, TRUE);
+	g_assert_true(pedal->group == r->compositor->wlr_kb_group);
+	key(pedal, KEY_E, FALSE);
+	ipc_ok(r, "inputremap-enable");
+	g_assert_null(pedal->group);
+	ipc_ok(r, "inputremap-clear");
+	g_assert_true(pedal->group == r->compositor->wlr_kb_group);
+}
+
 int
 main(
 	int    argc,
@@ -823,6 +853,8 @@ main(
 	ADD("pointer-buttons", TRUE, test_pointer_buttons);
 	ADD("list-devices", TRUE, test_list_devices);
 	ADD("ipc-refusals-and-disable", TRUE, test_ipc_refusals_and_disable);
+	ADD("command-disables-from-its-press", TRUE,
+	    test_command_disables_from_its_press);
 
 #undef ADD
 	return g_test_run();

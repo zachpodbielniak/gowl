@@ -202,6 +202,7 @@ Layout engine settings.
 | =default= | string | ="tile"= | Default layout: any layout a loaded module registered --- ="tile"=, ="float"=, ="monocle"=, ="scrolling"=, ="tabbed"=, ="bstack"=, ="deck"=, ="grid"=, ="mirrortile"=, ="columns"=, ="centeredmaster"=, ="fibonacci"= |
 | =mfact=   | float  | =0.55=   | Master area factor (0.05 - 0.95)                 |
 | =nmaster= | int    | =1=      | Number of windows in the master area             |
+| =tag-count= | int  | =9=      | How many tags (workspaces) exist, 1 - 31. The bar draws this many, and every way of choosing tags -- the =tag-*= keybind actions, the IPC socket, Lisp, MCP -- keeps only these; a mask naming none of them does nothing |
 | =scroll-column-width= | float | =0.5= | Window size as a fraction of usable width (landscape/square) or height (portrait).  0.5 shows two columns or rows, 1.0 shows one.  Matches Hyprland's =scrolling.column_width= |
 
 Layouts adapt to each monitor's current logical dimensions on every
@@ -662,6 +663,8 @@ A Wayland seat tells its clients which input devices it has, and a client only a
 - a *virtual keyboard* some client created with =zwp_virtual_keyboard_v1=: an on-screen keyboard, an input method, =wtype=, a remote.
 
 Virtual keyboards did not count before 0.5.3. On a machine with no physical keyboard --- a tablet, a VR headset, a headless session --- the seat never offered =wl_keyboard= at all, so keys typed on an on-screen keyboard reached no application (none had a =wl_keyboard= to receive them on), and a GTK or Qt window never enabled its text field: a toolkit learns that its window has focus from =wl_keyboard.enter=. Virtual keyboards are still kept out of the hardware keyboard group, so the input recorder cannot mistake one for hardware ([[file:input-recording.org][input-recording.org]]); they count for the capability only.
+
+A virtual keyboard's keys are read in the keymap its client uploaded, with the modifiers it sent, and reach the focused window with that keymap: =wtype hello= types =hello=, =wtype -M ctrl c= is Ctrl+C, and Shift on wvkbd or squeekboard shifts. Compositor keybinds see them as they would see the same keys on a real keyboard. (Until December 2026, every virtual keyboard but an input method's was decoded in the physical keyboard's layout and its modifiers were dropped, so =wtype hello= arrived as Esc, 1, 2, 2, 3.)
 
 The capability follows the keyboards: it appears when the first one does and goes when the last one leaves. That is right for an on-screen keyboard, which stays. It is not enough for a program that creates a virtual keyboard, types and exits (=wtype=): its keys are sent before any application has had time to notice the new capability and bind =wl_keyboard=, and are lost. For that --- and for any session that has to host real toolkit clients with no keyboard attached, a test rig included --- turn the capability on for good:
 
@@ -3063,7 +3066,7 @@ pointer-confine-escape: "Super+Ctrl+Escape"
 | Key                 | Type   | Default | Meaning                                                        |
 |---------------------+--------+---------+----------------------------------------------------------------|
 | =idle-timeout=      | int    | 300     | After this many seconds without input the idle manager emits =idle= (the screenlock module's auto-lock, an embedder's hook); the next input emits =resume=. 0 never. |
-| =dpms-timeout=      | int    | 0       | After this many seconds without input every output is powered off. Any input powers them back on. 0 never. |
+| =dpms-timeout=      | int    | 0       | After this many seconds without input every output is powered off. Any input powers them back on. 0 never. Both timeouts are capped at about 24.8 days (the event loop's timer takes an int of milliseconds); a longer one waits that long. |
 | =allow-tearing=     | bool   | false   | A fullscreen window that asks for it through tearing-control-v1 (a game) is page-flipped without waiting for vblank. Never applied to anything but a fullscreen window. |
 | =focus-on-activate= | string | smart   | What a window's request to be activated does -- xdg-activation, an X11 =_NET_ACTIVE_WINDOW=, a taskbar's foreign-toplevel request. =smart= focuses it if it is visible on the selected monitor and marks it urgent otherwise; =urgent= only ever marks; =focus= views its tags and focuses it; =none= ignores the request. |
 | =pointer-confine-focus-pin= | bool | true | While the compositor confines the pointer to a window (=toggle_pointer_confine=, a =confine-pointer= rule), keep the keyboard there: sloppy focus, a newly mapped window and another program's activation request cannot take it. The confined program's own windows are let through. See [[#pointer-confine][Keeping the pointer in a window]]. |
@@ -3071,7 +3074,7 @@ pointer-confine-escape: "Super+Ctrl+Escape"
 
 Both timers are held off while a visible window holds an *idle inhibitor* (idle-inhibit-v1): a video player, a presentation. So is the screenlock module's auto-lock. An inhibitor on a window on another tag does not count -- a paused video behind the work you are doing must not keep the screen on.
 
-Outputs powered off this way keep their place in the layout and their windows; nothing migrates. That is the difference from the lid policy, which disables a panel that is genuinely gone. =wlopm= and =swayidle= drive the same path through wlr-output-power-management, and the =output_power= keybind action toggles it by hand. An explicit off is not undone by the very next input -- that is the release of the key that ran it -- but by any input half a second later.
+Outputs powered off this way keep their place in the layout and their windows; nothing migrates. That is the difference from the lid policy, which disables a panel that is genuinely gone. =wlopm= and =swayidle= drive the same path through wlr-output-power-management, and the =output_power= keybind action toggles it by hand. An explicit off is not undone by the very next input -- that is the release of the key that ran it -- but by any input half a second later. Powering on restores the mode the output ran at when it was powered off, not its preferred mode, so a mode set with wlr-randr or kanshi survives a wake; an output enabled by the lid or output management is no longer counted as powered off.
 
 *** Keybinds
 :PROPERTIES:
@@ -3303,7 +3306,7 @@ Rules match clients by =app_id= and/or =title= and apply settings.
 | =idle-inhibit= | bool | =false= | While visible, holds the idle and dpms timers off as an idle-inhibit-v1 inhibitor would |
 | =is-floating= | bool | unset | Match only windows that already float (=false=: only tiled ones) |
 | =is-fullscreen= | bool | unset | Match only windows that are already fullscreen (=false=: only windowed ones) |
-| =on-tag=   | int    | =0=     | 1--9: apply only while that tag is the one being viewed on the window's monitor |
+| =on-tag=   | int    | =0=     | 1--31: apply only while that tag is the one being viewed on the window's monitor (a tag past =tag-count= never is) |
 | =focus=    | bool   | =false= | Take the keyboard when it maps, viewing the tags the rule assigns.  The opposite of =no-focus=, and it wins if both are set |
 | =width-pct= | float | unset   | Width as a fraction of the output's usable area (=0.6= or ="60%"=), so one rule fits every screen.  An explicit =width= overrides it |
 | =height-pct= | float | unset  | Height as a fraction of the usable area                     |
@@ -3566,16 +3569,18 @@ monitors:
 
 | Field       | Type              | Meaning                                                                  |
 |-------------+-------------------+--------------------------------------------------------------------------|
-| =width=     | int               | Preferred mode width in pixels (must pair with =height=).                |
-| =height=    | int               | Preferred mode height in pixels.                                         |
-| =refresh=   | float             | Refresh rate in Hz (e.g. =60.0=). Omit / =0= for the output's preferred. |
-| =x=         | int               | Layout X coordinate.                                                     |
-| =y=         | int               | Layout Y coordinate.                                                     |
-| =scale=     | float             | HiDPI scale factor (e.g. =1.0=, =1.5=, =2.0=).                           |
+| =width=     | int               | Preferred mode width in pixels (must pair with =height=), 1 to 32767.    |
+| =height=    | int               | Preferred mode height in pixels, 1 to 32767.                             |
+| =refresh=   | float             | Refresh rate in Hz (e.g. =60.0=), 0 to 1000. Omit / =0= for the output's preferred. |
+| =x=         | int               | Layout X coordinate, -32767 to 32767.                                    |
+| =y=         | int               | Layout Y coordinate, -32767 to 32767.                                    |
+| =scale=     | float             | HiDPI scale factor (e.g. =1.0=, =1.5=, =2.0=), 0.25 to 8.                |
 | =enabled=   | bool              | =true= to power on, =false= to disable.                                  |
 | =transform= | int 0--7 / string | =wl_output_transform= code, or one of the canonical names below.         |
 | =hdr=       | bool   | unset | Drive the output in BT.2020 with the ST.2084 PQ transfer function at 10 bits.  Only where the output advertises both; one that does not is left in SDR and says so in the log.  See below --- this is not tone mapping. |
 | =vrr=       | bool / =on-demand= | Adaptive sync. =true= always, =false= never, =on-demand= only while a fullscreen window declares game or video content (content-type-v1) -- the mode that does not make the desktop cursor stutter. Unset leaves the output alone. |
+
+A value outside those ranges is a config problem and left unset --- the bounds =monitor.configure= enforces over the IPC.  Taken as written, =x: 2147480000= put the output where every =x + width= sum overflows, and =scale: 0.001= made it two million pixels wide.
 
 An output's key is its connector name (=eDP-1=, =DP-3=), or -- since connector names change with the port and the dock -- its description: =Make Model Serial= or =Make Model=, matched case-insensitively (=gowl-msg monitors= prints all three fields). =*= matches any output. A connector name or a full description beats a =Make Model= key, which beats =*=.
 
@@ -4034,7 +4039,7 @@ modules:
 :PROPERTIES:
 :CUSTOM_ID: checking-a-config
 :END:
-Every section knows its keys, and a key it does not know is a problem: a warning names it and, when a known key is close, the one that was probably meant (=boarder-width= gets =border-width=). A value no key accepts -- a rule opacity of 7, an action that does not exist -- is a problem too. =gowl --check-config= (with =--config PATH= for a file other than the one on the search path) loads the config, prints =config ok= or the count, and exits non-zero on any; a reload logs the count. Module settings under =modules:= are not checked -- each module reads its own -- nor are the values of keys that accept free text.
+Every section knows its keys, and a key it does not know is a problem: a warning names it and, when a known key is close, the one that was probably meant (=boarder-width= gets =border-width=). A value no key accepts -- a rule opacity of 7, an action that does not exist, =tag-count: 99=, =mfact: 2.0=, a =transform= or =window-backdrop= no one knows, a bind key that does not parse (=Super+Retrun=, =Super+Buton1=, a gesture that is not =swipe-<dir>-<n>=), a bind with no =action=, a monitor value out of range -- is a problem too, and is not applied: a number outside its key's range leaves the setting as it was, and a bind with an unknown action is not bound at all (it used to be bound to =none=, which swallowed the key for every application).  A number written =nan= or =inf= is a problem and reads as 0, which each key then clamps to its lowest value or refuses. =gowl --check-config= (with =--config PATH= for a file other than the one on the search path) loads the config, prints =config ok= or the count, and exits non-zero on any; a reload logs the count. Module settings under =modules:= are not checked -- each module reads its own -- nor are the values of keys that accept free text.
 
 ** C Configuration
 :PROPERTIES:
@@ -4082,7 +4087,7 @@ gowl --generate-c-config > ~/.config/gowl/config.c
 1. The compositor finds =config.c= in the search paths.
 2. =GowlConfigCompiler= reads the file and scans for an optional =#define CRISPY_PARAMS= to extract extra compiler flags.
 3. The file is compiled via the crispy library with SHA256 content-hash caching.
-4. The compiled =.so= is cached in =$XDG_CACHE_HOME/gowl/= (filename derived from content hash).
+4. The compiled =.so= is cached in =$XDG_CACHE_HOME/gowl/= (filename derived from content hash).  The hash covers the source, the compiler flags and gcc's version, and also gowl's version and the name, size and mtime of every gowl header the flags point at -- so an in-place upgrade of gowl recompiles the config rather than loading a =.so= built against the old headers (an ABI mismatch at session start).
 5. The =.so= is opened via =g_module_open()= and the =gowl_config_init= symbol is resolved and called.
 6. After the compositor is fully started, the optional =gowl_config_ready= symbol is looked up and called (if present).
 7. If compilation fails, the compositor logs a warning and continues with YAML/default config.

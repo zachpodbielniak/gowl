@@ -194,10 +194,16 @@ client_visible(GowlClient *c)
 	       || (c->tags & m->tagset[m->seltags]) != 0;
 }
 
+/* The window with @id.  Taken as the int64 the wire carries and
+ * range-checked here: a cast to guint first made `{id: 4294967297}'
+ * window 1, so window.close on a nonsense id closed a real window. */
 static GowlClient *
-client_find(GowlCompositor *self, guint id)
+client_find(GowlCompositor *self, gint64 id)
 {
 	GList *l;
+
+	if (id < 0 || id > (gint64)G_MAXUINT)
+		return NULL;
 
 	for (l = self->clients; l != NULL; l = l->next)
 		if (((GowlClient *)l->data)->id == id)
@@ -254,7 +260,7 @@ param_window(GowlCompositor *self, JsonObject *params, const gchar *key,
 		return c;
 	}
 
-	c = client_find(self, (guint)json_node_get_int(n));
+	c = client_find(self, json_node_get_int(n));
 	if (c == NULL)
 		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
 		            "no window %" G_GINT64_FORMAT, json_node_get_int(n));
@@ -333,16 +339,23 @@ param_double(JsonObject *params, const gchar *key, gdouble def)
  * sets @error when neither or a bad value is given and @required.
  */
 static guint32
-param_tags(JsonObject *params, gboolean required, GError **error)
+param_tags(GowlCompositor *self, JsonObject *params, gboolean required,
+           GError **error)
 {
+	/* The tags that exist: the configured tag-count, not the 31 a mask
+	 * can hold.  A window or a view on a tag past the count is drawn by
+	 * no bar and reached by no keybind. */
+	guint32 all = gowl_compositor_get_tag_mask(self);
+	gint count = g_bit_nth_msf(all, -1) + 1;
+
 	if (json_object_has_member(params, "tags")) {
 		gint64 v = param_int(params, "tags", 0);
 
-		if (v <= 0 || v >= ((gint64)1 << GOWL_MAX_TAGS)) {
+		if (v <= 0 || v > (gint64)all) {
 			g_set_error(error, GOWL_IPC_ERROR,
 			            GOWL_IPC_ERROR_INVALID_PARAMS,
-			            "'tags' is a non-zero bitmask below 2^%d",
-			            GOWL_MAX_TAGS);
+			            "'tags' is a non-zero bitmask of the %d tags "
+			            "(at most %u)", count, all);
 			return 0;
 		}
 		return (guint32)v;
@@ -350,10 +363,10 @@ param_tags(JsonObject *params, gboolean required, GError **error)
 	if (json_object_has_member(params, "tag")) {
 		gint64 v = param_int(params, "tag", 0);
 
-		if (v < 1 || v > GOWL_MAX_TAGS) {
+		if (v < 1 || v > count) {
 			g_set_error(error, GOWL_IPC_ERROR,
 			            GOWL_IPC_ERROR_INVALID_PARAMS,
-			            "'tag' counts from 1 to %d", GOWL_MAX_TAGS);
+			            "'tag' counts from 1 to %d", count);
 			return 0;
 		}
 		return 1u << (v - 1);
@@ -1073,9 +1086,18 @@ m_windows_list(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	if (self == NULL)
 		return NULL;
 	if (json_object_has_member(p, "tags") || json_object_has_member(p, "tag")) {
-		tags = param_tags(p, TRUE, error);
+		tags = param_tags(self, p, TRUE, error);
 		if (tags == 0)
 			return NULL;
+	}
+	/* Compared as a gint below: a cast made pid 4294968296 match
+	 * process 1000. */
+	if (pid < 0 || pid > G_MAXINT || tree < 0 || tree > G_MAXINT) {
+		g_set_error_literal(error, GOWL_IPC_ERROR,
+		                    GOWL_IPC_ERROR_INVALID_PARAMS,
+		                    "pid and descendants_of are process ids "
+		                    "(1 to 2147483647)");
+		return NULL;
 	}
 	if (mine && caller->pid <= 0) {
 		g_set_error_literal(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
@@ -1160,10 +1182,35 @@ m_window_focus(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	c = param_window(self, p, "id", FALSE, error);
 	if (c == NULL)
 		return NULL;
-	/* Through activation, which switches to the window's tag and
-	 * output, un-minimizes it, and honours focus-on-activate -- the
-	 * same thing a notification's "show" does. */
-	gowl_compositor_activate_client(self, c);
+	/* A staged window is on no screen: it is presented by a person
+	 * (stage.org), never focused into view by a program.  An embedded
+	 * one's focus is Emacs's.  Both used to answer success here having
+	 * done nothing. */
+	if (c->isstaged) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+		            "window %u is staged (on no screen); present it "
+		            "first", c->id);
+		return NULL;
+	}
+	if (refuse_embedded(c, error))
+		return NULL;
+	/* A hidden scratchpad/dropdown window is on no tag: there is no
+	 * view to switch to, and focusing it would put the keyboard on
+	 * something not on screen.  Its module shows it. */
+	if (c->isoverlay && c->tags == 0) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+		            "window %u is a hidden overlay; its module shows "
+		            "it", c->id);
+		return NULL;
+	}
+	/* What the method promises (docs/ipc.org): switch to the window's
+	 * tag and output, restore it if minimized, focus it.  It went
+	 * through activation, whose default `smart' policy only marks a
+	 * window on another tag urgent -- and `none' did nothing at all --
+	 * while still answering with the window as if focused.  A program
+	 * naming a window by id is the "take me there" case, so it is
+	 * shown outright, the way the switcher and hints do. */
+	gowl_compositor_show_client(self, c);
 	return window_node(self, c, caller);
 }
 
@@ -1375,7 +1422,7 @@ set_flag(gpointer data, const GowlIpcCaller *caller, JsonObject *p,
 					return NULL;
 			}
 			if (!gowl_compositor_unminimize_client(self, c, m,
-			                                       param_tags(p, FALSE,
+			                                       param_tags(self, p, FALSE,
 			                                                  NULL))) {
 				g_set_error(error, GOWL_IPC_ERROR,
 				            GOWL_IPC_ERROR_FAILED,
@@ -1486,7 +1533,7 @@ m_window_set_tags(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	c = param_window(self, p, "id", TRUE, error);
 	if (c == NULL || refuse_embedded(c, error))
 		return NULL;
-	tags = param_tags(p, TRUE, error);
+	tags = param_tags(self, p, TRUE, error);
 	if (tags == 0)
 		return NULL;
 	if (c->isminimized) {
@@ -1526,7 +1573,7 @@ m_window_send_to_monitor(GowlIpc *ipc, const GowlIpcCaller *caller,
 		return NULL;
 	/* Default: whatever that output is showing, so the window
 	 * arrives somewhere visible. */
-	tags = param_tags(p, FALSE, NULL);
+	tags = param_tags(self, p, FALSE, NULL);
 	if (tags == 0)
 		tags = m->tagset[m->seltags];
 	gowl_compositor_move_client(self, c, m, tags);
@@ -2300,7 +2347,7 @@ ids_to_clients(GowlCompositor *self, JsonArray *ids, GError **error)
 			g_list_free(out);
 			return NULL;
 		}
-		c = client_find(self, (guint)json_node_get_int(node));
+		c = client_find(self, json_node_get_int(node));
 		if (c == NULL) {
 			g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
 			            "no window %" G_GINT64_FORMAT,
@@ -2749,7 +2796,7 @@ m_tags_view(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	m = param_monitor(self, p, "monitor", error);
 	if (m == NULL)
 		return NULL;
-	tags = param_tags(p, TRUE, error);
+	tags = param_tags(self, p, TRUE, error);
 	if (tags == 0)
 		return NULL;
 	gowl_compositor_view_tags(self, m, tags);
@@ -2770,7 +2817,7 @@ m_tags_toggle(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 	m = param_monitor(self, p, "monitor", error);
 	if (m == NULL)
 		return NULL;
-	tags = param_tags(p, TRUE, error);
+	tags = param_tags(self, p, TRUE, error);
 	if (tags == 0)
 		return NULL;
 	now = m->tagset[m->seltags] ^ tags;
@@ -3003,6 +3050,15 @@ m_action_run(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		return NULL;
 	}
 	arg = g_strdup(json_object_get_string_member_with_default(p, "arg", NULL));
+	/* keymode.set's refusal: the `mode' action used to enter any name
+	 * from here, disabling every default-mode bind. */
+	if (val->value == GOWL_ACTION_MODE
+	    && !gowl_compositor_ipc_mode_declared(self, arg)) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_NOT_FOUND,
+		            "no keybind is in mode '%s' (keybinds.list shows "
+		            "the modes in use)", arg);
+		return NULL;
+	}
 	memset(&kb, 0, sizeof kb);
 	kb.action = val->value;
 	kb.arg = arg;
@@ -3093,6 +3149,18 @@ m_spawn(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 
 		json_object_iter_init(&iter, env);
 		while (json_object_iter_next(&iter, &k, &v)) {
+			/* g_environ_setenv()/_unsetenv() return NULL (with a
+			 * CRITICAL) for a name holding '=': assigned back, that
+			 * dropped every entry before it, and the child then
+			 * inherited the compositor's whole environment -- the
+			 * caller's unsets ignored. */
+			if (*k == '\0' || strchr(k, '=') != NULL) {
+				g_set_error(error, GOWL_IPC_ERROR,
+				            GOWL_IPC_ERROR_INVALID_PARAMS,
+				            "env: '%s' is not a variable name (empty, "
+				            "or holds '=')", k);
+				return NULL;
+			}
 			if (JSON_NODE_HOLDS_NULL(v))
 				envp = g_environ_unsetenv(envp, k);
 			else if (JSON_NODE_HOLDS_VALUE(v)
@@ -3113,7 +3181,7 @@ m_spawn(GowlIpc *ipc, const GowlIpcCaller *caller, JsonObject *p,
 		if (m == NULL)
 			return NULL;
 	}
-	tags = param_tags(p, FALSE, error);
+	tags = param_tags(self, p, FALSE, error);
 	if (error != NULL && *error != NULL)
 		return NULL;
 
@@ -3345,7 +3413,8 @@ format_event(GowlIpc *ipc, const gchar *word, const gchar *args,
 		json_object_set_int_member(o, "id", atoi(f[0]));
 		g_hash_table_remove(st->windows, GUINT_TO_POINTER((guint)atoi(f[0])));
 	} else if (g_strcmp0(word, "stage") == 0 && nf >= 2) {
-		/* stage staged|presented|ready|closed ID (gowl-stage.c) */
+		/* stage staged|presented|ready|closed|refused ID
+		 * (gowl-stage.c) */
 		GowlClient *c = client_find(self, (guint)atoi(f[1]));
 		const gchar *what = f[0];
 
@@ -3353,6 +3422,8 @@ format_event(GowlIpc *ipc, const gchar *word, const gchar *args,
 			*out_name = g_strdup("window.stage_ready");
 		else if (g_strcmp0(what, "closed") == 0)
 			*out_name = g_strdup("window.stage_closed");
+		else if (g_strcmp0(what, "refused") == 0)
+			*out_name = g_strdup("window.stage_refused");
 		else
 			*out_name = g_strdup_printf("window.%s", what);
 		json_object_set_int_member(o, "id", atoi(f[1]));

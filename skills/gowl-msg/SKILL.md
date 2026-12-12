@@ -70,7 +70,7 @@ gowl listens on a Unix socket that any program can use to control it: list windo
    ```
    `window.changed` names what changed (`geometry`, `tags`, `floating`, ...). `tags.changed`/`layout.changed` fire from every source, unlike the text `tags` event. The full list is in [references/events.md](references/events.md).
 
-9. **Handle errors by code, not by message.** `-32602` a bad parameter (the message names it), `-32001` no such window/output/layout, `-32002` refused (locked session, embedded window, overlay window), `-32601` no such method (check `-d`). `gowl-msg` exits 1 on any error reply, 2 on usage, 3 when nothing answered.
+9. **Handle errors by code, not by message.** `-32602` a bad parameter (the message names it), `-32001` no such window/output/layout, `-32002` refused (locked session, embedded window, overlay window), `-32601` no such method (check `-d`). `gowl-msg` exits 1 on any error reply, 2 on usage (including a blank command), 3 when nothing answered (a one-shot waits `--timeout SECS`, default 30, `0` forever). Ids and pids past their 32-bit range are refused, never truncated.
 
 10. **Under `cmacs --gowl`**, everything above works unchanged except that windows with `embedded: true` belong to Emacs: geometry, tag, float, fullscreen, sticky, below and minimize methods answer `-32002 refused`. Query, focus, close, type, send keys and screenshot them freely; to move one, arrange the Emacs window showing it, or skip it (`windows.list embedded=false`).
 

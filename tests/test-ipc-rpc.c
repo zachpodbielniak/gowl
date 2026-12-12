@@ -1115,6 +1115,132 @@ test_locked_and_modes(void)
 	fx_down(&f);
 }
 
+/*
+ * window.focus does what docs/ipc.org promises -- switches to the
+ * window's tag, restores it if minimized, focuses it -- where it used
+ * to go through focus-on-activate (`smart': a window on another tag was
+ * only marked urgent) and answer success either way; and refuses a
+ * window it cannot focus (embedded, staged) instead of answering
+ * success having done nothing.
+ */
+static void
+test_window_focus_goes_there(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	g_autofree gchar *p = NULL;
+	GowlMonitor *m;
+
+	if (!fx_up(&f))
+		return;
+	m = f.rig.compositor->selmon;
+
+	/* Window 1 onto tag 2, the view on tag 1. */
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"tag\":2}",
+	                    window_id(&f, 1));
+	r = call(&f, "window.set_tags", p);
+	result_of(r);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+	r = call(&f, "tags.view", "{\"tag\":1}");
+	result_of(r);
+	g_clear_pointer(&r, json_object_unref);
+	g_assert_cmpuint(m->tagset[m->seltags], ==, 1);
+
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", window_id(&f, 1));
+	r = call(&f, "window.focus", p);
+	result_of(r);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+	g_assert_cmpuint(m->tagset[m->seltags] & 2, ==, 2);
+	g_assert_true(gowl_compositor_get_focused_client(f.rig.compositor)
+	              == f.rig.win[1]);
+
+	/* A minimized window comes back. */
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT ",\"value\":true}",
+	                    window_id(&f, 0));
+	r = call(&f, "window.set_minimized", p);
+	result_of(r);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+	g_assert_true(f.rig.win[0]->isminimized);
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", window_id(&f, 0));
+	r = call(&f, "window.focus", p);
+	result_of(r);
+	g_clear_pointer(&r, json_object_unref);
+	g_assert_false(f.rig.win[0]->isminimized);
+	g_assert_true(gowl_compositor_get_focused_client(f.rig.compositor)
+	              == f.rig.win[0]);
+
+	/* Embedded and staged windows are refused, not "focused". */
+	f.rig.win[1]->isembedded = TRUE;
+	g_clear_pointer(&p, g_free);
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", window_id(&f, 1));
+	r = call(&f, "window.focus", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
+	g_clear_pointer(&r, json_object_unref);
+	f.rig.win[1]->isstaged = TRUE;
+	r = call(&f, "window.focus", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_REFUSED);
+	g_clear_pointer(&r, json_object_unref);
+	f.rig.win[1]->isstaged = FALSE;
+	f.rig.win[1]->isembedded = FALSE;
+	fx_down(&f);
+}
+
+/*
+ * Numbers and names a request carries are checked before they are
+ * used: an id or pid past 32 bits was truncated by a cast (window
+ * 2^32+1 was window 1), a spawn env name holding '=' made GLib return
+ * NULL and drop the whole environment, and the `mode' action entered
+ * any mode from action.run.
+ */
+static void
+test_params_are_range_checked(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) r = NULL;
+	g_autofree gchar *p = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *line = NULL;
+	gboolean ok = TRUE;
+	const gint64 wrap = G_GINT64_CONSTANT(4294967296);
+
+	if (!fx_up(&f))
+		return;
+
+	p = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}",
+	                    window_id(&f, 0) + wrap);
+	r = call(&f, "window.close", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_NOT_FOUND);
+	g_clear_pointer(&r, json_object_unref);
+	g_clear_pointer(&p, g_free);
+
+	/* The text dialect's `close ID' had the same cast. */
+	line = g_strdup_printf("close %" G_GINT64_FORMAT,
+	                       window_id(&f, 0) + wrap);
+	reply = command_reply(&f, line, &ok);
+	g_assert_false(ok);
+
+	p = g_strdup_printf("{\"pid\":%" G_GINT64_FORMAT "}",
+	                    (gint64)getpid() + wrap);
+	r = call(&f, "windows.list", p);
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_INVALID_PARAMS);
+	g_clear_pointer(&r, json_object_unref);
+
+	r = call(&f, "spawn",
+	         "{\"argv\":[\"true\"],\"env\":{\"WAYLAND_DISPLAY\":null,"
+	         "\"A=B\":\"x\"}}");
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_INVALID_PARAMS);
+	g_clear_pointer(&r, json_object_unref);
+
+	r = call(&f, "action.run", "{\"name\":\"mode\",\"arg\":\"zzz\"}");
+	g_assert_cmpint(error_code(r), ==, GOWL_IPC_ERROR_NOT_FOUND);
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f.rig.compositor), ==,
+	                "default");
+	fx_down(&f);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1144,6 +1270,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/ipc-rpc/output-is-valid-utf8",
 	                test_output_is_valid_utf8);
 	g_test_add_func("/ipc-rpc/locked-and-modes", test_locked_and_modes);
+	g_test_add_func("/ipc-rpc/window-focus-goes-there",
+	                test_window_focus_goes_there);
+	g_test_add_func("/ipc-rpc/params-are-range-checked",
+	                test_params_are_range_checked);
 	g_test_add_func("/ipc-rpc/module-commands-while-locked",
 	                test_module_commands_while_locked);
 

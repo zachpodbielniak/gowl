@@ -27,6 +27,7 @@
 
 #include "gowl-config-compiler.h"
 #include "boxed/gowl-input-remap-rule-private.h"
+#include "gowl-version.h"
 
 #define CRISPY_COMPILATION
 #include <crispy.h>
@@ -34,6 +35,8 @@
 #include <glib.h>
 #include <gio/gio.h>
 #include <gmodule.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
 #include <string.h>
 
 /**
@@ -168,6 +171,111 @@ get_gowl_include_flags(void)
 #else
 	return g_strdup("");
 #endif
+}
+
+/* Bounds on the header walk below: gowl ships a few hundred headers in
+ * a shallow tree, so these are far past it and only stop a runaway. */
+#define GOWL_HEADER_STAMP_MAX_DEPTH (6)
+#define GOWL_HEADER_STAMP_MAX_FILES (8192)
+
+/* g_ptr_array_sort() hands pointers to the elements. */
+static gint
+compare_strings(gconstpointer a, gconstpointer b)
+{
+	return g_strcmp0(*(const gchar * const *)a, *(const gchar * const *)b);
+}
+
+/* Adds every *.h under @dir (name, size, mtime) to @files, recursively. */
+static void
+collect_headers(const gchar *dir, guint depth, GPtrArray *files)
+{
+	g_autoptr(GDir) d = NULL;
+	const gchar *name;
+
+	if (depth > GOWL_HEADER_STAMP_MAX_DEPTH
+	    || files->len >= GOWL_HEADER_STAMP_MAX_FILES)
+		return;
+	d = g_dir_open(dir, 0, NULL);
+	if (d == NULL)
+		return;
+	while ((name = g_dir_read_name(d)) != NULL
+	       && files->len < GOWL_HEADER_STAMP_MAX_FILES) {
+		g_autofree gchar *path = g_build_filename(dir, name, NULL);
+		GStatBuf st;
+
+		if (g_stat(path, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode))
+			collect_headers(path, depth + 1, files);
+		else if (g_str_has_suffix(name, ".h"))
+			g_ptr_array_add(files, g_strdup_printf(
+				"%s:%" G_GINT64_FORMAT ":%" G_GINT64_FORMAT, path,
+				(gint64)st.st_size, (gint64)st.st_mtime));
+	}
+}
+
+/**
+ * get_gowl_header_stamp:
+ * @gowl_flags: the include flags get_gowl_include_flags() gave
+ *
+ * What the C config is compiled against, for the cache key: gowl's
+ * version and every gowl header's name, size and mtime.  The key used
+ * to be the source, the flag *strings* and gcc's version, all of which
+ * stay the same across an in-place upgrade of gowl -- so the .so built
+ * against the old headers was loaded into the new compositor, an ABI
+ * mismatch (a struct grown, a signature changed) at session start.
+ * Only the gowl directories among @gowl_flags are walked (a `-I' named
+ * `gowl', or holding one), never glib's or the system's.
+ *
+ * Returns: (transfer full): the stamp; free with g_free()
+ */
+static gchar *
+get_gowl_header_stamp(const gchar *gowl_flags)
+{
+	g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GHashTable) seen = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, NULL);
+	g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+	g_auto(GStrv) argv = NULL;
+	guint i;
+
+	if (gowl_flags != NULL && *gowl_flags != '\0'
+	    && !g_shell_parse_argv(gowl_flags, NULL, &argv, NULL))
+		argv = NULL;
+	for (i = 0; argv != NULL && argv[i] != NULL; i++) {
+		g_autofree gchar *base = NULL;
+		g_autofree gchar *sub = NULL;
+		const gchar *dir;
+		gchar *walk;
+
+		if (!g_str_has_prefix(argv[i], "-I") || argv[i][2] == '\0')
+			continue;
+		dir = argv[i] + 2;
+		base = g_path_get_basename(dir);
+		sub = g_build_filename(dir, "gowl", NULL);
+		if (g_strcmp0(base, "gowl") == 0)
+			walk = g_canonicalize_filename(dir, NULL);
+		else if (g_file_test(sub, G_FILE_TEST_IS_DIR))
+			walk = g_canonicalize_filename(sub, NULL);
+		else
+			continue;
+		if (g_hash_table_contains(seen, walk)) {
+			g_free(walk);
+			continue;
+		}
+		g_hash_table_add(seen, walk);
+		collect_headers(walk, 0, files);
+	}
+	/* Directory order is the filesystem's; the stamp must not be. */
+	g_ptr_array_sort(files, (GCompareFunc)compare_strings);
+	for (i = 0; i < files->len; i++) {
+		const gchar *f = (const gchar *)g_ptr_array_index(files, i);
+
+		g_checksum_update(sum, (const guchar *)f, -1);
+		g_checksum_update(sum, (const guchar *)"\n", 1);
+	}
+	return g_strdup_printf("gowl-%s headers-%u-%s", GOWL_VERSION_STRING,
+	                       files->len, g_checksum_get_string(sum));
 }
 
 /**
@@ -471,6 +579,8 @@ gowl_config_compiler_compile(
 	g_autofree gchar *crispy_flags = NULL;
 	g_autofree gchar *extra_flags = NULL;
 	g_autofree gchar *hash = NULL;
+	g_autofree gchar *header_stamp = NULL;
+	g_autofree gchar *cache_key = NULL;
 	gchar *so_path;
 	const gchar *compiler_version;
 
@@ -501,13 +611,17 @@ gowl_config_compiler_compile(
 	                              crispy_flags,
 	                              expanded_params);
 
-	/* compute content hash for caching */
+	/* compute content hash for caching.  The flags as given are not
+	 * enough: an in-place upgrade of gowl keeps them, so the key also
+	 * names what they point at (get_gowl_header_stamp()). */
 	compiler_version = crispy_compiler_get_version(
 		CRISPY_COMPILER(self->compiler));
+	header_stamp = get_gowl_header_stamp(gowl_flags);
+	cache_key = g_strdup_printf("%s %s", extra_flags, header_stamp);
 	hash = crispy_cache_provider_compute_hash(
 		CRISPY_CACHE_PROVIDER(self->cache),
 		source_content, -1,
-		extra_flags,
+		cache_key,
 		compiler_version);
 
 	/* get the cache path for this hash */

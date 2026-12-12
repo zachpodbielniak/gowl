@@ -1273,6 +1273,28 @@ hk_engine_key_is_down(
 	return input_held(e, input, NULL);
 }
 
+/**
+ * hk_engine_user_holds_key: (skip)
+ * @e: the engine
+ * @keycode: a key
+ *
+ * Unlike hk_engine_key_is_down(), a press the module typed itself does
+ * not count: this is the user's finger on the key.
+ *
+ * Returns: %TRUE while the user holds @keycode
+ */
+gboolean
+hk_engine_user_holds_key(
+	HkEngine *e,
+	guint32   keycode
+){
+	Held *h;
+
+	g_return_val_if_fail(e != NULL, FALSE);
+	h = g_hash_table_lookup(e->held_keys, GUINT_TO_POINTER(keycode));
+	return h != NULL && !h->own;
+}
+
 guint
 hk_engine_n_held(HkEngine *e)
 {

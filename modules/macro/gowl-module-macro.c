@@ -1085,13 +1085,21 @@ on_trigger_timer(gpointer data)
 	Trigger *t = data;
 	GowlModuleMacro *self = t->module;
 	g_autofree gchar *detail = NULL;
+	g_autofree gchar *macro = NULL;
+	g_autofree gchar *args = NULL;
 
-	detail = g_strdup_printf("every %u", t->interval);
-	if (trigger_passes(self, t, "timer", 0, NULL))
-		run_with_argstring(self, t->macro, t->args,
-		                   GOWL_MACRO_TRIGGER_TIMER, detail);
+	/* Re-armed, and everything the run needs copied, BEFORE it runs: a
+	 * timeline macro runs synchronously, and one that reloads the
+	 * macros (`macro-reload' as a command step) reinstalls the triggers,
+	 * freeing @t.  Nothing of @t is touched after the run. */
 	if (t->timer != NULL)
 		wl_event_source_timer_update(t->timer, (gint)t->interval);
+	if (!trigger_passes(self, t, "timer", 0, NULL))
+		return 0;
+	detail = g_strdup_printf("every %u", t->interval);
+	macro = g_strdup(t->macro);
+	args = g_strdup(t->args);
+	run_with_argstring(self, macro, args, GOWL_MACRO_TRIGGER_TIMER, detail);
 	return 0;
 }
 
@@ -2689,6 +2697,11 @@ macro_activate(GowlModule *mod)
 	GowlModuleMacro *self = GOWL_MODULE_MACRO(mod);
 
 	self->enabled = TRUE;
+	/* Switching off emptied the triggers; switched on again after
+	 * startup (gowl-enable-module), they are installed again here --
+	 * at first start the startup handler does it */
+	if (self->compositor != NULL)
+		install_triggers(self);
 	update_dbus(self);
 	return TRUE;
 }

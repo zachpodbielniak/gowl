@@ -273,6 +273,11 @@ tool_move_client_to_tag(
 	tags = (guint32)json_object_get_int_member(arguments, "tags");
 	if (tags == 0)
 		return make_error_result("Tags bitmask must be non-zero");
+	/* Only tags that exist (the configured tag-count). */
+	tags &= gowl_compositor_get_tag_mask(module->compositor);
+	if (tags == 0)
+		return make_error_result("No such tag: the bitmask names none "
+		                         "of the configured tags (tag-count)");
 
 	gowl_client_set_tags(client, tags);
 

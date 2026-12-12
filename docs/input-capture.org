@@ -316,6 +316,20 @@ but unable to use a single compositor binding;
 differences for injected input are that it is never recorded, never
 diverted back out by an active capture, and never repeated by gowl.
 
+*A sender that goes away lets go.*  Each =zgowl_input_inject_v1= object
+remembers the keys and buttons it has down (=GowlInjectHeld=,
+=gowl_compositor_inject_key_held()= / =_button_held()=), and releases
+them through the same path when it is destroyed -- by the portal, or
+with the portal's whole connection if it dies.  The portal does the same
+for its libei sender (=release_tx_held()= in =portal-eis.c=) when the
+sender stops emulating, closes its device or disconnects.  Before, a
+deskflow server that dropped the connection with a remote Ctrl down left
+Ctrl depressed in the shared xkb state -- every local key arrived as
+Ctrl+key -- and a button down left the pointer in an implicit grab, both
+until the same key or button was pressed again here.
+=test-input-capture-zones= (=inject/released-on-destroy=) and
+=test-portal-eis-zones= (=sender-holdings-released=).
+
 The same decision also serves per-device remapping
 ([[file:input-remap.org][input-remap.org]]), with one difference: a
 remapped key comes from hardware, so it IS recorded and IS carried by an

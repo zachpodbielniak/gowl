@@ -31,17 +31,26 @@
  * What is NOT listed: embedded clients (Emacs owns them; a taskbar
  * that raised one would fight the editor), unmanaged X11 popups, and
  * a module's overlays (the dropdown, a scratchpad member) -- a
- * taskbar entry for a hidden quake terminal would be a lie.  Minimize
- * and maximize requests are acknowledged and ignored: gowl has
- * neither state.
+ * taskbar entry for a hidden quake terminal would be a lie.  Maximize
+ * requests are acknowledged and ignored: gowl has no such state.
+ *
+ * Whether a window is listed is not decided once at map: a window can
+ * be embedded, adopted as an overlay or staged after it mapped, and
+ * unembedded or released later.  Every one of those calls
+ * gowl_foreign_toplevel_client_relist(), which adds or drops the
+ * handle to match listed().  Before it existed, a window embedded after
+ * map kept its taskbar entry -- whose fullscreen request then threw
+ * the embedded surface over Emacs -- and one unembedded later never
+ * got an entry at all.
  */
 
 #include "gowl-core-private.h"
+#include "interfaces/gowl-capture-provider.h"
 
 static gboolean
 listed(GowlClient *c)
 {
-	if (c->isembedded || c->isoverlay)
+	if (c->isembedded || c->isoverlay || c->isstaged)
 		return FALSE;
 #ifdef GOWL_HAVE_XWAYLAND
 	if (c->xwayland_surface != NULL
@@ -170,6 +179,61 @@ gowl_foreign_toplevel_client_map(
 	wl_signal_add(&h->events.request_minimize, &c->ft_request_minimize);
 	if (c->isminimized)
 		wlr_foreign_toplevel_handle_v1_set_minimized(h, true);
+}
+
+/**
+ * gowl_foreign_toplevel_client_relist:
+ * @self: the compositor
+ * @c: a client whose embedded or overlay state just changed
+ * @embed_changed: %TRUE when @c's embedded flag is what changed
+ *
+ * Brings @c's taskbar handle in line with listed(): created when it is
+ * now listed and has none, destroyed when it is no longer listed.  A
+ * window that is not mapped, or still mapping (the embedder embeds
+ * from inside on_client_map()), is left alone -- the map path decides
+ * for it -- and so is a staged one, which gowl-stage.c lists and
+ * unlists itself.
+ *
+ * When the embedded flag changed (@embed_changed), the other two
+ * window lists that leave embedded windows out follow as well: the
+ * screencast window list and the IPC socket's client-added /
+ * client-removed events, exactly as staging and presenting do.
+ */
+void
+gowl_foreign_toplevel_client_relist(
+	GowlCompositor *self,
+	GowlClient     *c,
+	gboolean        embed_changed
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	if (c->isstaged || c == self->mapping_client
+	    || g_list_find(self->clients, c) == NULL)
+		return;
+
+	if (listed(c))
+		gowl_foreign_toplevel_client_map(self, c);
+	else
+		gowl_foreign_toplevel_client_unmap(c);
+
+	if (!embed_changed)
+		return;
+	if (c->isembedded) {
+		if (self->capture_provider != NULL)
+			gowl_capture_provider_remove_window(
+				(GowlCaptureProvider *)self->capture_provider, c);
+		if (self->ipc != NULL)
+			gowl_ipc_push_event(self->ipc, "EVENT client-removed %u",
+			                    c->id);
+	} else {
+		if (self->capture_provider != NULL)
+			gowl_capture_provider_add_window(
+				(GowlCaptureProvider *)self->capture_provider, c);
+		if (self->ipc != NULL)
+			gowl_ipc_push_event(self->ipc, "EVENT client-added %u %s",
+			                    c->id,
+			                    c->app_id != NULL ? c->app_id : "");
+	}
 }
 
 /**

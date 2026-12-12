@@ -52,7 +52,23 @@ struct _GowlInputCaptureProtocol {
 	gpointer          compositor;   /* GowlCompositor *        */
 	struct wl_global *global;
 	GList            *sessions;     /* GowlCaptureSession *, live */
+	GList            *injects;      /* GowlInjectSession *, live */
 };
+
+/*
+ * One inject object: the protocol it came from, and what it holds down.
+ * A sender that goes away -- the portal destroys the object when its
+ * libei client disconnects, or the portal itself dies -- must not leave
+ * keys or buttons held behind it: an injected Ctrl lives in the
+ * keyboard group's xkb state, shared with the real keyboard, so every
+ * local key would arrive as Ctrl+key; an injected button lives in the
+ * compositor's held set, which keeps the pointer in an implicit grab.
+ * Both lasted until the same key or button was pressed again here.
+ */
+typedef struct {
+	GowlInputCaptureProtocol *proto;   /* NULL once unregistered */
+	GowlInjectHeld           *held;
+} GowlInjectSession;
 
 /* One capture session: owns a GowlInputCapture attached to the
  * compositor while alive, plus the staged (not-yet-installed) barriers. */
@@ -378,10 +394,12 @@ inject_pointer_motion(struct wl_client   *client,
                       wl_fixed_t          dx,
                       wl_fixed_t          dy)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
-	gowl_compositor_inject_pointer_motion((GowlCompositor *)p->compositor,
+	if (is->proto == NULL)
+		return;
+	gowl_compositor_inject_pointer_motion((GowlCompositor *)is->proto->compositor,
 		wl_fixed_to_double(dx), wl_fixed_to_double(dy));
 }
 
@@ -391,11 +409,13 @@ inject_pointer_motion_absolute(struct wl_client   *client,
                                wl_fixed_t          x,
                                wl_fixed_t          y)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
+	if (is->proto == NULL)
+		return;
 	gowl_compositor_inject_pointer_motion_absolute(
-		(GowlCompositor *)p->compositor,
+		(GowlCompositor *)is->proto->compositor,
 		wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
 
@@ -405,10 +425,12 @@ inject_pointer_motion_absolute_layout(struct wl_client   *client,
                                        wl_fixed_t          x,
                                        wl_fixed_t          y)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
-	gowl_compositor_inject_pointer_warp((GowlCompositor *)p->compositor,
+	if (is->proto == NULL)
+		return;
+	gowl_compositor_inject_pointer_warp((GowlCompositor *)is->proto->compositor,
 		wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
 
@@ -418,10 +440,13 @@ inject_button(struct wl_client   *client,
               uint32_t            button,
               uint32_t            state)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
-	gowl_compositor_inject_button((GowlCompositor *)p->compositor,
+	if (is->proto == NULL)
+		return;
+	gowl_compositor_inject_button_held(
+		(GowlCompositor *)is->proto->compositor, is->held,
 		button, state != 0);
 }
 
@@ -431,13 +456,15 @@ inject_axis(struct wl_client   *client,
             uint32_t            axis,
             wl_fixed_t          value)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
+	if (is->proto == NULL)
+		return;
 	/* Version 2 and older carry no discrete component, so there is
 	   none to report -- and reporting one anyway is the bug this
 	   request was deprecated for. */
-	gowl_compositor_inject_axis((GowlCompositor *)p->compositor,
+	gowl_compositor_inject_axis((GowlCompositor *)is->proto->compositor,
 		axis == 1, wl_fixed_to_double(value), 0);
 }
 
@@ -448,10 +475,12 @@ inject_axis_discrete(struct wl_client   *client,
                      wl_fixed_t          value,
                      int32_t             discrete)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
-	gowl_compositor_inject_axis((GowlCompositor *)p->compositor,
+	if (is->proto == NULL)
+		return;
+	gowl_compositor_inject_axis((GowlCompositor *)is->proto->compositor,
 		axis == 1, wl_fixed_to_double(value), discrete);
 }
 
@@ -461,10 +490,13 @@ inject_key(struct wl_client   *client,
            uint32_t            keycode,
            uint32_t            state)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
-	gowl_compositor_inject_key((GowlCompositor *)p->compositor,
+	if (is->proto == NULL)
+		return;
+	gowl_compositor_inject_key_held(
+		(GowlCompositor *)is->proto->compositor, is->held,
 		keycode, state != 0);
 }
 
@@ -472,16 +504,18 @@ static void
 inject_frame(struct wl_client   *client,
              struct wl_resource *resource)
 {
-	GowlInputCaptureProtocol *p = wl_resource_get_user_data(resource);
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
 
 	(void)client;
+	if (is->proto == NULL)
+		return;
 	/*
 	 * NOT a hint.  This was a no-op on the belief that events take
 	 * effect immediately, which is true of the compositor and false of
 	 * the client: wl_pointer.frame closes the event group, and a client
 	 * may buffer everything until it arrives.  Firefox does.
 	 */
-	gowl_compositor_inject_frame((GowlCompositor *)p->compositor);
+	gowl_compositor_inject_frame((GowlCompositor *)is->proto->compositor);
 }
 
 static void
@@ -490,6 +524,29 @@ inject_destroy(struct wl_client   *client,
 {
 	(void)client;
 	wl_resource_destroy(resource);
+}
+
+/*
+ * The inject object is gone -- destroyed by its sender, or with the
+ * sender's whole connection.  Whatever it still held is let go here,
+ * through the same path the presses took.
+ */
+static void
+inject_resource_destroy(struct wl_resource *resource)
+{
+	GowlInjectSession *is = wl_resource_get_user_data(resource);
+
+	if (is == NULL)
+		return;
+	if (is->proto != NULL) {
+		if (gowl_inject_held_count(is->held) > 0)
+			gowl_compositor_inject_release_held(
+				(GowlCompositor *)is->proto->compositor,
+				is->held);
+		is->proto->injects = g_list_remove(is->proto->injects, is);
+	}
+	gowl_inject_held_free(is->held);
+	g_free(is);
 }
 
 static const struct zgowl_input_inject_v1_interface inject_impl = {
@@ -553,6 +610,7 @@ manager_create_inject(struct wl_client   *client,
 {
 	GowlInputCaptureProtocol *proto = wl_resource_get_user_data(resource);
 	struct wl_resource       *res;
+	GowlInjectSession        *is;
 
 	res = wl_resource_create(client, &zgowl_input_inject_v1_interface,
 	                         wl_resource_get_version(resource), id);
@@ -560,7 +618,12 @@ manager_create_inject(struct wl_client   *client,
 		wl_client_post_no_memory(client);
 		return;
 	}
-	wl_resource_set_implementation(res, &inject_impl, proto, NULL);
+	is = g_new0(GowlInjectSession, 1);
+	is->proto = proto;
+	is->held = gowl_inject_held_new();
+	proto->injects = g_list_prepend(proto->injects, is);
+	wl_resource_set_implementation(res, &inject_impl, is,
+	                               inject_resource_destroy);
 }
 
 static void
@@ -697,6 +760,12 @@ gowl_input_capture_protocol_unregister(GowlInputCaptureProtocol *self)
 		((GowlCaptureSession *)l->data)->proto = NULL;
 	g_list_free(self->sessions);
 	self->sessions = NULL;
+	/* So must an inject object: it used to carry the protocol itself
+	   as its user data, which this frees. */
+	for (l = self->injects; l != NULL; l = l->next)
+		((GowlInjectSession *)l->data)->proto = NULL;
+	g_list_free(self->injects);
+	self->injects = NULL;
 	if (self->global != NULL)
 		wl_global_destroy(self->global);
 	g_free(self);

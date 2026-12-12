@@ -34,7 +34,7 @@ gowl-msg -c windows.list mine=true
 gowl-msg -s -j 'window.*'        # structured events, one JSON object a line
 #+end_src
 
-It exits 0 on success, 1 when the compositor answered with an error (an =ERROR= line, a JSON-RPC error), 2 on a usage error and 3 when nothing answered; =--socket PATH= names another socket. It links only GLib and json-glib, so it installs anywhere. See [[#wire-protocol-gowl-msg][gowl-msg and the wire protocol]] for its JSON modes.
+It exits 0 on success, 1 when the compositor answered with an error (an =ERROR= line, a JSON-RPC error), 2 on a usage error and 3 when nothing answered; =--socket PATH= names another socket.  A one-shot command waits =--timeout SECS= for its reply (default 30, =0= forever; =-s= and =--pipe= always wait) and then exits 3.  A blank command line (=gowl-msg ""=, =gowl-msg "$UNSET"=) or one holding a newline is a usage error, sent nowhere -- the server answers a blank line with nothing, and gowl-msg used to wait for it forever -- and a JSON-RPC notification given as the command (no =id=) is sent and not waited for. It links only GLib and json-glib, so it installs anywhere. See [[#wire-protocol-gowl-msg][gowl-msg and the wire protocol]] for its JSON modes.
 
 Under =cmacs --gowl= the socket is opened when =cmacs-gowl-mode= starts, and =cmacs-gowl-ipc= turns it off or moves it; every command and method below works the same against an embedded session -- see [[#wire-protocol-cmacs][Under cmacs --gowl]] for the one difference.
 
@@ -49,12 +49,14 @@ Under =cmacs --gowl= the socket is opened when =cmacs-gowl-mode= starts, and =cm
 | =tags [OUTPUT]=               | ={"active", "occupied", "urgent"}= bitmasks for an output (the focused one by default) |
 | =layouts=                     | JSON array of layout names                        |
 | =layout [NAME]=               | The focused output's layout; with NAME, selects it |
-| =mode [NAME]=                 | The key mode in force; with NAME, enters it (=default= leaves). A NAME no keybind's =mode:= declares, and no module declares (the hotkey module's =modes:=, see =gowl_compositor_declare_key_modes()=), is =ERROR no keybind is in mode ...=: entering it left no key bound, not even one to leave by |
+| =mode [NAME]=                 | The key mode in force; with NAME, enters it (=default= leaves). A NAME no keybind's =mode:= declares, and no module declares (the hotkey module's =modes:=, see =gowl_compositor_declare_key_modes()=), is =ERROR no keybind is in mode ...=: entering it left no key bound, not even one to leave by.  =action mode NAME= and =action.run= are refused the same way, and a reload whose config no longer has the mode in force goes back to =default= |
 | =keybinds=                    | JSON array: key, action, arg, desc, mode           |
 | =keyboard-layout [next\vert{}prev\vert{}N]= | ={"name", "index"}=; with an argument, switches first |
-| =focus ID=                    | Activates a window by id, under =focus-on-activate= |
+| =focus ID=                    | Activates a window by id, under =focus-on-activate= (=window.focus= goes to it outright) |
 | =close ID=                    | Asks a window to close                             |
-| =view TAGMASK [OUTPUT]=       | Views tags on an output                            |
+
+An =ID= is a whole decimal number within a window id's range; anything else is =ERROR no such client= (a cast used to make =close 4294967297= close window 1).
+| =view TAGMASK [OUTPUT]=       | Views tags on an output; bits past the configured =tag-count= are dropped, and a mask with none of the real tags is =ERROR no such tag= |
 | =dispatch KEY=                | Runs what =KEY= (="Super+Return"=) is bound to     |
 | =action NAME [ARG]=           | Runs a keybind action by nick with an argument     |
 | =power on\vert{}off\vert{}toggle= | Powers every output                             |
@@ -110,7 +112,7 @@ There is no =unlock= on the socket. It used to open the session with no password
 
 * Text events
 
-A subscriber receives one line per event, =EVENT <name> <args>=:
+A subscriber receives one line per event, =EVENT <name> <args>=.  An event is always ONE line: a carriage return or line feed inside it -- a window title is whatever its client chose, a =gowl.command= line whatever its caller sent -- goes out as a space.  A title of ="x\nEVENT lock unlocked"= used to reach every subscriber as a second, forged event.  (=gowl_ipc_flatten_lines()= does it; a module whose text reply interpolates such a string, like =hints-list='s titles, applies it too.)
 
 | Event                              | When                                           |
 |------------------------------------+------------------------------------------------|
@@ -322,7 +324,7 @@ What =rpc.discover= calls each type, and what it accepts:
 | =window=  | a window id (=int=) or ="focused"=                             |
 | =monitor= | an output name (="DP-1"=) or ="focused"=                        |
 
-Where a method takes a window as =id= and it is optional, absent means the focused window; where it is required (=window.focus=, =window.close=), it must be said -- closing "whatever has focus" by omission is not something a program should be able to do by accident. Tags are taken two ways everywhere: =tags=, a bitmask as in the rest of gowl (tag 1 is =1=, tag 3 is =4=), or =tag=, one tag counted from 1.
+A window =id= past a window id's range (2^32 - 1) is =not found=, and a =pid= or =descendants_of= past a process id's is =invalid params=: both used to be cut to 32 bits, so =window.close {id: 4294967297}= closed window 1.  Where a method takes a window as =id= and it is optional, absent means the focused window; where it is required (=window.focus=, =window.close=), it must be said -- closing "whatever has focus" by omission is not something a program should be able to do by accident. Tags are taken two ways everywhere: =tags=, a bitmask as in the rest of gowl (tag 1 is =1=, tag 3 is =4=), or =tag=, one tag counted from 1.  Only tags that exist are accepted -- the configured =tag-count=, nine by default -- so a =tags= mask with a bit past it, or a =tag= past it, is an invalid-params error: a view of, or a window on, a tag no bar draws and no keybind reaches is a trap, not a feature.
 
 ** Geometry: =relative_to= and =units=
 
@@ -382,7 +384,7 @@ The window object:
 | =windows.list=           | =app_id?= (exact), =title?= (contains), =pid?=, =descendants_of?= (a pid), =mine?=, =monitor?=, =tags?=/=tag?=, =visible?=, =floating?=, =embedded?= (default true) | =[window]=      |
 | =window.get=             | =id?=                                                                    | window          |
 | =window.focused=         |                                                                          | window or null  |
-| =window.focus=           | =id=                                                                     | window: switches to its tag and output, restores it if minimized |
+| =window.focus=           | =id=                                                                     | window: switches to its tag and output, restores it if minimized, focuses it -- whatever =focus-on-activate= says (that policy is for programs asking for themselves). =refused= for a window embedded in an Emacs buffer, a staged one (present it first) and a hidden scratchpad/dropdown window |
 | =window.close=           | =id=                                                                     | ={ok}=: asks it to close, as the close key does; =refused= for a window embedded in an Emacs buffer (killing the buffer is cmacs's) |
 | =window.set_geometry=    | =id?=, =x?=, =y?=, =width?=, =height?=, =relative_to?=, =units?=          | window          |
 | =window.move_by=         | =id?=, =dx?=, =dy?=, =dwidth?=, =dheight?=                                | window          |
@@ -476,7 +478,7 @@ The monitor object:
 
 | Method           | Parameters | Result |
 |------------------+------------+--------|
-| =spawn=          | =argv= (array) or =command= (split like a shell, without one unless =shell=), =shell?=, =cwd?=, =env?= (a null value unsets), =monitor?=, =tags?=/=tag?=, =floating?=, =stage?= (its first window opens staged; =width=/=height= size the stage), =x?=, =y?=, =width?=, =height?=, =relative_to?= (default area), =units?= | ={pid, staged?}= |
+| =spawn=          | =argv= (array) or =command= (split like a shell, without one unless =shell=), =shell?=, =cwd?=, =env?= (a null value unsets; a name that is empty or holds === is =invalid params=), =monitor?=, =tags?=/=tag?=, =floating?=, =stage?= (its first window opens staged; =width=/=height= size the stage), =x?=, =y?=, =width?=, =height?=, =relative_to?= (default area), =units?= | ={pid, staged?}= |
 | =session.lock=   |            | ={ok}=: the same lock Super+Shift+l takes |
 | =session.locked= |            | =true= or =false= |
 | =outputs.power=  | =value?= (toggle) | whether the outputs are now on |
@@ -512,6 +514,7 @@ Methods that act on the screen -- focus, typing, keys (=key.dispatch=), actions 
 | =window.presented= | a staged window was put on a monitor               | ={id, window}=                           |
 | =window.stage_ready= | the program driving a staged window says it is done | ={id, note?, window}=                  |
 | =window.stage_closed= | a staged window closed                          | ={id}=                                   |
+| =window.stage_refused= | a window was to map staged and no stage could be had; it mapped minimized (sent after its =window.added=) | ={id, window}=              |
 | =tags.changed=     | an output views other tags, from any source        | ={monitor, active, previous, occupied, urgent}= |
 | =layout.changed=   | an output's layout changed                         | ={monitor, layout, symbol, previous}=    |
 | =monitor.changed=  | an output's geometry, window area, scale, transform, enabled, mfact or nmaster changed | ={name, monitor}= |

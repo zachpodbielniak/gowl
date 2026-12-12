@@ -639,6 +639,35 @@ deliver_release(
 	g_hash_table_remove(self->held_keys, GUINT_TO_POINTER(typed_keycode));
 }
 
+/* Forgets one held key of @client_id whose press never went out. */
+static void
+held_forget(
+	GowlModuleBroadcast *self,
+	guint                client_id,
+	guint32              code
+){
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, self->held_keys);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		GArray *held = value;
+		guint i;
+
+		for (i = 0; i < held->len; i++) {
+			Held *h = &g_array_index(held, Held, i);
+
+			if (h->client_id != client_id || h->code != code)
+				continue;
+			g_array_remove_index(held, i);
+			if (held->len == 0)
+				g_hash_table_iter_remove(&iter);
+			return;
+		}
+	}
+}
+
 /* Releases every key and button held anywhere; nothing queued survives. */
 static void
 release_all(GowlModuleBroadcast *self)
@@ -652,13 +681,47 @@ release_all(GowlModuleBroadcast *self)
 	g_hash_table_remove_all(self->pending);
 	g_hash_table_remove_all(self->release_due);
 
-	/* Queued presses never go out; their releases are below */
+	/* Queued presses never go out -- the user said stop (panic, off,
+	 * the lock) in the middle of a stagger.  Each one dropped takes its
+	 * queued release with it, and its held entry: a window that never
+	 * got the press gets no release either.  What is left is releases
+	 * of presses already sent; they go at once, below.  (This used to
+	 * make every queued press due NOW, so the final tick typed them.) */
 	if (!g_queue_is_empty(self->queue)) {
-		GList *q;
+		g_autoptr(GArray) dropped = g_array_new(FALSE, FALSE,
+		                                        sizeof(Queued));
+		GList *q = self->queue->head;
 
-		for (q = self->queue->head; q != NULL; q = q->next)
-			if (((Queued *)q->data)->pressed)
-				((Queued *)q->data)->due_us = 0;
+		while (q != NULL) {
+			GList *next = q->next;
+			Queued *it = q->data;
+			gboolean drop = FALSE;
+			guint i;
+
+			if (it->pressed) {
+				g_array_append_val(dropped, *it);
+				held_forget(self, it->client_id, it->keycode);
+				drop = TRUE;
+			} else {
+				for (i = 0; i < dropped->len; i++) {
+					Queued *d = &g_array_index(dropped, Queued, i);
+
+					if (d->client_id == it->client_id
+					    && d->keycode == it->keycode) {
+						g_array_remove_index_fast(dropped, i);
+						drop = TRUE;
+						break;
+					}
+				}
+			}
+			if (drop) {
+				g_queue_delete_link(self->queue, q);
+				g_free(it);
+			} else {
+				it->due_us = 0;
+			}
+			q = next;
+		}
 	}
 
 	keys = g_hash_table_get_keys(self->held_keys);
@@ -1765,6 +1828,10 @@ bc_deactivate(GowlModule *mod)
 
 	release_all(self);
 	queue_clear(self);
+	/* A key whose press was ours (panic, toggle, a focus key) and is
+	 * still down: its release comes while the module is off, unseen, and
+	 * the entry would eat that key's release some time after re-enabling */
+	g_hash_table_remove_all(self->swallowed);
 	if (self->on && self->compositor != NULL)
 		gowl_compositor_emit_module_event(self->compositor, "broadcast",
 		                                  "off deactivated");

@@ -1128,6 +1128,20 @@ gchar *gowl_compositor_run_command (GowlCompositor *self,
                                     const gchar    *line);
 
 /**
+ * gowl_compositor_get_tag_mask:
+ * @self: a #GowlCompositor
+ *
+ * The bitmask of every tag that exists: the configured `tag-count'
+ * (1 to 31, nine without a config) as low bits.  Every path that takes
+ * a tag mask from outside -- keybinds, the IPC socket, Lisp, MCP --
+ * keeps only these bits, because a window or a view on a tag past the
+ * count is drawn by no bar and reachable by no keybind.
+ *
+ * Returns: the tag mask
+ */
+guint32 gowl_compositor_get_tag_mask (GowlCompositor *self);
+
+/**
  * gowl_compositor_view_tags:
  * @self: a #GowlCompositor
  * @monitor: the monitor whose view to switch
@@ -2493,6 +2507,82 @@ void gowl_compositor_inject_axis (GowlCompositor *self,
 void gowl_compositor_inject_key (GowlCompositor *self,
                                  guint32         keycode,
                                  gboolean        pressed);
+
+/**
+ * GowlInjectHeld:
+ *
+ * What one injecting source -- an inject object of the input-capture
+ * protocol, a portal session -- holds down right now: keys and pointer
+ * buttons it pressed through the injection API and has not released.
+ * Opaque.  When the source goes away its holdings are released with
+ * gowl_compositor_inject_release_held(), so a sender that disconnects
+ * mid-chord leaves no Ctrl depressed in the keyboard group's state and
+ * no button in the compositor's held set (which would keep the pointer
+ * in an implicit grab until that same button was clicked again).
+ */
+typedef struct _GowlInjectHeld GowlInjectHeld;
+
+/**
+ * gowl_inject_held_new: (skip)
+ *
+ * Returns: (transfer full): an empty #GowlInjectHeld
+ */
+GowlInjectHeld *gowl_inject_held_new  (void);
+
+/**
+ * gowl_inject_held_free: (skip)
+ * @held: (nullable): a #GowlInjectHeld; releases nothing
+ */
+void gowl_inject_held_free             (GowlInjectHeld *held);
+
+/**
+ * gowl_inject_held_count: (skip)
+ * @held: a #GowlInjectHeld
+ *
+ * Returns: how many keys and buttons @held has down
+ */
+guint gowl_inject_held_count           (GowlInjectHeld *held);
+
+/**
+ * gowl_compositor_inject_key_held: (skip)
+ * @self: a #GowlCompositor
+ * @held: the source's #GowlInjectHeld
+ * @keycode: evdev keycode
+ * @pressed: %TRUE for press, %FALSE for release
+ *
+ * gowl_compositor_inject_key(), remembering the key in @held while it
+ * is down.
+ */
+void gowl_compositor_inject_key_held    (GowlCompositor *self,
+                                         GowlInjectHeld *held,
+                                         guint32         keycode,
+                                         gboolean        pressed);
+
+/**
+ * gowl_compositor_inject_button_held: (skip)
+ * @self: a #GowlCompositor
+ * @held: the source's #GowlInjectHeld
+ * @button: evdev button code
+ * @pressed: %TRUE for press, %FALSE for release
+ *
+ * gowl_compositor_inject_button(), remembering the button in @held
+ * while it is down.
+ */
+void gowl_compositor_inject_button_held (GowlCompositor *self,
+                                         GowlInjectHeld *held,
+                                         guint32         button,
+                                         gboolean        pressed);
+
+/**
+ * gowl_compositor_inject_release_held: (skip)
+ * @self: a #GowlCompositor
+ * @held: the source's #GowlInjectHeld
+ *
+ * Releases everything @held still has down, through the same injection
+ * path the presses took, and empties it.
+ */
+void gowl_compositor_inject_release_held (GowlCompositor *self,
+                                          GowlInjectHeld *held);
 
 /**
  * gowl_compositor_get_lock_state:

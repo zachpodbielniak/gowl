@@ -21,6 +21,7 @@
  * records the pointer events it is sent.
  */
 
+#include <dlfcn.h>
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <linux/input-event-codes.h>
@@ -34,9 +35,42 @@
 #include <wlr/types/wlr_seat.h>
 
 #include "xdg-shell-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 
 #include "gowl.h"
 #include "core/gowl-core-private.h"
+
+/* ── A stage output that cannot be made, on demand ────────────── */
+
+/*
+ * libgowl calls wlr_headless_add_output() through its PLT, so this
+ * definition in the test program wins over wlroots' own.  With
+ * fail_stage_outputs set it makes no output -- which is how a stage's
+ * output creation fails (gowl-stage.c, stage_output_create()) -- and
+ * otherwise it hands the call on.
+ */
+static gint fail_stage_outputs;
+
+struct wlr_output *wlr_headless_add_output(struct wlr_backend *backend,
+                                           unsigned int width,
+                                           unsigned int height);
+
+struct wlr_output *
+wlr_headless_add_output(
+	struct wlr_backend *backend,
+	unsigned int        width,
+	unsigned int        height
+){
+	static struct wlr_output *(*real)(struct wlr_backend *, unsigned int,
+	                                  unsigned int) = NULL;
+
+	if (g_atomic_int_get(&fail_stage_outputs))
+		return NULL;
+	if (real == NULL)
+		*(gpointer *)&real = dlsym(RTLD_NEXT, "wlr_headless_add_output");
+	g_assert_nonnull(real);
+	return real(backend, width, height);
+}
 
 /* ── A client that keeps drawing and records its pointer ───────── */
 
@@ -55,6 +89,7 @@ typedef struct {
 	struct xdg_surface   *xdg_surface;
 	struct xdg_toplevel  *toplevel;
 	struct wl_callback   *frame;
+	struct zwp_idle_inhibit_manager_v1 *idle_inhibit;
 
 	gint     width;
 	gint     height;
@@ -70,6 +105,15 @@ typedef struct {
 	gdouble  press_y;
 	gint     mapped;
 	gint     stop;
+	/* A popup: the test sets want_popup to 1, the client thread opens
+	 * one and records the position the compositor configures. */
+	gint     want_popup;
+	gint     popup_done;
+	gint     popup_x;
+	gint     popup_y;
+	/* Set to 1 by the test: the client takes an idle inhibitor on
+	 * its window, as a video player does; 2 once it has. */
+	gint     want_inhibit;
 } Client;
 
 static void draw(Client *c);
@@ -334,6 +378,9 @@ on_global(void *data, struct wl_registry *reg, uint32_t name,
 	} else if (g_strcmp0(iface, xdg_wm_base_interface.name) == 0)
 		c->wm_base = wl_registry_bind(reg, name,
 		                              &xdg_wm_base_interface, 1);
+	else if (g_strcmp0(iface, zwp_idle_inhibit_manager_v1_interface.name) == 0)
+		c->idle_inhibit = wl_registry_bind(reg, name,
+			&zwp_idle_inhibit_manager_v1_interface, 1);
 }
 
 static void
@@ -345,6 +392,73 @@ on_global_remove(void *data, struct wl_registry *reg, uint32_t name)
 static const struct wl_registry_listener registry_listener = {
 	.global = on_global, .global_remove = on_global_remove,
 };
+
+/* ── A popup, as a menu or a dropdown would open ───────────────── */
+
+static void
+on_popup_configure(void *data, struct xdg_popup *p, int32_t x, int32_t y,
+                   int32_t w, int32_t h)
+{
+	Client *c = data;
+
+	(void)p; (void)w; (void)h;
+	g_mutex_lock(&c->lock);
+	c->popup_x = x;
+	c->popup_y = y;
+	c->popup_done = 1;
+	g_mutex_unlock(&c->lock);
+}
+
+static void
+on_popup_done(void *data, struct xdg_popup *p)
+{
+	(void)data; (void)p;
+}
+
+static const struct xdg_popup_listener popup_listener = {
+	.configure = on_popup_configure, .popup_done = on_popup_done,
+};
+
+static void
+on_popup_surface_configure(void *data, struct xdg_surface *s, uint32_t serial)
+{
+	(void)data;
+	xdg_surface_ack_configure(s, serial);
+}
+
+static const struct xdg_surface_listener popup_surface_listener = {
+	.configure = on_popup_surface_configure,
+};
+
+/* A 100x50 popup at (10,10) of the window, allowed to slide and flip
+ * wherever the compositor's constraint box says -- which is what lets
+ * a wrong box carry it onto another screen. */
+static void
+make_popup(Client *c)
+{
+	struct xdg_positioner *pos;
+	struct wl_surface *ps;
+	struct xdg_surface *pxs;
+	struct xdg_popup *pp;
+
+	pos = xdg_wm_base_create_positioner(c->wm_base);
+	ps = wl_compositor_create_surface(c->compositor);
+	pxs = xdg_wm_base_get_xdg_surface(c->wm_base, ps);
+	xdg_surface_add_listener(pxs, &popup_surface_listener, c);
+	xdg_positioner_set_size(pos, 100, 50);
+	xdg_positioner_set_anchor_rect(pos, 10, 10, 1, 1);
+	xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+	xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	xdg_positioner_set_constraint_adjustment(pos,
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X
+		| XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y
+		| XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X
+		| XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
+	pp = xdg_surface_get_popup(pxs, c->xdg_surface, pos);
+	xdg_popup_add_listener(pp, &popup_listener, c);
+	wl_surface_commit(ps);
+	xdg_positioner_destroy(pos);
+}
 
 static gpointer
 client_thread(gpointer data)
@@ -374,6 +488,16 @@ client_thread(gpointer data)
 	wl_surface_commit(c->surface);
 
 	while (!g_atomic_int_get(&c->stop)) {
+		if (g_atomic_int_get(&c->want_popup) == 1) {
+			g_atomic_int_set(&c->want_popup, 2);
+			make_popup(c);
+		}
+		if (g_atomic_int_get(&c->want_inhibit) == 1
+		    && c->idle_inhibit != NULL) {
+			zwp_idle_inhibit_manager_v1_create_inhibitor(c->idle_inhibit,
+			                                             c->surface);
+			g_atomic_int_set(&c->want_inhibit, 2);
+		}
 		wl_display_flush(c->display);
 		g_usleep(1000);
 		if (wl_display_prepare_read(c->display) == 0) {
@@ -839,10 +963,320 @@ test_stage_pid_forget(void)
 	rig_down(&r);
 }
 
+/* A staged window's popup stays on its stage.  The constraint box was
+ * the monitor's, measured from a window tens of thousands of pixels
+ * away from it, so slide/flip carried every menu, dropdown and tooltip
+ * of a staged program onto the person's real screen -- drawn over the
+ * desktop and taking their clicks. */
+static void
+test_staged_popup_stays_on_stage(void)
+{
+	Rig r;
+	GowlMonitor *m;
+	gint px, py;
+
+	RIG_OR_SKIP(&r);
+	g_assert_true(gowl_compositor_stage_client(r.compositor, r.win, 320, 240,
+	                                           NULL));
+	pump(&r, 100);
+	g_atomic_int_set(&r.client.want_popup, 1);
+	pump(&r, 300);
+	g_assert_cmpint(client_int(&r, &r.client.popup_done), ==, 1);
+	px = client_int(&r, &r.client.popup_x);
+	py = client_int(&r, &r.client.popup_y);
+
+	/* Where it asked to be, inside the 320x240 window ... */
+	g_assert_cmpint(px, ==, 10);
+	g_assert_cmpint(py, ==, 10);
+	g_assert_cmpint(px + 100, <=, r.win->geom.width);
+	g_assert_cmpint(py + 50, <=, r.win->geom.height);
+	/* ... and so nowhere near any monitor. */
+	m = r.compositor->selmon;
+	g_assert_nonnull(m);
+	g_assert_cmpint(r.win->geom.x + px + 100, <, m->m.x);
+	rig_down(&r);
+}
+
+/* A window that was to map staged when every stage is taken maps
+ * minimized: on no tag, not focused, not staged.  It used to map as an
+ * ordinary window and take the keyboard, putting an agent's program on
+ * the person's screen. */
+static void
+test_stage_full_maps_minimized(void)
+{
+	Rig r;
+	Client second;
+	GThread *second_thread = NULL;
+	GowlClient *w2;
+	GowlClient *focused_before;
+
+	RIG_OR_SKIP(&r);
+	gowl_compositor_set_stage_limits(r.compositor, 1, 0);
+	/* Something ordinary is focused, as the person's window would be. */
+	gowl_compositor_focus_client(r.compositor, r.win, TRUE);
+	focused_before = gowl_compositor_get_focused_client(r.compositor);
+	g_assert_true(focused_before == r.win);
+
+	/* The one stage is taken by a second window of this program. */
+	gowl_compositor_stage_pid(r.compositor, getpid(), 320, 240);
+	w2 = extra_connect(&r, &second, &second_thread, "stage-me-2");
+	g_assert_nonnull(w2);
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w2));
+
+	/* Now the stage is full: the next window of the program asked for
+	 * one and cannot have it. */
+	{
+		Client third;
+		GThread *third_thread = NULL;
+		GowlClient *w3;
+
+		gowl_compositor_stage_pid(r.compositor, getpid(), 320, 240);
+		w3 = extra_connect(&r, &third, &third_thread, "stage-me-3");
+		g_assert_nonnull(w3);
+		g_assert_false(gowl_compositor_client_is_staged(r.compositor, w3));
+		g_assert_true(w3->isminimized);
+		g_assert_cmpuint(w3->tags, ==, 0);
+		g_assert_true(gowl_compositor_get_focused_client(r.compositor) != w3);
+		g_assert_true(gowl_compositor_get_focused_client(r.compositor)
+		              == focused_before);
+		g_assert_true(r.compositor->wlr_seat->keyboard_state.focused_surface
+		              != gowl_client_get_wlr_surface(w3));
+		/* The person can still restore it. */
+		g_assert_true(gowl_compositor_unminimize_client(r.compositor, w3,
+		                                                NULL, 0));
+		g_assert_cmpuint(w3->tags, !=, 0);
+		extra_down(&r, &third, third_thread);
+	}
+	extra_down(&r, &second, second_thread);
+	rig_down(&r);
+}
+
+/*
+ * GTest makes every warning fatal, and a stage output that cannot be
+ * made warns on purpose.  This writer swallows that one warning while
+ * fail_stage_outputs is set, and counts it; gowl logs structured, which
+ * g_test_expect_message() does not see.
+ */
+static guint saw_stage_warning;
+
+static GLogWriterOutput
+stage_warning_writer(
+	GLogLevelFlags   level,
+	const GLogField *fields,
+	gsize            n_fields,
+	gpointer         user_data
+){
+	gsize i;
+
+	if (g_atomic_int_get(&fail_stage_outputs)
+	    && (level & G_LOG_LEVEL_WARNING)) {
+		for (i = 0; i < n_fields; i++) {
+			if (g_strcmp0(fields[i].key, "MESSAGE") == 0
+			    && strstr((const gchar *)fields[i].value,
+			              "could not stage") != NULL) {
+				saw_stage_warning++;
+				return G_LOG_WRITER_HANDLED;
+			}
+		}
+	}
+	return g_log_writer_default(level, fields, n_fields, user_data);
+}
+
+/* The order a refused window is announced in, by signal. */
+typedef struct {
+	const gchar *title;
+	gint         seq;
+	gint         added;      /* seq at its client-added, or 0 */
+	gint         minimized;  /* seq at its client-minimized, or 0 */
+	gint         refused;    /* seq at its stage-changed "refused", or 0 */
+} Announce;
+
+static void
+on_announce_added(GowlCompositor *comp, GowlClient *c, gpointer data)
+{
+	Announce *a = data;
+
+	(void)comp;
+	if (g_strcmp0(gowl_client_get_title(c), a->title) == 0 && a->added == 0)
+		a->added = ++a->seq;
+}
+
+static void
+on_announce_minimized(GowlCompositor *comp, GowlClient *c, gboolean on,
+                      gpointer data)
+{
+	Announce *a = data;
+
+	(void)comp;
+	if (on && g_strcmp0(gowl_client_get_title(c), a->title) == 0
+	    && a->minimized == 0)
+		a->minimized = ++a->seq;
+}
+
+static void
+on_announce_stage(GowlCompositor *comp, GowlClient *c, const gchar *what,
+                  const gchar *note, gpointer data)
+{
+	Announce *a = data;
+
+	(void)comp; (void)note;
+	if (g_strcmp0(what, "refused") == 0
+	    && g_strcmp0(gowl_client_get_title(c), a->title) == 0
+	    && a->refused == 0)
+		a->refused = ++a->seq;
+}
+
+static void
+announce_watch(Rig *r, Announce *a, const gchar *title)
+{
+	memset(a, 0, sizeof(*a));
+	a->title = title;
+	g_signal_connect(r->compositor, "client-added",
+	                 G_CALLBACK(on_announce_added), a);
+	g_signal_connect(r->compositor, "client-minimized",
+	                 G_CALLBACK(on_announce_minimized), a);
+	g_signal_connect(r->compositor, "stage-changed",
+	                 G_CALLBACK(on_announce_stage), a);
+}
+
+static void
+announce_unwatch(Rig *r, Announce *a)
+{
+	g_signal_handlers_disconnect_by_data(r->compositor, a);
+}
+
+/* A refused window is announced (client-added) before it is reported
+ * minimized and refused.  The refusal ran from inside the map, ahead of
+ * client-added, the taskbar listing and the IPC client-added: whoever
+ * listened heard of an id it had never seen. */
+static void
+assert_refused_after_added(Announce *a)
+{
+	g_assert_cmpint(a->added, >, 0);
+	g_assert_cmpint(a->minimized, >, a->added);
+	g_assert_cmpint(a->refused, >, a->added);
+}
+
+/* The stage output of an every-window program's first window cannot be
+ * made: that window maps minimized, and the program's NEXT window is
+ * still staged.  The failure dropped the every-window entry, so the
+ * next window (a main window after a splash, a dialog) mapped on the
+ * person's screen with the keyboard. */
+static void
+test_stage_output_failure_keeps_every(void)
+{
+	Rig r;
+	Announce a;
+	Client second;
+	GThread *second_thread = NULL;
+	GowlClient *w2;
+
+	if (!rig_start(&r)) {
+		g_test_skip("no headless compositor");
+		rig_down(&r);
+		return;
+	}
+	gowl_compositor_stage_pid_full(r.compositor, getpid(), 320, 240, TRUE);
+	announce_watch(&r, &a, "stage-me");
+	g_atomic_int_set(&fail_stage_outputs, 1);
+	if (!rig_connect(&r)) {
+		g_atomic_int_set(&fail_stage_outputs, 0);
+		announce_unwatch(&r, &a);
+		g_test_skip("no client");
+		rig_down(&r);
+		return;
+	}
+	g_atomic_int_set(&fail_stage_outputs, 0);
+	announce_unwatch(&r, &a);
+	g_assert_cmpuint(saw_stage_warning, ==, 1);
+
+	/* Not staged, not shown, not focused. */
+	g_assert_false(gowl_compositor_client_is_staged(r.compositor, r.win));
+	g_assert_true(r.win->isminimized);
+	g_assert_cmpuint(r.win->tags, ==, 0);
+	g_assert_true(r.compositor->wlr_seat->keyboard_state.focused_surface
+	              != gowl_client_get_wlr_surface(r.win));
+	assert_refused_after_added(&a);
+
+	/* The entry is still there: the next window is staged. */
+	w2 = extra_connect(&r, &second, &second_thread, "stage-me-2");
+	g_assert_nonnull(w2);
+	g_assert_true(gowl_compositor_client_is_staged(r.compositor, w2));
+	g_assert_cmpuint(w2->tags, ==, 0);
+	g_assert_true(r.compositor->wlr_seat->keyboard_state.focused_surface
+	              != gowl_client_get_wlr_surface(w2));
+
+	extra_down(&r, &second, second_thread);
+	rig_down(&r);
+}
+
+/* The same order for a window refused because every stage is taken. */
+static void
+test_stage_full_announced_after_added(void)
+{
+	Rig r;
+	Announce a;
+	Client second, third;
+	GThread *second_thread = NULL, *third_thread = NULL;
+	GowlClient *w3;
+
+	RIG_OR_SKIP(&r);
+	gowl_compositor_set_stage_limits(r.compositor, 1, 0);
+	gowl_compositor_stage_pid(r.compositor, getpid(), 320, 240);
+	g_assert_nonnull(extra_connect(&r, &second, &second_thread,
+	                               "stage-me-2"));
+
+	gowl_compositor_stage_pid(r.compositor, getpid(), 320, 240);
+	announce_watch(&r, &a, "stage-me-3");
+	w3 = extra_connect(&r, &third, &third_thread, "stage-me-3");
+	announce_unwatch(&r, &a);
+	g_assert_nonnull(w3);
+	g_assert_true(w3->isminimized);
+	assert_refused_after_added(&a);
+
+	extra_down(&r, &third, third_thread);
+	extra_down(&r, &second, second_thread);
+	rig_down(&r);
+}
+
+/* A staged window's idle inhibitor does not count.  Staged windows are
+ * isembedded, and an embedded window's inhibitor counted as visible --
+ * so an agent's staged video player kept the person's session from
+ * ever blanking or locking. */
+static void
+test_staged_idle_inhibitor_ignored(void)
+{
+	Rig r;
+
+	RIG_OR_SKIP(&r);
+	if (r.compositor->idle_mgr == NULL || r.client.idle_inhibit == NULL) {
+		g_test_skip("no idle manager or idle-inhibit global");
+		rig_down(&r);
+		return;
+	}
+	g_atomic_int_set(&r.client.want_inhibit, 1);
+	pump(&r, 100);
+	g_assert_cmpint(g_atomic_int_get(&r.client.want_inhibit), ==, 2);
+	/* On screen, it counts. */
+	g_assert_true(r.compositor->idle_mgr->inhibited);
+
+	g_assert_true(gowl_compositor_stage_client(r.compositor, r.win, 320, 240,
+	                                           NULL));
+	pump(&r, 50);
+	g_assert_false(r.compositor->idle_mgr->inhibited);
+
+	/* Presented, it counts again. */
+	g_assert_true(gowl_compositor_present_client(r.compositor, r.win, NULL));
+	pump(&r, 50);
+	g_assert_true(r.compositor->idle_mgr->inhibited);
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
 	g_test_init(&argc, &argv, NULL);
+	g_log_set_writer_func(stage_warning_writer, NULL, NULL);
 
 	g_test_add_func("/stage/on-no-screen", test_staged_is_on_no_screen);
 	g_test_add_func("/stage/keeps-drawing", test_staged_keeps_drawing);
@@ -852,5 +1286,15 @@ main(int argc, char *argv[])
 	g_test_add_func("/stage/pid-on-map", test_stage_pid_on_map);
 	g_test_add_func("/stage/pid-every", test_stage_pid_every);
 	g_test_add_func("/stage/pid-forget", test_stage_pid_forget);
+	g_test_add_func("/stage/popup-stays-on-stage",
+	                test_staged_popup_stays_on_stage);
+	g_test_add_func("/stage/full-maps-minimized",
+	                test_stage_full_maps_minimized);
+	g_test_add_func("/stage/output-failure-keeps-every",
+	                test_stage_output_failure_keeps_every);
+	g_test_add_func("/stage/full-announced-after-added",
+	                test_stage_full_announced_after_added);
+	g_test_add_func("/stage/idle-inhibitor-ignored",
+	                test_staged_idle_inhibitor_ignored);
 	return g_test_run();
 }

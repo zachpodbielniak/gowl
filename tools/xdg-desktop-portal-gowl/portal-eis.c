@@ -77,6 +77,13 @@ struct _PortalEis {
 	struct eis_seat   *tx_seat;
 	struct eis_device *tx_device;
 	gboolean           tx_emulating;
+	/* What the sender holds down right now, as it was forwarded:
+	   released on its behalf when it stops emulating, closes the
+	   device or disconnects (release_tx_held). */
+	guint32            tx_keys[64];
+	guint              tx_n_keys;
+	guint32            tx_buttons[16];
+	guint              tx_n_buttons;
 
 	const PortalEisInjectOps *inject;
 	gpointer                  inject_data;
@@ -143,12 +150,74 @@ drop_device(PortalEis *self)
 	self->emulating = FALSE;
 }
 
+/* Notes @code in a held set on a press, takes it out on a release.  A
+ * set that is full drops the newest: that key's release cannot then be
+ * sent on the sender's behalf, which is the old behaviour, for keys
+ * past the 64th held at once. */
+static void
+tx_note(guint32 *set, guint *n, guint cap, guint32 code, gboolean pressed)
+{
+	guint i;
+
+	for (i = 0; i < *n; i++) {
+		if (set[i] != code)
+			continue;
+		if (!pressed) {
+			set[i] = set[*n - 1];
+			(*n)--;
+		}
+		return;
+	}
+	if (pressed && *n < cap)
+		set[(*n)++] = code;
+}
+
+/*
+ * The sender went away, or stopped emulating, with keys or buttons
+ * down: send their releases for it.
+ *
+ * Without this a deskflow server that dropped the connection while a
+ * remote Ctrl was down left Ctrl depressed in the compositor's keyboard
+ * state -- every local key arrived as Ctrl+key -- and a button down left
+ * the pointer in an implicit grab, both until the same key or button was
+ * pressed again here.  The compositor also releases what an inject
+ * object holds when the object is destroyed, which covers this process
+ * dying; this covers the connection to the sender ending while the
+ * portal lives on.
+ */
+static void
+release_tx_held(PortalEis *self)
+{
+	gboolean any;
+
+	any = self->tx_n_keys > 0 || self->tx_n_buttons > 0;
+	if (self->inject != NULL) {
+		while (self->tx_n_keys > 0) {
+			self->tx_n_keys--;
+			if (self->inject->key != NULL)
+				self->inject->key(self->inject_data,
+					self->tx_keys[self->tx_n_keys], FALSE);
+		}
+		while (self->tx_n_buttons > 0) {
+			self->tx_n_buttons--;
+			if (self->inject->button != NULL)
+				self->inject->button(self->inject_data,
+					self->tx_buttons[self->tx_n_buttons], FALSE);
+		}
+		if (any && self->inject->frame != NULL)
+			self->inject->frame(self->inject_data);
+	}
+	self->tx_n_keys = 0;
+	self->tx_n_buttons = 0;
+}
+
 /* The injection device and its seat.  The seat is unref'd here too
  * because a sender client that closes its device usually follows with a
  * disconnect, and a stale seat would take a second client's bind. */
 static void
 drop_tx_device(PortalEis *self)
 {
+	release_tx_held(self);
 	if (self->tx_device != NULL) {
 		eis_device_unref(self->tx_device);
 		self->tx_device = NULL;
@@ -523,8 +592,12 @@ handle_event(PortalEis *self, struct eis_event *event)
 		break;
 
 	case EIS_EVENT_DEVICE_STOP_EMULATING:
-		if (is_tx_event(self, event))
+		if (is_tx_event(self, event)) {
 			self->tx_emulating = FALSE;
+			/* Events outside a sequence are ignored, so a key
+			   still down now would never come up. */
+			release_tx_held(self);
+		}
 		break;
 
 	/*
@@ -549,10 +622,15 @@ handle_event(PortalEis *self, struct eis_event *event)
 		break;
 
 	case EIS_EVENT_BUTTON_BUTTON:
-		if (inject_ready(self, event) && self->inject->button != NULL)
+		if (inject_ready(self, event) && self->inject->button != NULL) {
+			tx_note(self->tx_buttons, &self->tx_n_buttons,
+			        G_N_ELEMENTS(self->tx_buttons),
+			        eis_event_button_get_button(event),
+			        eis_event_button_get_is_press(event));
 			self->inject->button(self->inject_data,
 				eis_event_button_get_button(event),
 				eis_event_button_get_is_press(event));
+		}
 		break;
 
 	case EIS_EVENT_SCROLL_DELTA:
@@ -597,10 +675,15 @@ handle_event(PortalEis *self, struct eis_event *event)
 		break;
 
 	case EIS_EVENT_KEYBOARD_KEY:
-		if (inject_ready(self, event) && self->inject->key != NULL)
+		if (inject_ready(self, event) && self->inject->key != NULL) {
+			tx_note(self->tx_keys, &self->tx_n_keys,
+			        G_N_ELEMENTS(self->tx_keys),
+			        eis_event_keyboard_get_key(event),
+			        eis_event_keyboard_get_key_is_press(event));
 			self->inject->key(self->inject_data,
 				eis_event_keyboard_get_key(event),
 				eis_event_keyboard_get_key_is_press(event));
+		}
 		break;
 
 	case EIS_EVENT_FRAME:

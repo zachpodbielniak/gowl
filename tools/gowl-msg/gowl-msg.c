@@ -44,6 +44,12 @@
 #define GOWL_MSG_EXIT_USAGE   (2)
 #define GOWL_MSG_EXIT_CONNECT (3)
 
+/* Seconds a one-shot command waits for its reply.  The server answers
+ * every request but a blank line and a JSON-RPC notification at once;
+ * with no bound, one of those -- `gowl-msg "$UNSET_VAR"' -- or a wedged
+ * compositor blocked the caller (a bar script, a keybind) forever. */
+#define GOWL_MSG_DEFAULT_TIMEOUT (30)
+
 static const gchar *license_text =
 	"gowl-msg  Copyright (C) 2026  Zach Podbielniak\n"
 	"This program comes with ABSOLUTELY NO WARRANTY.  This is free software,\n"
@@ -80,6 +86,51 @@ send_line(GOutputStream *out, const gchar *text, GError **error)
 
 	return g_output_stream_write_all(out, line, strlen(line), NULL, NULL,
 	                                 error);
+}
+
+/*
+ * Whether @line, sent in the text dialect, is a JSON-RPC message the
+ * server does not answer: a notification (an object with no "id"), or
+ * a batch of nothing but notifications.  Anything else -- text, a
+ * request, a line that does not parse (answered with a parse error) --
+ * gets a reply.
+ */
+static gboolean
+expects_no_reply(const gchar *line)
+{
+	g_autoptr(JsonParser) parser = NULL;
+	JsonNode *root;
+	const gchar *p = line;
+
+	while (g_ascii_isspace(*p))
+		p++;
+	if (*p != '{' && *p != '[')
+		return FALSE;
+	parser = json_parser_new_immutable();
+	if (!json_parser_load_from_data(parser, p, -1, NULL))
+		return FALSE;
+	root = json_parser_get_root(parser);
+	if (root == NULL)
+		return FALSE;
+	if (JSON_NODE_HOLDS_OBJECT(root))
+		return !json_object_has_member(json_node_get_object(root), "id");
+	if (JSON_NODE_HOLDS_ARRAY(root)) {
+		JsonArray *a = json_node_get_array(root);
+		guint i, n = json_array_get_length(a);
+
+		/* An empty batch is an invalid request, which is answered. */
+		if (n == 0)
+			return FALSE;
+		for (i = 0; i < n; i++) {
+			JsonNode *e = json_array_get_element(a, i);
+
+			if (!JSON_NODE_HOLDS_OBJECT(e)
+			    || json_object_has_member(json_node_get_object(e), "id"))
+				return FALSE;
+		}
+		return TRUE;
+	}
+	return FALSE;
 }
 
 /*
@@ -365,6 +416,7 @@ main(int argc, char *argv[])
 	gboolean raw = FALSE;
 	gboolean show_license = FALSE;
 	gchar *socket_arg = NULL;
+	gint timeout_secs = GOWL_MSG_DEFAULT_TIMEOUT;
 	GOptionEntry entries[] = {
 		{ "call", 'c', 0, G_OPTION_ARG_NONE, &call,
 		  "Call a wire-protocol METHOD with K=V or JSON params", NULL },
@@ -383,6 +435,9 @@ main(int argc, char *argv[])
 		{ "socket", 'S', 0, G_OPTION_ARG_FILENAME, &socket_arg,
 		  "Socket path (default $GOWL_SOCKET, else "
 		  "$XDG_RUNTIME_DIR/gowl.sock)", "PATH" },
+		{ "timeout", 't', 0, G_OPTION_ARG_INT, &timeout_secs,
+		  "Give up on a reply after SECS seconds (default 30, 0 waits "
+		  "forever; -s and --pipe always wait)", "SECS" },
 		{ "license", 0, 0, G_OPTION_ARG_NONE, &show_license,
 		  "Show license information", NULL },
 		{ NULL }
@@ -407,6 +462,7 @@ main(int argc, char *argv[])
 		"  gowl-msg expo                    a module's command\n"
 		"  gowl-msg -s                      stream text events\n"
 		"  gowl-msg help                    the text command list\n"
+		"  gowl-msg -t 5 ping               give up after 5 seconds\n"
 		"\n"
 		"The wire protocol (JSON-RPC 2.0, for programs):\n"
 		"  gowl-msg -d                      every method and event\n"
@@ -449,6 +505,28 @@ main(int argc, char *argv[])
 		return GOWL_MSG_EXIT_USAGE;
 	}
 
+	/* The text dialect's line, checked before connecting.  A blank
+	 * line is answered with nothing (the server skips it), so waiting
+	 * for its reply waited forever: `gowl-msg "$UNSET_VAR"'.  It is a
+	 * usage error instead, sent nowhere.  A line holding a newline
+	 * would be two commands and two replies, of which one is read. */
+	if (!call && !subscribe && !discover && !pipe_mode) {
+		g_autofree gchar *joined = g_strjoinv(" ", argv + 1);
+		const gchar *q;
+
+		for (q = joined; g_ascii_isspace(*q); q++)
+			;
+		if (*q == '\0') {
+			g_printerr("gowl-msg: the command is empty\n");
+			return GOWL_MSG_EXIT_USAGE;
+		}
+		if (strchr(joined, '\n') != NULL || strchr(joined, '\r') != NULL) {
+			g_printerr("gowl-msg: one command per call (use --pipe "
+			           "for several lines)\n");
+			return GOWL_MSG_EXIT_USAGE;
+		}
+	}
+
 	socket_path = socket_path_for(socket_arg);
 	g_free(socket_arg);
 	conn = connect_to(socket_path, &error);
@@ -463,6 +541,12 @@ main(int argc, char *argv[])
 
 	if (pipe_mode)
 		return run_pipe(conn, out, in);
+
+	/* Every mode below but -s waits for one answer: bound the wait.
+	 * GSocket applies it to each blocking read and write. */
+	if (!subscribe && timeout_secs > 0)
+		g_socket_set_timeout(g_socket_connection_get_socket(conn),
+		                     (guint)timeout_secs);
 
 	if (subscribe && !json) {
 		if (!send_line(out, "subscribe", &error)) {
@@ -567,6 +651,10 @@ main(int argc, char *argv[])
 			g_printerr("gowl-msg: %s\n", error->message);
 			return GOWL_MSG_EXIT_CONNECT;
 		}
+		/* A JSON-RPC notification gets no reply by design: sent is
+		 * done. */
+		if (expects_no_reply(joined))
+			return GOWL_MSG_EXIT_OK;
 		reply = g_data_input_stream_read_line_utf8(in, NULL, NULL, &error);
 		if (reply == NULL) {
 			g_printerr("gowl-msg: no reply%s%s\n", error != NULL ? ": " : "",

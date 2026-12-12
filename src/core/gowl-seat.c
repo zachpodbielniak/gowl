@@ -243,13 +243,46 @@ gowl_seat_set_focused_client(
 
 /* --- Input injection --- */
 
+/*
+ * The keyboard the injection calls speak for: the group's, whose keymap
+ * the keycodes are looked up in.  The seat may be pointing at another
+ * one -- a virtual keyboard (wtype) with a keymap of its own -- and a
+ * key sent there would be read in that keymap, so the seat is pointed
+ * back at the group first (which also sends the group's keymap to the
+ * focused client, when it was not the current one).
+ */
+static struct wlr_keyboard *
+seat_group_keyboard(GowlSeat *self)
+{
+	GowlKeyboardGroup *kb;
+	struct wlr_keyboard_group *grp;
+	struct wlr_seat *seat;
+
+	seat = (struct wlr_seat *)self->wlr_seat;
+	kb = (GowlKeyboardGroup *)self->keyboard_group;
+	if (seat == NULL || kb == NULL)
+		return NULL;
+	grp = (struct wlr_keyboard_group *)kb->wlr_group;
+	if (grp == NULL || grp->keyboard.keymap == NULL)
+		return NULL;
+	if (wlr_seat_get_keyboard(seat) != &grp->keyboard)
+		wlr_seat_set_keyboard(seat, &grp->keyboard);
+	return &grp->keyboard;
+}
+
 /**
  * gowl_seat_send_key:
  * @self: a #GowlSeat
- * @keycode: the XKB keycode to inject
+ * @keycode: the XKB keycode to inject (evdev + 8: 9 is Escape)
  * @pressed: %TRUE for key press, %FALSE for key release
  *
  * Injects a synthetic key event to the focused surface.
+ *
+ * The keycode is XKB's, as documented, and wl_keyboard.key carries an
+ * evdev code: 8 is taken off here.  It was passed through unchanged, so
+ * cmacs's Escape (XKB 9) arrived as evdev 9, the `8' key -- with Ctrl
+ * still held from C-ESC, Ctrl+8.  Below 8 there is no evdev code; such
+ * a keycode is ignored rather than wrapped round.
  */
 void
 gowl_seat_send_key(
@@ -264,12 +297,48 @@ gowl_seat_send_key(
 	seat = (struct wlr_seat *)self->wlr_seat;
 	if (seat == NULL)
 		return;
+	if (keycode < 8) {
+		g_message("gowl_seat_send_key: %u is not an XKB keycode "
+		          "(they start at 8); ignored", keycode);
+		return;
+	}
 
+	(void)seat_group_keyboard(self);
 	wlr_seat_keyboard_notify_key(seat,
 		(guint32)(g_get_monotonic_time() / 1000),
-		keycode,
+		keycode - 8,
 		pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
 		        : WL_KEYBOARD_KEY_STATE_RELEASED);
+}
+
+/*
+ * The modifier mask that selects @level of @keycode in @layout, or
+ * FALSE when none does.  A mask without Lock is preferred: Caps Lock is
+ * taken off for the key, so a level reached only through it would come
+ * out wrong.
+ */
+static gboolean
+seat_mask_for_level(
+	struct xkb_keymap  *keymap,
+	xkb_keycode_t       keycode,
+	xkb_layout_index_t  layout,
+	xkb_level_index_t   level,
+	xkb_mod_mask_t      lock_mask,
+	xkb_mod_mask_t     *out_mask
+){
+	xkb_mod_mask_t masks[16];
+	gsize n;
+	gsize i;
+
+	n = xkb_keymap_key_get_mods_for_level(keymap, keycode, layout, level,
+	                                      masks, G_N_ELEMENTS(masks));
+	for (i = 0; i < n; i++) {
+		if ((masks[i] & lock_mask) == 0) {
+			*out_mask = masks[i];
+			return TRUE;
+		}
+	}
+	return FALSE;
 }
 
 /**
@@ -278,10 +347,18 @@ gowl_seat_send_key(
  * @text: UTF-8 string to type
  *
  * Injects synthetic key events to type @text character by character
- * on the focused surface.  For each character, looks up the XKB
- * keycode that produces it.  Shifted characters (level 1) are
- * wrapped in Shift press/release.  Characters that cannot be mapped
- * are silently skipped.
+ * on the focused surface.  For each character, looks up a key, layout
+ * and level that produce it in the keyboard group's keymap, and sends
+ * the key with a wl_keyboard.modifiers of its own: the mask for that
+ * level, the layout as the group, Caps Lock off.  The keyboard's real
+ * modifiers are sent again at the end.  Characters that cannot be
+ * mapped are silently skipped.
+ *
+ * Clients read modifiers from wl_keyboard.modifiers alone.  This used
+ * to press and release KEY_LEFTSHIFT around a shifted character and
+ * send no modifiers event, so "Hello!" arrived as "hello1"; and a
+ * character found in a second layout was sent with the first layout's
+ * symbol, because the layout never reached the client either.
  */
 void
 gowl_seat_send_text(
@@ -289,98 +366,108 @@ gowl_seat_send_text(
 	const gchar *text
 ){
 	struct wlr_seat *seat;
-	GowlKeyboardGroup *kb;
-	struct wlr_keyboard_group *grp;
+	struct wlr_keyboard *kb;
 	struct xkb_keymap *keymap;
 	xkb_keycode_t min_kc, max_kc;
+	xkb_mod_index_t lock_idx;
+	xkb_mod_mask_t lock_mask;
+	gboolean sent_any;
 	const gchar *p;
 
 	g_return_if_fail(GOWL_IS_SEAT(self));
 	g_return_if_fail(text != NULL);
 
 	seat = (struct wlr_seat *)self->wlr_seat;
-	kb   = (GowlKeyboardGroup *)self->keyboard_group;
-	if (seat == NULL || kb == NULL)
+	if (seat == NULL)
 		return;
-
-	grp = (struct wlr_keyboard_group *)kb->wlr_group;
-	if (grp == NULL)
+	kb = seat_group_keyboard(self);
+	if (kb == NULL)
 		return;
+	keymap = kb->keymap;
 
-	keymap = grp->keyboard.keymap;
-	if (keymap == NULL)
-		return;
-
+	lock_idx = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_CAPS);
+	lock_mask = lock_idx != XKB_MOD_INVALID
+		? (xkb_mod_mask_t)1 << lock_idx : 0;
 	min_kc = xkb_keymap_min_keycode(keymap);
 	max_kc = xkb_keymap_max_keycode(keymap);
+	sent_any = FALSE;
 
 	for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
 		gunichar ch = g_utf8_get_char(p);
 		xkb_keycode_t kc;
 		xkb_keycode_t found_kc = 0;
-		gint found_level = -1;
-		guint32 ts, evdev_kc;
+		xkb_layout_index_t found_layout = 0;
+		xkb_mod_mask_t found_mask = 0;
+		struct wlr_keyboard_modifiers m;
+		guint32 ts;
 
-		/* Scan keycodes for one that produces this character. */
-		for (kc = min_kc; kc <= max_kc && found_kc == 0; kc++) {
-			int nlayouts, layout;
+		/*
+		 * Scan for a key that produces this character.  Level by
+		 * level across the whole keymap, lowest level first, so `a'
+		 * is the plain `a' key and not the shifted level of some
+		 * other key; then the next layout.
+		 */
+		{
+			xkb_layout_index_t layout, n_layouts;
+			xkb_level_index_t level;
 
-			nlayouts = xkb_keymap_num_layouts_for_key(keymap, kc);
-			for (layout = 0; layout < nlayouts && found_kc == 0;
+			n_layouts = xkb_keymap_num_layouts(keymap);
+			for (layout = 0; layout < n_layouts && found_kc == 0;
 			     layout++) {
-				int nlevels, level;
+				for (level = 0; level < 8 && found_kc == 0;
+				     level++) {
+					for (kc = min_kc; kc <= max_kc
+					     && found_kc == 0; kc++) {
+						const xkb_keysym_t *syms;
+						int nsyms, s;
 
-				nlevels = xkb_keymap_num_levels_for_key(
-					keymap, kc, layout);
-				/* Only check level 0 (plain) and 1 (shift). */
-				if (nlevels > 2)
-					nlevels = 2;
-
-				for (level = 0; level < nlevels; level++) {
-					const xkb_keysym_t *syms;
-					int nsyms, s;
-
-					nsyms = xkb_keymap_key_get_syms_by_level(
-						keymap, kc, layout, level,
-						&syms);
-					for (s = 0; s < nsyms; s++) {
-						if (xkb_keysym_to_utf32(
-							syms[s]) == ch) {
+						if (layout >= xkb_keymap_num_layouts_for_key(keymap, kc)
+						    || level >= xkb_keymap_num_levels_for_key(keymap, kc, layout))
+							continue;
+						nsyms = xkb_keymap_key_get_syms_by_level(
+							keymap, kc, layout, level, &syms);
+						for (s = 0; s < nsyms; s++) {
+							if (xkb_keysym_to_utf32(syms[s]) != ch)
+								continue;
+							if (!seat_mask_for_level(keymap, kc,
+							        layout, level, lock_mask,
+							        &found_mask))
+								break;
 							found_kc = kc;
-							found_level = level;
-							goto emit;
+							found_layout = layout;
+							break;
 						}
 					}
 				}
 			}
 		}
-
-	emit:
 		if (found_kc == 0)
 			continue;
 
+		/* The key's own modifiers, and the layout it was found in:
+		   locked modifiers other than Caps Lock (Num Lock) stay as
+		   the keyboard has them. */
+		m = kb->modifiers;
+		m.depressed = found_mask;
+		m.latched = 0;
+		m.locked &= ~lock_mask;
+		m.group = found_layout;
+		wlr_seat_keyboard_notify_modifiers(seat, &m);
+		sent_any = TRUE;
+
 		/* XKB keycodes are evdev + 8. */
-		evdev_kc = found_kc - 8;
 		ts = (guint32)(g_get_monotonic_time() / 1000);
-
-		if (found_level == 1) {
-			/* Shift press (evdev KEY_LEFTSHIFT = 42) */
-			wlr_seat_keyboard_notify_key(seat, ts, 42,
-				WL_KEYBOARD_KEY_STATE_PRESSED);
-		}
-
-		wlr_seat_keyboard_notify_key(seat, ts, evdev_kc,
+		wlr_seat_keyboard_notify_key(seat, ts, found_kc - 8,
 			WL_KEYBOARD_KEY_STATE_PRESSED);
 		ts = (guint32)(g_get_monotonic_time() / 1000);
-		wlr_seat_keyboard_notify_key(seat, ts, evdev_kc,
+		wlr_seat_keyboard_notify_key(seat, ts, found_kc - 8,
 			WL_KEYBOARD_KEY_STATE_RELEASED);
-
-		if (found_level == 1) {
-			ts = (guint32)(g_get_monotonic_time() / 1000);
-			wlr_seat_keyboard_notify_key(seat, ts, 42,
-				WL_KEYBOARD_KEY_STATE_RELEASED);
-		}
 	}
+
+	/* The real keyboard's modifiers again, so nothing typed later
+	   inherits the last character's Shift. */
+	if (sent_any)
+		wlr_seat_keyboard_notify_modifiers(seat, &kb->modifiers);
 }
 
 /**
@@ -575,7 +662,31 @@ typedef struct {
 	gsize                   offset;
 	gint                    fd;
 	struct wl_event_source *source;
+	struct wl_event_source *timer;   /* the whole write's deadline */
 } GowlClipboardWrite;
+
+/* How long one paste may take to drain, all of it: see
+   gowl_clipboard_write_start().  A variable so a test can shorten it. */
+static guint clipboard_write_timeout_ms = GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS;
+
+/*
+ * gowl_seat_set_clipboard_write_timeout_ms:
+ * @ms: the new limit; 0 for %GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS
+ *
+ * For tests, which cannot wait half a minute for a writer to give up.
+ * Applies to writes started afterwards.
+ *
+ * Returns: the limit it replaces
+ */
+guint
+gowl_seat_set_clipboard_write_timeout_ms(guint ms)
+{
+	guint was = clipboard_write_timeout_ms;
+
+	clipboard_write_timeout_ms = ms != 0 ? ms
+	                             : GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS;
+	return was;
+}
 
 static void
 gowl_clipboard_write_free(GowlClipboardWrite *w)
@@ -584,6 +695,8 @@ gowl_clipboard_write_free(GowlClipboardWrite *w)
 	   to know the paste is complete, so this close IS the terminator. */
 	if (w->source != NULL)
 		wl_event_source_remove(w->source);
+	if (w->timer != NULL)
+		wl_event_source_remove(w->timer);
 	if (w->fd >= 0)
 		close(w->fd);
 	g_bytes_unref(w->data);
@@ -632,6 +745,28 @@ gowl_clipboard_write_cb(gint fd, guint32 mask, gpointer user_data)
 		   report -- a cancelled paste is not an error. */
 		break;
 	}
+	gowl_clipboard_write_free(w);
+	return 0;
+}
+
+/*
+ * gowl_clipboard_write_timeout:
+ *
+ * The reader kept its end of the pipe open and stopped reading.  Without
+ * this the write -- its fd watch, and a reference on the payload, which
+ * may be a whole screenshot -- stayed for as long as that reader lived,
+ * one more for every such paste.  Closing our end ends the paste for
+ * the reader too: it sees EOF after what it did take.
+ */
+static gint
+gowl_clipboard_write_timeout(gpointer user_data)
+{
+	GowlClipboardWrite *w = user_data;
+
+	g_message("gowl-seat: clipboard reader took %" G_GSIZE_FORMAT " of "
+	          "%" G_GSIZE_FORMAT " bytes in %u ms and stopped; paste "
+	          "abandoned", w->offset, g_bytes_get_size(w->data),
+	          clipboard_write_timeout_ms);
 	gowl_clipboard_write_free(w);
 	return 0;
 }
@@ -688,6 +823,15 @@ gowl_clipboard_write_start(
 			w->source = wl_event_loop_add_fd(loop, fd,
 			                                 WL_EVENT_WRITABLE,
 			                                 gowl_clipboard_write_cb, w);
+			/* ...within an overall limit, on the same loop (never
+			   GLib's default context): a reader that never reads
+			   must not keep this alive for good. */
+			w->timer = wl_event_loop_add_timer(loop,
+			                                   gowl_clipboard_write_timeout,
+			                                   w);
+			if (w->timer != NULL)
+				wl_event_source_timer_update(w->timer,
+					(int)clipboard_write_timeout_ms);
 			if (w->source != NULL)
 				return;
 		}
@@ -849,6 +993,19 @@ gowl_primary_text_source_impl = {
  * Helper: read text from a data source by requesting "text/plain;charset=utf-8"
  * (falling back to "text/plain") through a pipe.  The send callback writes
  * directly to the fd for compositor-owned sources.
+ *
+ * Bounded the way the asynchronous read is: at most
+ * GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES, within
+ * GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS of the start.  More, or later,
+ * fails the read (NULL) -- a cut-off text is not what was copied.
+ *
+ * The deadline is fixed when the read starts.  It used to move on
+ * after every chunk, and the buffer had no ceiling, so a source that
+ * kept writing (a data-control tool fed from a stream, a buggy or
+ * hostile client) held the caller as long as it liked and grew its
+ * memory without end.  The caller is Emacs's main thread on every
+ * yank, or -- through gowl_seat_get_clipboard() -- possibly the
+ * compositor's.
  */
 static gchar *
 read_text_from_source_pipe(int read_fd)
@@ -857,42 +1014,58 @@ read_text_from_source_pipe(int read_fd)
 	gchar tmp[4096];
 	ssize_t n;
 	gint64 deadline;
+	gboolean failed;
+	gint ready;
 
 	/*
 	 * A deadline, so no read can wait forever.  The writer is a client
 	 * (which may be stuck), or gowl's own image source, which writes
 	 * from the compositor's event loop -- and a caller that blocks the
-	 * thread that loop runs on would otherwise wait on itself.  Three
-	 * seconds of silence ends the read with whatever arrived.
+	 * thread that loop runs on would otherwise wait on itself.
 	 */
-	deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+	deadline = g_get_monotonic_time()
+	           + (gint64)GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS * 1000;
 	buf = g_string_new(NULL);
+	failed = FALSE;
 	for (;;) {
 		GPollFD pfd;
 		gint64 left = (deadline - g_get_monotonic_time()) / 1000;
 
-		if (left <= 0)
+		if (left <= 0) {
+			g_message("gowl-seat: clipboard source was still "
+			          "writing after %d ms; read abandoned",
+			          GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS);
+			failed = TRUE;
 			break;
+		}
 		pfd.fd = read_fd;
 		pfd.events = G_IO_IN | G_IO_HUP | G_IO_ERR;
 		pfd.revents = 0;
-		if (g_poll(&pfd, 1, (gint)left) <= 0) {
+		ready = g_poll(&pfd, 1, (gint)left);
+		if (ready < 0) {
 			if (errno == EINTR)
 				continue;
-			break;          /* timed out, or poll failed */
+			break;          /* poll failed: what arrived is all */
 		}
+		if (ready == 0)
+			continue;       /* timed out: the check above ends it */
 		n = read(read_fd, tmp, sizeof(tmp));
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
 			break;
+		if (buf->len + (gsize)n > GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES) {
+			g_message("gowl-seat: clipboard source offered more "
+			          "than %" G_GSIZE_FORMAT " bytes; read "
+			          "abandoned", GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES);
+			failed = TRUE;
+			break;
+		}
 		g_string_append_len(buf, tmp, n);
-		/* a slow writer that keeps writing keeps the read alive */
-		deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
 	}
 	close(read_fd);
 
-	if (buf->len == 0) {
+	if (failed || buf->len == 0) {
 		g_string_free(buf, TRUE);
 		return NULL;
 	}
@@ -1388,6 +1561,12 @@ gowl_seat_set_primary_selection(
 
 	wlr_seat_set_primary_selection(seat, &ts->base,
 	                               wl_display_next_serial(seat->display));
+
+	/* Said aloud, as the clipboard's twin does
+	   (gowl_seat_set_text_selection()) and as a client's set is
+	   (on_request_set_psel): a primary listener otherwise never hears
+	   of a primary the compositor set itself. */
+	g_signal_emit(self, seat_signals[SIGNAL_PRIMARY_SELECTION_CHANGED], 0);
 }
 
 /* ------------------------------------------------------------------

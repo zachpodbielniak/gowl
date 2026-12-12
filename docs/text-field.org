@@ -15,7 +15,7 @@ An application with a text field describes it to the compositor over text-input-
 
 Together they are "edit this field somewhere else": read it, change the text, and replace exactly what was read (=cursor= bytes before, the rest after).  cmacs builds =cmacs-gowl-edit-field= on them.  No keys are typed and the clipboard is not touched, so any character arrives whatever the keymap, and the application sees a single edit it can undo as one.
 
-Both run on the compositor thread and call back there.  Neither blocks.
+Both run on the compositor thread and call back there.  Neither blocks.  Both refuse (=GOWL_TEXT_COMMIT_UNAVAILABLE=) while the session is locked: nothing reads or writes a field behind the lock screen.
 
 ** The API
 :PROPERTIES:

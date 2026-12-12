@@ -603,17 +603,18 @@ sync_registries(GowlModuleHotkey *self)
 static void on_config_reloaded (GowlConfig *config, gpointer data);
 
 /* The config the compositor uses now; a reload may replace the object,
- * and the ref on the one loaded rules out a reused address. */
-static void
+ * and the ref on the one loaded rules out a reused address.  TRUE when
+ * it loaded (a new config object). */
+static gboolean
 sync_config(GowlModuleHotkey *self)
 {
 	GowlConfig *current;
 
 	if (self->compositor == NULL)
-		return;
+		return FALSE;
 	current = gowl_compositor_get_config(self->compositor);
 	if (current == self->config)
-		return;
+		return FALSE;
 	if (self->config != NULL) {
 		if (self->reloaded_handler != 0)
 			g_signal_handler_disconnect(self->config, self->reloaded_handler);
@@ -626,6 +627,7 @@ sync_config(GowlModuleHotkey *self)
 			G_CALLBACK(on_config_reloaded), self);
 	}
 	hk_reload(self);
+	return TRUE;
 }
 
 static void
@@ -1053,10 +1055,20 @@ hk_handle_axis(
 		return FALSE;
 	sync_registries(self);
 	if (discrete != 0) {
-		/* v120 or whole clicks, whichever the source gave */
-		notches = (ABS(discrete) >= 120) ? discrete / 120 : discrete;
+		/* wlroots 0.20 gives v120 -- 120 per notch -- and a hi-res wheel
+		 * sends parts of one (15, 30, 60).  Parts add up to a notch, as
+		 * in the remap core; a reversal starts the count again.  Taking
+		 * a part as a whole click fired a WheelUp hotkey 20 times for a
+		 * quarter notch */
+		gint *acc = &self->wheel_v120[axis];
+
+		if ((*acc > 0 && discrete < 0) || (*acc < 0 && discrete > 0))
+			*acc = 0;
+		*acc += discrete;
+		notches = *acc / 120;
+		*acc -= notches * 120;
 		if (notches == 0)
-			notches = discrete > 0 ? 1 : -1;
+			return FALSE;
 	} else {
 		self->wheel_accum[axis] += delta;
 		notches = (gint)(self->wheel_accum[axis] / 15.0);
@@ -1319,6 +1331,10 @@ on_lock_changed(
 		hk_out_clear(out);
 		if (self->input.active)
 			hk_input_stop(self, "lock");
+		/* Typing in flight stops here, and what it held comes up: the
+		 * lock screen's password field is not a place to type into.
+		 * Sends started while locked are refused (do_action, hk_send) */
+		hk_plays_drop(self, "the session locked");
 	}
 	run_hooks(self, locked ? "lock" : "unlock", NULL, NULL);
 }
@@ -2599,8 +2615,16 @@ hk_activate(GowlModule *mod)
 	/* Enabled after startup (cmacs's gowl-enable-module): the compositor
 	 * is already known.  At first start the startup handler does this. */
 	if (self->compositor != NULL) {
-		sync_config(self);
+		/* Deactivating stopped the timers, took the hotstrings out of
+		 * gabbrev, unloaded the scripts, withdrew the modes and freed
+		 * the D-Bus service; the config object is unchanged, so
+		 * sync_config alone would load nothing and all of that would
+		 * stay gone */
+		if (!sync_config(self))
+			hk_reload(self);
 		methods_install(self);
+		if (self->dbus && self->dbus_service == NULL)
+			self->dbus_service = hk_dbus_new(self);
 	}
 	return TRUE;
 }
@@ -2631,6 +2655,11 @@ hk_deactivate(GowlModule *mod)
 	}
 	hk_scripts_unload(self);
 	hk_runner_finish(self);
+	/* A key whose press was taken (the suspend key, a hook's key) and
+	 * whose release comes while the module is off would leave its entry
+	 * here, to eat that key's release some time after re-enabling */
+	g_hash_table_remove_all(self->swallowed);
+	self->wheel_v120[0] = self->wheel_v120[1] = 0;
 	self->active = FALSE;
 	if (self->compositor != NULL)
 		gowl_compositor_declare_key_modes(self->compositor, "hotkey",
@@ -2673,6 +2702,8 @@ hk_display_destroyed(
 	(void)data;
 	self = wl_container_of(listener, self, display_destroy);
 	hk_overlay_detach(self);
+	/* No seat to release anything into any more */
+	hk_sent_forget(self);
 	hk_cancel_all(self);
 	g_ptr_array_set_size(self->timers, 0);
 	if (self->deadline_timer != NULL) {
@@ -2842,8 +2873,11 @@ gowl_module_hotkey_finalize(GObject *object)
 	g_hash_table_unref(self->c_faulted);
 	g_hash_table_unref(self->scripts);
 	g_free(self->cache_dir);
-	g_queue_free(self->posted);
-	g_mutex_clear(&self->post_lock);
+	/* A C build still compiling holds the box, not the module: closed
+	 * above (hk_post_close), it frees what it brings back */
+	hk_post_box_unref(self->post);
+	g_clear_pointer(&self->sent_keys, g_hash_table_unref);
+	g_clear_pointer(&self->sent_buttons, g_hash_table_unref);
 	g_hash_table_unref(self->watch_dirs);
 	if (self->input.text != NULL)
 		g_string_free(self->input.text, TRUE);
@@ -2921,9 +2955,9 @@ gowl_module_hotkey_init(GowlModuleHotkey *self)
 	                  ? g_build_filename(cache, "gowl", "hotkey", NULL)
 	                  : g_build_filename(g_get_home_dir(), ".cache", "gowl",
 	                                     "hotkey", NULL);
-	g_mutex_init(&self->post_lock);
-	self->post_fd = -1;
-	self->posted = g_queue_new();
+	self->post = hk_post_box_new();
+	self->sent_keys = g_hash_table_new(g_direct_hash, g_direct_equal);
+	self->sent_buttons = g_hash_table_new(g_direct_hash, g_direct_equal);
 	self->watch_fd = -1;
 	self->watch_dirs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                         NULL);

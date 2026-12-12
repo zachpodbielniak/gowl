@@ -2211,6 +2211,125 @@ test_dbus(
 	g_assert_false(name_owned(conn));
 }
 
+/* ── Held buttons, re-enabling, a trigger that reloads ─────────────── */
+
+static guint
+seat_buttons(Rig *r)
+{
+	return r->compositor->wlr_seat->pointer_state.button_count;
+}
+
+static gboolean
+no_button_held(
+	Rig      *r,
+	gpointer  data
+){
+	(void)data;
+	return seat_buttons(r) == 0 && nothing_running(r, NULL);
+}
+
+/*
+ * A drag is a button-down step, waits, and a button-up step.  Stopping
+ * the run between them, or the session locking between them, used to
+ * lose the up: the button stayed held in the seat (and the window under
+ * it kept the implicit grab).  A run lets go of what it holds when it
+ * ends, and a button-up still goes out while locked.
+ */
+static void
+test_drag_released(
+	Rig           *r,
+	gconstpointer  data
+){
+	(void)data;
+	RIG_UP(r);
+	write_macro(r, "drag", NULL,
+	            "\tgowl_macro_button_state(ctx, BTN_LEFT, TRUE);\n"
+	            "\tgowl_macro_wait(ctx, 5000);\n"
+	            "\tgowl_macro_button_state(ctx, BTN_LEFT, FALSE);\n"
+	            "\treturn TRUE;");
+	write_macro(r, "short-drag", NULL,
+	            "\tgowl_macro_button_state(ctx, BTN_LEFT, TRUE);\n"
+	            "\tgowl_macro_wait(ctx, 150);\n"
+	            "\tgowl_macro_button_state(ctx, BTN_LEFT, FALSE);\n"
+	            "\treturn TRUE;");
+	assert_ok(r, "macro-compile drag");
+	assert_ok(r, "macro-compile short-drag");
+
+	/* stopped mid-drag */
+	assert_ok(r, "macro-run drag");
+	pump(r, 50);
+	g_assert_cmpuint(seat_buttons(r), ==, 1);
+	assert_ok(r, "macro-stop drag");
+	g_assert_cmpuint(seat_buttons(r), ==, 0);
+
+	/* locked mid-drag: the up is not a new press, so it still goes */
+	assert_ok(r, "macro-run short-drag");
+	pump(r, 50);
+	g_assert_cmpuint(seat_buttons(r), ==, 1);
+	gowl_compositor_set_locked(r->compositor, TRUE);
+	pump_until(r, 3000, no_button_held, NULL);
+	g_assert_cmpuint(seat_buttons(r), ==, 0);
+	/* ...but nothing new is pressed while locked */
+	assert_ok(r, "macro-run short-drag");
+	pump(r, 50);
+	g_assert_cmpuint(seat_buttons(r), ==, 0);
+	pump_until(r, 3000, nothing_running, NULL);
+	gowl_compositor_set_locked(r->compositor, FALSE);
+}
+
+/* Switched off and on again, the triggers are back. */
+static void
+test_triggers_after_reenable(
+	Rig           *r,
+	gconstpointer  data
+){
+	(void)data;
+	RIG_UP(r);
+	write_macro(r, "tick", NULL,
+	            "\tgowl_macro_action(ctx, GOWL_ACTION_CUSTOM, \"tick\");\n"
+	            "\treturn TRUE;");
+	assert_ok(r, "macro-compile tick");
+	configure(r, "triggers", "every 100: tick", NULL);
+	pump_until(r, 5000, three_ticks, NULL);
+	g_assert_cmpuint(n_actions_named("tick"), >=, 3);
+	gowl_module_deactivate(r->macro);
+	gowl_module_activate(r->macro);
+	g_mutex_lock(&actions_lock);
+	g_ptr_array_set_size(actions, 0);
+	g_mutex_unlock(&actions_lock);
+	pump_until(r, 5000, three_ticks, NULL);
+	g_assert_cmpuint(n_actions_named("tick"), >=, 3);
+}
+
+/*
+ * A timer trigger whose macro reloads the macros: the reload frees the
+ * trigger that is running it.  The timer is re-armed before the run and
+ * nothing of the trigger is touched after it (it used to re-arm a freed
+ * timer); the new trigger keeps ticking.
+ */
+static void
+test_trigger_reloads_itself(
+	Rig           *r,
+	gconstpointer  data
+){
+	(void)data;
+	RIG_UP(r);
+	write_macro(r, "reloader",
+	            "static void\n"
+	            "reload(GowlCompositor *c, gpointer d)\n"
+	            "{\n"
+	            "\t(void)d;\n"
+	            "\tg_free(gowl_compositor_run_command(c, \"macro-reload\"));\n"
+	            "}\n",
+	            "\tgowl_macro_call_on_compositor(ctx, reload, NULL);\n"
+	            "\tgowl_macro_action(ctx, GOWL_ACTION_CUSTOM, \"tick\");\n"
+	            "\treturn TRUE;");
+	assert_ok(r, "macro-compile reloader");
+	configure(r, "triggers", "every 100: reloader", NULL);
+	pump_until(r, 5000, three_ticks, NULL);
+	g_assert_cmpuint(n_actions_named("tick"), >=, 3);
+}
+
 int
 main(
 	int    argc,
@@ -2269,6 +2388,9 @@ main(
 	ADD("clipboard-history-own-sets", RIG_CLIP,
 	    test_clipboard_history_own_sets);
 	ADD("dbus", RIG_DBUS, test_dbus);
+	ADD("drag-released", RIG_PLAIN, test_drag_released);
+	ADD("triggers-after-reenable", RIG_PLAIN, test_triggers_after_reenable);
+	ADD("trigger-reloads-itself", RIG_PLAIN, test_trigger_reloads_itself);
 #undef ADD
 
 	rc = g_test_run();

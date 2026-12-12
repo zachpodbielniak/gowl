@@ -263,6 +263,26 @@ on_dpms_timer(void *data)
 }
 
 /*
+ * A timeout in seconds as the milliseconds a wl_event_source timer
+ * takes, 0 (disarmed) for none.  The timer takes an int, so anything
+ * past G_MAXINT ms (about 24.8 days) is that: `seconds * 1000' in int
+ * arithmetic overflowed there, and `dpms-timeout: 2592000' -- 30 days,
+ * a natural "practically never" -- came out negative and disarmed the
+ * timer, while 4294968 wrapped to 704 ms and blanked the screens 0.7 s
+ * after every input.
+ */
+static int
+timeout_ms(gint secs)
+{
+	gint64 ms;
+
+	if (secs <= 0)
+		return 0;
+	ms = (gint64)secs * 1000;
+	return ms > G_MAXINT ? G_MAXINT : (int)ms;
+}
+
+/*
  * (Re)start whichever timers have a timeout, from now.  Called on
  * every input event, so it must stay cheap: two timer updates.
  */
@@ -271,12 +291,10 @@ rearm_timers(GowlIdleManager *self)
 {
 	if (self->idle_timer != NULL)
 		wl_event_source_timer_update(self->idle_timer,
-			(!self->inhibited && self->timeout_secs > 0)
-			? self->timeout_secs * 1000 : 0);
+			!self->inhibited ? timeout_ms(self->timeout_secs) : 0);
 	if (self->dpms_timer != NULL)
 		wl_event_source_timer_update(self->dpms_timer,
-			(!self->inhibited && self->dpms_timeout_secs > 0)
-			? self->dpms_timeout_secs * 1000 : 0);
+			!self->inhibited ? timeout_ms(self->dpms_timeout_secs) : 0);
 }
 
 void
@@ -340,6 +358,11 @@ inhibitor_counts(GowlCompositor *comp, struct wlr_idle_inhibitor_v1 *inh)
 
 		if (c->scene != tree)
 			continue;
+		/* A staged window is also isembedded, but it is shown on no
+		 * screen at all (gowl-stage.c): an agent's video must not
+		 * keep the person's session from blanking and locking. */
+		if (c->isstaged)
+			return FALSE;
 		if (c->isembedded)
 			return TRUE;
 		return c->mon != NULL && c->mon->wlr_output != NULL

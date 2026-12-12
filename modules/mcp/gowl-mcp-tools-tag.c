@@ -184,6 +184,19 @@ tool_view_tag(
 			"Tags bitmask must be non-zero");
 		return r;
 	}
+	/* Only tags that exist (the configured tag-count): a view of, or
+	 * a window on, a tag past it is drawn by no bar and reached by no
+	 * keybind. */
+	tags &= gowl_compositor_get_tag_mask(module->compositor);
+	if (tags == 0) {
+		McpToolResult *r;
+
+		r = mcp_tool_result_new(TRUE);
+		mcp_tool_result_add_text(r,
+			"No such tag: the bitmask names none of the configured "
+			"tags (tag-count)");
+		return r;
+	}
 
 	gowl_monitor_set_tags(mon, tags);
 	gowl_compositor_arrange(module->compositor, mon);
@@ -248,12 +261,15 @@ tool_toggle_tag_view(
 	}
 
 	tag_index = (gint)json_object_get_int_member(arguments, "tag");
-	if (tag_index < 0 || tag_index > 31) {
+	/* 0-based, and only tags that exist (the configured tag-count). */
+	if (tag_index < 0 || tag_index > 31
+	    || ((1u << tag_index)
+	        & gowl_compositor_get_tag_mask(module->compositor)) == 0) {
 		McpToolResult *r;
 
 		r = mcp_tool_result_new(TRUE);
 		mcp_tool_result_add_text(r,
-			"Tag index must be 0-31");
+			"Tag index must be 0 to tag-count - 1");
 		return r;
 	}
 
@@ -346,6 +362,19 @@ tool_set_client_tags(
 		r = mcp_tool_result_new(TRUE);
 		mcp_tool_result_add_text(r,
 			"Tags bitmask must be non-zero");
+		return r;
+	}
+	/* Only tags that exist (the configured tag-count): a view of, or
+	 * a window on, a tag past it is drawn by no bar and reached by no
+	 * keybind. */
+	tags &= gowl_compositor_get_tag_mask(module->compositor);
+	if (tags == 0) {
+		McpToolResult *r;
+
+		r = mcp_tool_result_new(TRUE);
+		mcp_tool_result_add_text(r,
+			"No such tag: the bitmask names none of the configured "
+			"tags (tag-count)");
 		return r;
 	}
 

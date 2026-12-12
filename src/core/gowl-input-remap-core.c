@@ -570,14 +570,17 @@ apply_press(
 	}
 	case GOWL_INPUT_REMAP_TARGET_COMMAND: {
 		g_autofree gchar *reply = NULL;
+		g_autofree gchar *arg = NULL;
 
 		if (locked)
 			return;
-		reply = gowl_compositor_run_command(self,
-			gowl_input_remap_target_get_arg(h->target));
+		/* A copy: the command may change the rules (inputremap-disable,
+		 * -remove, -clear), which releases this device's held entries --
+		 * @h and its target with them -- before it returns */
+		arg = g_strdup(gowl_input_remap_target_get_arg(h->target));
+		reply = gowl_compositor_run_command(self, arg);
 		if (reply != NULL && g_str_has_prefix(reply, "ERROR"))
-			g_message("input-remap: command '%s': %s",
-			          gowl_input_remap_target_get_arg(h->target), reply);
+			g_message("input-remap: command '%s': %s", arg, reply);
 		return;
 	}
 	case GOWL_INPUT_REMAP_TARGET_CALLBACK:
@@ -594,10 +597,13 @@ apply_press(
 		g_autofree gchar *input = NULL;
 		g_autofree gchar *line = NULL;
 		g_autofree gchar *reply = NULL;
+		g_autofree gchar *name = NULL;
 		const gchar *margs;
 
 		if (locked)
 			return;
+		/* The macro may change the rules and free @h (see COMMAND) */
+		name = g_strdup(gowl_input_remap_target_get_arg(h->target));
 		input = gowl_input_remap_code_to_name(ev->code);
 		detail = g_strdup_printf("%s %s",
 		                         gowl_input_remap_rule_get_name(h->rule), input);
@@ -609,11 +615,9 @@ apply_press(
 		reply = gowl_compositor_run_command(self, line);
 		if (reply == NULL)
 			g_message("input-remap: macro target '%s' but the macro module "
-			          "is not loaded",
-			          gowl_input_remap_target_get_arg(h->target));
+			          "is not loaded", name);
 		else if (g_str_has_prefix(reply, "ERROR"))
-			g_message("input-remap: macro '%s': %s",
-			          gowl_input_remap_target_get_arg(h->target), reply);
+			g_message("input-remap: macro '%s': %s", name, reply);
 		return;
 	}
 	default:
@@ -717,6 +721,7 @@ handle_edge(
 	GowlCompositor *self;
 	GowlRemapHeld *h;
 	gpointer key;
+	gboolean consumed;
 
 	self = rd->compositor;
 	key = GUINT_TO_POINTER(ev->code);
@@ -725,7 +730,6 @@ handle_edge(
 		gowl_idle_manager_note_activity(self->idle_mgr);
 
 	if (!ev->pressed) {
-		gboolean consumed;
 
 		/* The release mirrors its press.  A release with no press on
 		 * record belongs to a press from before the claim: a pointer
@@ -736,8 +740,13 @@ handle_edge(
 			return ev->kind == GOWL_INPUT_REMAP_EVENT_KEY;
 		consumed = !(h->kind == GOWL_INPUT_REMAP_TARGET_PASS
 		             && ev->kind != GOWL_INPUT_REMAP_EVENT_KEY);
+		/* Out of the table first: a callback target on the release may
+		 * change the rules, and re-evaluating the claim releases every
+		 * entry still in the table (this one a second time) and may
+		 * free @rd.  Owned here, it is released once and freed after */
+		g_hash_table_steal(rd->held, key);
 		apply_release(rd, h, ev);
-		g_hash_table_remove(rd->held, key);
+		held_free(h);
 		return consumed;
 	}
 
@@ -784,9 +793,15 @@ handle_edge(
 
 	h = decide(rd, ev);
 	g_hash_table_insert(rd->held, key, h);
+	/* Decided before the press runs: a command, action, macro or
+	 * callback target runs synchronously and may change the rules, and
+	 * re-evaluating the claim releases (frees) every held entry, @h
+	 * included -- a game controller's whole record too.  Nothing of @h
+	 * or @rd is read after apply_press(). */
+	consumed = !(h->kind == GOWL_INPUT_REMAP_TARGET_PASS
+	             && ev->kind != GOWL_INPUT_REMAP_EVENT_KEY);
 	apply_press(rd, h, ev);
-	return !(h->kind == GOWL_INPUT_REMAP_TARGET_PASS
-	         && ev->kind != GOWL_INPUT_REMAP_EVENT_KEY);
+	return consumed;
 }
 
 /* A key on a claimed keyboard, heard on the device's own signal. */
@@ -1131,6 +1146,11 @@ gowl_input_remap_core_axis(
 		*acc += *acc > 0 ? -GOWL_REMAP_NOTCH : GOWL_REMAP_NOTCH;
 		ev.pressed = TRUE;
 		handle_edge(rd, &ev, FALSE);
+		/* The notch's target may have let the device go (a command
+		 * that disables the rules): the rest is no longer ours.  A
+		 * pointer's record outlives its claim, so this read is safe */
+		if (!rd->info->claimed)
+			break;
 		ev.pressed = FALSE;
 		handle_edge(rd, &ev, FALSE);
 	}

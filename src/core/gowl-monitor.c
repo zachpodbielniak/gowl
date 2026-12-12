@@ -62,6 +62,7 @@ gowl_monitor_finalize(GObject *object)
 
 	g_free(self->layout_symbol);
 	g_free(self->layout_name);
+	g_free(self->gone_name);
 
 	G_OBJECT_CLASS(gowl_monitor_parent_class)->finalize(object);
 }
@@ -284,6 +285,16 @@ gowl_monitor_set_tags(
 
 	g_return_if_fail(GOWL_IS_MONITOR(self));
 
+	/* Only tags that exist (the configured tag-count): this is where
+	 * the IPC socket, MCP and Lisp all land, and a view of a tag past
+	 * the count is an empty screen no bar draws and no keybind leaves.
+	 * A mask with no such tag in it changes nothing. */
+	if (self->compositor != NULL && tags != 0) {
+		tags &= gowl_compositor_get_tag_mask(self->compositor);
+		if (tags == 0)
+			return;
+	}
+
 	old_tags = self->tagset[self->seltags];
 	self->tagset[self->seltags] = tags;
 
@@ -309,6 +320,10 @@ gowl_monitor_toggle_tag(
 	guint32 new_tags;
 
 	g_return_if_fail(GOWL_IS_MONITOR(self));
+
+	/* Only tags that exist, as in gowl_monitor_set_tags(). */
+	if (self->compositor != NULL)
+		tag &= gowl_compositor_get_tag_mask(self->compositor);
 
 	old_tags = self->tagset[self->seltags];
 	new_tags = old_tags ^ tag;
@@ -460,7 +475,9 @@ gowl_monitor_get_layout_symbol(GowlMonitor *self)
  * @self: a #GowlMonitor
  *
  * Returns the output name from the underlying wlr_output
- * (e.g. "eDP-1", "HDMI-A-1").
+ * (e.g. "eDP-1", "HDMI-A-1").  Once the output has been unplugged
+ * (a monitor-removed handler still holding the object), the name it
+ * had: every other accessor answers "nothing" for a gone monitor.
  *
  * Returns: (transfer none) (nullable): the output name string
  */
@@ -469,8 +486,11 @@ gowl_monitor_get_name(GowlMonitor *self)
 {
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), NULL);
 
+	/* After an unplug the output is gone but a late monitor-removed
+	 * handler may still hold this object: it gets the name the output
+	 * had (see `gone_name'), never a read of freed wlroots memory. */
 	if (self->wlr_output == NULL)
-		return NULL;
+		return self->gone_name;
 
 	return self->wlr_output->name;
 }
@@ -578,7 +598,9 @@ gowl_monitor_get_modes(GowlMonitor *self)
 	struct wlr_output_mode *mode;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), NULL);
-	g_return_val_if_fail(self->wlr_output != NULL, NULL);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return NULL;
 
 	wl_list_for_each(mode, &self->wlr_output->modes, link) {
 		result = g_list_prepend(result,
@@ -603,7 +625,9 @@ gowl_monitor_get_current_mode(GowlMonitor *self)
 	struct wlr_output_mode *mode;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), NULL);
-	g_return_val_if_fail(self->wlr_output != NULL, NULL);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return NULL;
 
 	mode = self->wlr_output->current_mode;
 	if (mode == NULL)
@@ -638,7 +662,9 @@ gowl_monitor_set_mode(
 	gboolean ok;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 
 	/* Find an advertised mode that matches the request.
 	 * When refresh_mhz is 0, match any refresh rate. */
@@ -724,7 +750,9 @@ gowl_monitor_set_position(
 	gint         y
 ){
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 	g_return_val_if_fail(self->compositor != NULL, FALSE);
 
 	/* Out of the layout (switched off, lid closed): remember it for
@@ -770,7 +798,9 @@ gboolean
 gowl_monitor_get_enabled(GowlMonitor *self)
 {
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 
 	return self->wlr_output->enabled;
 }
@@ -791,7 +821,9 @@ gowl_monitor_set_enabled(
 	gboolean ok;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 
 	wlr_output_state_init(&state);
 	wlr_output_state_set_enabled(&state, enabled);
@@ -812,6 +844,15 @@ gowl_monitor_set_enabled(
 	ok = wlr_output_commit_state(self->wlr_output, &state);
 	wlr_output_state_finish(&state);
 
+	/* Enabled by the lid policy or output management: whatever powered
+	 * it off before (DPMS, `output-power off') is over.  A stale flag
+	 * left the dpms timer skipping the output and the output-power
+	 * toggle reading "some are off", so its first press did nothing. */
+	if (ok && enabled) {
+		self->powered_off = FALSE;
+		self->power_mode = NULL;
+		self->power_width = self->power_height = self->power_refresh = 0;
+	}
 	return ok;
 }
 
@@ -825,7 +866,9 @@ gdouble
 gowl_monitor_get_scale(GowlMonitor *self)
 {
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), 1.0);
-	g_return_val_if_fail(self->wlr_output != NULL, 1.0);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return 1.0;
 
 	return (gdouble)self->wlr_output->scale;
 }
@@ -1041,7 +1084,9 @@ gowl_monitor_set_hdr(
 	gboolean ok;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 
 	enable = enable ? TRUE : FALSE;
 	{
@@ -1355,7 +1400,9 @@ gowl_monitor_set_scale(
 	gboolean ok;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 
 	wlr_output_state_init(&state);
 	wlr_output_state_set_scale(&state, (float)scale);
@@ -1393,7 +1440,9 @@ gint
 gowl_monitor_get_transform(GowlMonitor *self)
 {
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), 0);
-	g_return_val_if_fail(self->wlr_output != NULL, 0);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return 0;
 
 	return (gint)self->wlr_output->transform;
 }
@@ -1414,7 +1463,9 @@ gowl_monitor_set_transform(
 	gboolean ok;
 
 	g_return_val_if_fail(GOWL_IS_MONITOR(self), FALSE);
-	g_return_val_if_fail(self->wlr_output != NULL, FALSE);
+	/* NULL once the output is unplugged: a gone monitor, not a bug. */
+	if (self->wlr_output == NULL)
+		return FALSE;
 	g_return_val_if_fail(transform >= 0 && transform <= 7, FALSE);
 
 	wlr_output_state_init(&state);

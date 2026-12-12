@@ -48,9 +48,11 @@
  *     they are handled HERE and kept apart: one from the input
  *     method's own client is forwarded straight to the focused
  *     surface -- it has already been through the keybinds once, as a
- *     real key -- and any other (wtype, a KVM) goes through
- *     gowl_compositor_inject_key(), the synthetic path, which the
- *     recorder does not tap.
+ *     real key -- and any other (wtype, an on-screen keyboard, a KVM)
+ *     goes through gowl_compositor_handle_virtual_key(): the whole key
+ *     decision as synthetic input, which the recorder does not tap,
+ *     read in that keyboard's own keymap and modifier state and
+ *     forwarded with them.
  *     Kept apart from the GROUP, that is.  For the seat's wl_keyboard
  *     capability a virtual keyboard is a keyboard like any other
  *     (gowl_compositor_seat_has_keyboard()): on a machine with no
@@ -72,6 +74,7 @@
 #include <wlr/types/wlr_text_input_v3.h>
 #include <wlr/types/wlr_input_method_v2.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
+#include <wlr/types/wlr_session_lock_v1.h>
 
 typedef struct _GowlTextInputRelay GowlTextInputRelay;
 
@@ -168,7 +171,18 @@ struct _GowlTextInputRelay {
 	struct wl_listener im_grab_keyboard;
 	struct wl_listener im_destroy;
 	struct wl_listener grab_destroy;
+
+	/* Presses that went to the focused client rather than to an
+	   input method's grab, by keyboard and keycode
+	   (GowlSentPress): their releases go to the client too, grab or
+	   no grab.  See gowl_text_input_grab_key(). */
+	GArray *sent_presses;
 };
+
+typedef struct {
+	struct wlr_keyboard *kb;     /* compared, never dereferenced */
+	guint32              keycode;
+} GowlSentPress;
 
 static void relay_send_state(GowlTextInputRelay *relay, GowlTextInput *ti);
 static void popup_place(GowlInputPopup *p);
@@ -432,6 +446,14 @@ on_im_commit(struct wl_listener *listener, void *data)
 	if (ti == NULL)
 		return;
 	input = ti->input;
+	/* While locked, only the lock screen takes text.  The lock clears
+	 * the keyboard focus, so a text input elsewhere should not be
+	 * entered -- but an IME's commit must never reach a window behind
+	 * the lock even if one still is. */
+	if (relay->compositor->locked
+	    && wlr_session_lock_surface_v1_try_from_wlr_surface(
+		    input->focused_surface) == NULL)
+		return;
 
 	if (im->current.preedit.text != NULL)
 		wlr_text_input_v3_send_preedit_string(input,
@@ -561,6 +583,69 @@ on_new_input_method(struct wl_listener *listener, void *data)
  * Returns: %TRUE if the input method holds a keyboard grab and took
  *   the key, in which case it must not be forwarded to the client
  */
+/*
+ * The sent-press set: which presses went to the client.  At most one
+ * entry per keyboard and keycode, so it is bounded by the keys a person
+ * can hold.
+ */
+static gint
+sent_press_find(
+	GowlTextInputRelay  *relay,
+	struct wlr_keyboard *kb,
+	guint32              keycode
+){
+	guint i;
+
+	for (i = 0; i < relay->sent_presses->len; i++) {
+		GowlSentPress *sp;
+
+		sp = &g_array_index(relay->sent_presses, GowlSentPress, i);
+		if (sp->kb == kb && sp->keycode == keycode)
+			return (gint)i;
+	}
+	return -1;
+}
+
+/* A keyboard that is going away takes its entries with it, so a new
+   one at the same address is not mistaken for it. */
+static void
+sent_press_forget_keyboard(
+	GowlTextInputRelay  *relay,
+	struct wlr_keyboard *kb
+){
+	guint i;
+
+	for (i = relay->sent_presses->len; i > 0; i--) {
+		GowlSentPress *sp;
+
+		sp = &g_array_index(relay->sent_presses, GowlSentPress, i - 1);
+		if (sp->kb == kb)
+			g_array_remove_index_fast(relay->sent_presses, i - 1);
+	}
+}
+
+/**
+ * gowl_text_input_forget_presses:
+ * @self: the compositor
+ *
+ * Forgets every press recorded as sent to a client.  Called where the
+ * releases stop reaching gowl_text_input_grab_key(): the session
+ * locking (either lock path) and an InputCapture activation.  A key
+ * held across one of those has its release taken there, so its entry
+ * would otherwise outlive it.
+ */
+void
+gowl_text_input_forget_presses(GowlCompositor *self)
+{
+	GowlTextInputRelay *relay;
+
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	relay = (GowlTextInputRelay *)self->text_input_relay;
+	if (relay == NULL)
+		return;
+	g_array_set_size(relay->sent_presses, 0);
+}
+
 gboolean
 gowl_text_input_grab_key(
 	GowlCompositor      *self,
@@ -571,21 +656,73 @@ gowl_text_input_grab_key(
 ){
 	GowlTextInputRelay *relay = (GowlTextInputRelay *)self->text_input_relay;
 	struct wlr_input_method_keyboard_grab_v2 *grab;
+	gint sent;
 
-	if (relay == NULL || relay->input_method == NULL)
+	if (relay == NULL)
 		return FALSE;
-	grab = relay->input_method->keyboard_grab;
-	if (grab == NULL)
+
+	/*
+	 * A release whose press went to the client goes to the client.
+	 *
+	 * The usual way into a text field is a key: Tab, or a click and
+	 * then typing.  The press reaches the application, which enables
+	 * its text input; the input method activates and grabs the
+	 * keyboard -- all before the key comes up.  The release then went
+	 * to the grab, and an input method that does not echo a release it
+	 * never saw pressed left the application holding Tab; Wayland
+	 * clients repeat keys themselves, so focus went on cycling.  sway
+	 * keeps the same record (state_pressed_sent) for the same reason.
+	 */
+	sent = sent_press_find(relay, kb, keycode);
+	if (state == WL_KEYBOARD_KEY_STATE_RELEASED && sent >= 0) {
+		g_array_remove_index_fast(relay->sent_presses, (guint)sent);
 		return FALSE;
-	/* The input method's own virtual keyboard sending a key back: it
-	 * already declined that one.  Handing it over again would loop. */
-	if (kb != NULL && kb != grab->keyboard) {
+	}
+	/* A press of a key that already has an entry: a key cannot go down
+	 * twice, so its last release was taken before it reached here
+	 * (lock, InputCapture, a swallowed release, a release bind) and
+	 * the entry is stale.  Kept, it sent THIS press's release to the
+	 * client while the press went to the grab: the input method saw a
+	 * press with no release and held the key.  This, and not a clear
+	 * when a grab starts, is what keeps the record honest: a grab
+	 * starting between a press and its release is the very case the
+	 * record exists for, and an injected key (a KVM's) is not in
+	 * kb->keycodes, so "is it still held" cannot be asked there. */
+	if (state == WL_KEYBOARD_KEY_STATE_PRESSED && sent >= 0) {
+		g_array_remove_index_fast(relay->sent_presses, (guint)sent);
+		sent = -1;
+	}
+
+	grab = relay->input_method != NULL
+		? relay->input_method->keyboard_grab : NULL;
+	if (grab != NULL && kb != NULL && kb != grab->keyboard) {
+		/* The input method's own virtual keyboard sending a key
+		 * back: it already declined that one.  Handing it over again
+		 * would loop. */
 		struct wlr_virtual_keyboard_v1 *vkb =
 			wlr_input_device_get_virtual_keyboard(&kb->base);
 
-		if (vkb != NULL && wl_resource_get_client(vkb->resource)
-		    == wl_resource_get_client(relay->input_method->resource))
-			return FALSE;
+		if (vkb != NULL && vkb->resource != NULL
+		    && wl_resource_get_client(vkb->resource)
+		       == wl_resource_get_client(relay->input_method->resource))
+			grab = NULL;
+		else
+			/* Another keyboard (wtype's, with a keymap of its
+			 * own): the grab is told its keymap first, or the
+			 * input method reads the keycode in the wrong one. */
+			wlr_input_method_keyboard_grab_v2_set_keyboard(grab, kb);
+	}
+	if (grab == NULL) {
+		/* To the client: remember the press, so its release
+		 * follows it there even if a grab starts in between. */
+		if (state == WL_KEYBOARD_KEY_STATE_PRESSED && sent < 0) {
+			GowlSentPress sp;
+
+			sp.kb = kb;
+			sp.keycode = keycode;
+			g_array_append_val(relay->sent_presses, sp);
+		}
+		return FALSE;
 	}
 	wlr_input_method_keyboard_grab_v2_send_key(grab, time_msec, keycode,
 	                                            state);
@@ -780,10 +917,22 @@ on_vkb_key(struct wl_listener *listener, void *data)
 		                             ev->keycode, ev->state);
 		return;
 	}
-	/* Anyone else's (wtype, a remote): the synthetic path, which runs
-	 * the keybinds and skips the recorder. */
-	gowl_compositor_inject_key(self, ev->keycode,
-		ev->state == WL_KEYBOARD_KEY_STATE_PRESSED);
+	/*
+	 * Anyone else's (wtype, wvkbd, squeekboard, a remote): the whole
+	 * key decision -- binds, the lock, an input method's grab -- as
+	 * synthetic input (no recorder tap, no key repeat), READ IN THIS
+	 * KEYBOARD'S OWN KEYMAP AND STATE, and forwarded with them.
+	 *
+	 * It went through gowl_compositor_inject_key(), which decodes with
+	 * the keyboard group's keymap and state.  A virtual keyboard
+	 * uploads its own keymap and its codes mean something only in it:
+	 * wtype numbers the characters it types 1..n, so `wtype hello'
+	 * arrived as Esc, 1, 2, 2, 3 in the user's layout, and could set
+	 * off compositor binds on the way.
+	 */
+	gowl_compositor_handle_virtual_key(self, &v->vkb->keyboard,
+	                                   ev->keycode, ev->state,
+	                                   ev->time_msec);
 }
 
 static void
@@ -793,7 +942,16 @@ on_vkb_modifiers(struct wl_listener *listener, void *data)
 	GowlCompositor *self = v->relay->compositor;
 	(void)data;
 
-	if (!vkb_is_input_methods(v))
+	/*
+	 * Every virtual keyboard's modifiers reach the focused surface,
+	 * with the keyboard they belong to.  This returned early for any
+	 * but the input method's, so `wtype -M ctrl c', and Shift on wvkbd
+	 * or squeekboard -- which send it as a modifiers request, not as a
+	 * key -- did nothing.  The bind decision for this keyboard's next
+	 * key reads the same state (gowl_compositor_handle_virtual_key()),
+	 * which wlroots has already updated.
+	 */
+	if (self->wlr_seat == NULL)
 		return;
 	wlr_seat_set_keyboard(self->wlr_seat, &v->vkb->keyboard);
 	wlr_seat_keyboard_notify_modifiers(self->wlr_seat,
@@ -808,12 +966,35 @@ on_vkb_destroy(struct wl_listener *listener, void *data)
 	GowlCompositor *self = relay->compositor;
 	(void)data;
 
+	/*
+	 * Nothing it held may stay held.  wlroots releases a keyboard's
+	 * pressed keys before this signal (wlr_keyboard_finish), and those
+	 * releases came through on_vkb_key above; this catches any it did
+	 * not, by the keyboard's own record.  Its modifiers -- a Ctrl it
+	 * sent as a modifiers request -- are its own state, not the
+	 * group's, so they end with it: the focused client is told the
+	 * group's modifiers again below.
+	 */
+	while (v->vkb->keyboard.num_keycodes > 0) {
+		guint32 kc;
+
+		kc = v->vkb->keyboard.keycodes[v->vkb->keyboard.num_keycodes - 1];
+		v->vkb->keyboard.num_keycodes--;
+		gowl_compositor_handle_virtual_key(self, &v->vkb->keyboard, kc,
+			WL_KEYBOARD_KEY_STATE_RELEASED,
+			(guint32)(g_get_monotonic_time() / 1000));
+	}
+	sent_press_forget_keyboard(relay, &v->vkb->keyboard);
+
 	/* The seat must not keep pointing at a keyboard that is gone. */
 	if (self->wlr_seat != NULL
 	    && wlr_seat_get_keyboard(self->wlr_seat) == &v->vkb->keyboard
-	    && self->wlr_kb_group != NULL)
+	    && self->wlr_kb_group != NULL) {
 		wlr_seat_set_keyboard(self->wlr_seat,
 		                      &self->wlr_kb_group->keyboard);
+		wlr_seat_keyboard_notify_modifiers(self->wlr_seat,
+			&self->wlr_kb_group->keyboard.modifiers);
+	}
 	wl_list_remove(&v->key.link);
 	wl_list_remove(&v->modifiers.link);
 	wl_list_remove(&v->destroy.link);
@@ -890,6 +1071,27 @@ gowl_text_input_virtual_keyboard_manager(GowlCompositor *self)
 	return relay != NULL ? relay->virtual_keyboard_mgr : NULL;
 }
 
+/**
+ * gowl_text_input_input_method_manager:
+ * @self: the compositor
+ *
+ * For tests, which announce an input method by emitting the manager's
+ * new-input-method signal, as gowl_text_input_virtual_keyboard_manager()
+ * does for virtual keyboards.
+ *
+ * Returns: (transfer none) (nullable): the input-method-v2 manager
+ */
+struct wlr_input_method_manager_v2 *
+gowl_text_input_input_method_manager(GowlCompositor *self)
+{
+	GowlTextInputRelay *relay;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), NULL);
+
+	relay = (GowlTextInputRelay *)self->text_input_relay;
+	return relay != NULL ? relay->input_method_mgr : NULL;
+}
+
 /* -----------------------------------------------------------
  * Lifetime
  * ----------------------------------------------------------- */
@@ -912,6 +1114,7 @@ gowl_text_input_init(GowlCompositor *self)
 
 	relay = g_new0(GowlTextInputRelay, 1);
 	relay->compositor = self;
+	relay->sent_presses = g_array_new(FALSE, FALSE, sizeof(GowlSentPress));
 	wl_list_init(&relay->grab_destroy.link);
 	wl_list_init(&relay->im_commit.link);
 	wl_list_init(&relay->im_new_popup.link);
@@ -1009,6 +1212,7 @@ gowl_text_input_finish(GowlCompositor *self)
 		g_free(v);
 	}
 	g_list_free(relay->virtual_keyboards);
+	g_array_unref(relay->sent_presses);
 	g_free(relay);
 	self->text_input_relay = NULL;
 }
@@ -1353,6 +1557,9 @@ gowl_compositor_replace_text(
 
 	if (text != NULL && !g_utf8_validate(text, -1, NULL))
 		return GOWL_TEXT_COMMIT_UNAVAILABLE;
+	/* Nothing writes into a window behind the lock screen. */
+	if (self->locked)
+		return GOWL_TEXT_COMMIT_UNAVAILABLE;
 	ti = relay_text_input_for(self, client, &borrow);
 	if (ti == NULL || ti->pending != GOWL_TEXT_PENDING_NONE)
 		return GOWL_TEXT_COMMIT_UNAVAILABLE;
@@ -1476,6 +1683,10 @@ gowl_compositor_read_text_field(
 	                     GOWL_TEXT_COMMIT_UNAVAILABLE);
 	g_return_val_if_fail(func != NULL, GOWL_TEXT_COMMIT_UNAVAILABLE);
 
+	/* Nor reads a field behind it: the text of a window the person
+	 * locked away is not to be had until they unlock. */
+	if (self->locked)
+		return GOWL_TEXT_COMMIT_UNAVAILABLE;
 	ti = relay_text_input_for(self, client, &borrow);
 	if (ti == NULL || ti->pending != GOWL_TEXT_PENDING_NONE)
 		return GOWL_TEXT_COMMIT_UNAVAILABLE;

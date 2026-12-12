@@ -130,7 +130,7 @@ Symbols are read while more than one character is left, so the last character is
 - *Any XKB keysym name*: =Return= =Prior= =KP_5= =XF86AudioRaiseVolume= =ISO_Level3_Shift=.
 - *=code:NN=*: an evdev keycode, for a key with no keysym --- a macro pad's, a foot pedal's.  =gowl-msg hotkey-history= shows the code of every key pressed.
 - *Mouse*: =LButton= =RButton= =MButton= =XButton1= (back) =XButton2= (forward), and =BTN_SIDE= =BTN_EXTRA= =BTN_FORWARD= =BTN_BACK= =BTN_TASK=.
-- *The wheel*: =WheelUp= =WheelDown= =WheelLeft= =WheelRight=, one hotkey press per notch (a smooth-scrolling touchpad counts one notch per 15 units).
+- *The wheel*: =WheelUp= =WheelDown= =WheelLeft= =WheelRight=, one hotkey press per notch (a smooth-scrolling touchpad counts one notch per 15 units).  A high-resolution wheel reports parts of a notch (wlroots' v120: 120 is one notch, a fine wheel sends 15, 30 or 60); the parts add up, so four quarter steps are one press --- never one press each --- and turning the other way starts the count again.
 
 *** Refused
 :PROPERTIES:
@@ -482,6 +482,10 @@ hotkey:
 
 =send-mode: input= (the default) types all at once; =event= paces keys =key-delay:= ms apart (module settings =send-mode= and =key-delay= set the defaults) --- for an application or a game that drops fast keys.  Sends are queued and typed one after another, never in the middle of a key event.
 
+*What a send holds down comes up when it is stopped.*  =hotkey-cancel=, switching the module off and the session locking all stop the sends in flight; a key or button that ={Ctrl down}= (or a =mouse: down= action) pressed and its =up= has not released yet is released then, and the hotkey's lifted modifiers go back --- so a =send: "{Ctrl down}{Sleep 400}{Ctrl up}"= cancelled in its sleep does not leave Ctrl held in every window.  A key you hold yourself stays held.
+
+*Nothing is typed while the session is locked.*  A send or a =mouse= action that would run while locked --- a timer's, a =lock= hook's, an action list that was sleeping when the idle lock came --- is skipped (logged, not a fault) and the rest of its actions go on, as the macro module skips its steps while locked: keys typed then would land in the lock screen's password field, and an Enter would submit it.
+
 ** Remaps
 :PROPERTIES:
 :CUSTOM_ID: hotkey-remaps
@@ -571,7 +575,7 @@ hotkey:
 :CUSTOM_ID: hotkey-timers
 :END:
 
-AutoHotkey's =SetTimer=: =every:= repeats, =once:= runs once; =delay:= is the wait before the first run (default: one period).  A timer may have a =context:= and conditions (it skips a run where they do not hold), is skipped while hotkeys are suspended, never overlaps itself, and can be switched off and on (=hotkey-timer-disable ID=, =hotkey-timer-enable ID=; =hotkey-timers= lists them).
+AutoHotkey's =SetTimer=: =every:= repeats, =once:= runs once; =delay:= is the wait before the first run (default: one period).  A timer may have a =context:= and conditions (it skips a run where they do not hold), is skipped while hotkeys are suspended, never overlaps itself, and can be switched off and on (=hotkey-timer-disable ID=, =hotkey-timer-enable ID=; =hotkey-timers= lists them).  While the session is locked a timer still runs, but its sends are skipped (see [[#hotkey-send][Send syntax]]).  Switching the module off stops the timers; switching it on again starts them over, with the hotstrings, scripts, modes and D-Bus name it had.
 
 #+begin_src yaml
 hotkey:
@@ -614,6 +618,8 @@ hotkey:
     lock: [{run: [playerctl, pause]}]
 #+end_src
 
+A =lock= hook runs after the session has locked: its sends are skipped (they would type into the lock screen), its other actions run.
+
 ** Input hooks
 :PROPERTIES:
 :CUSTOM_ID: hotkey-input-hooks
@@ -630,7 +636,7 @@ hotkey:
         - {shell: "gowl-msg -c tags.view tag=\"$GOWL_HOTKEY_INPUT\""}
 #+end_src
 
-From outside: =hotkey-input-start NAME L5 T2000 V C= (length, timeout, visible, case-sensitive), then listen for the =input= event.
+From outside: =hotkey-input-start NAME L5 T2000 V C= (length, timeout, visible, case-sensitive), then listen for the =input= event.  A key whose press the hook swallowed has its release swallowed too, even when the hook ended on that press --- the window never sees half a key.
 
 ** Key state and the locks
 :PROPERTIES:
@@ -1045,7 +1051,7 @@ On the IPC socket (=gowl-msg COMMAND=), from a keybind's =ipc-command=, from Eli
 | =hotkey-input-stop=                    | end it                                                    |
 | =hotkey-timers=                        | the timers as JSON                                        |
 | =hotkey-timer-enable ID=, =hotkey-timer-disable ID= | switch one                           |
-| =hotkey-cancel=                        | stop every running action list and pending send           |
+| =hotkey-cancel=                        | stop every running action list and pending send; what a send holds down is released |
 | =hotkey-reload=                        | read every source again                                   |
 | =hotkey-help=                          | the list                                                  |
 

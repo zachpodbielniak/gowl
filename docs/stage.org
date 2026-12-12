@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: gowl compositor stage agents
 #+created: 2026-11-29T13:00:00-05:00
-#+updated: 2026-11-29T13:00:00-05:00
+#+updated: 2026-12-11T22:10:00-05:00
 #+version: 0.1
 
 * Staged windows
@@ -78,6 +78,10 @@ A dialog whose parent is staged (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=) is st
 - *Fullscreen* requests from a staged window are refused, at its size: it has no screen to fill. So are client-initiated moves and resizes, which would grab your real pointer.
 - *X11* windows stage and capture, and pointer input reaches them (Xwayland gives a click to the window under its pointer). Keys to an X11 window move X focus, as the broadcast module's do.
 - The program is not told it is hidden: it is not =suspended= and it is not =activated=.
+- *No free stage.*  A window that was to map staged when every stage is taken (the 17th, by default), or whose stage output could not be made, is never put on screen in its place: it maps *minimized* -- on no tag, at the bottom of the focus stack, never focused -- and =stage-changed= fires ="refused"= (IPC: =window.stage_refused=, after its =client-added= and =client-minimized=, so a listener never hears of an id it has not seen), so whoever shows notifications can say so.  The person restores it like any minimized window.  Nothing but the person presents an agent's window.
+- *Popups* (menus, dropdowns, tooltips) of a staged window are constrained to its stage, never to a monitor: the monitor's box, measured from a window tens of thousands of pixels away, slid them onto the person's screen.
+- *Idle inhibitors* on a staged window do not count: it is shown nowhere, so an agent's video does not keep the session from blanking and locking.
+- An *X11* staged (or embedded) window that moves or resizes itself with a ConfigureRequest gets the compositor's geometry re-asserted, not followed.
 - =GOWL_STAGE=0= in the environment turns staging off for the session.
 - =gowl_compositor_set_stage_limits()= sets the number of stages (1..98) and their refresh.
 
@@ -85,7 +89,7 @@ A dialog whose parent is staged (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=) is st
 :PROPERTIES:
 :CUSTOM_ID: stage-wire
 :END:
-See [[file:ipc.org::#wire-protocol-methods][the wire protocol]]: =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer=, and =spawn= with =stage: true=; events =window.staged=, =window.presented=, =window.stage_ready=, =window.stage_closed=. The compositor's =stage-changed= signal carries the same four (="staged"=, ="presented"=, ="ready"=, ="closed"=) with the ready note.
+See [[file:ipc.org::#wire-protocol-methods][the wire protocol]]: =stage.list=, =window.stage=, =window.present=, =window.stage_ready=, =window.stage_resize=, =window.pointer=, and =spawn= with =stage: true=; events =window.staged=, =window.presented=, =window.stage_ready=, =window.stage_closed=, =window.stage_refused=. The compositor's =stage-changed= signal carries the same five (="staged"=, ="presented"=, ="ready"=, ="closed"=, ="refused"=) with the ready note, or for ="refused"= why.
 
 ** From C
 :PROPERTIES:
@@ -126,10 +130,10 @@ A pid entry made by =gowl_compositor_stage_pid()= is spent by the first window t
 - its last staged window goes away (it quit, or moved to another compositor), so a process that later reuses the pid is not staged by it;
 - or =gowl_compositor_forget_stage_pid()= takes it back (cmacs does, when a move fails).
 
-A second every-window entry for the same pid replaces the first.  A window the program closes and opens again after its last staged window is gone maps on screen, like any other.
+A window of the program that could not be staged (no free stage, or its stage output could not be made) maps minimized and does *not* end the entry: the program's next window is still staged, not put on screen with the keyboard.  A second every-window entry for the same pid replaces the first.  A window the program closes and opens again after its last staged window is gone maps on screen, like any other.
 
 ** Tests
 :PROPERTIES:
 :CUSTOM_ID: stage-tests
 :END:
-=test-stage= runs a real Wayland client in a real headless compositor: staging leaves the monitor and layout counts alone and takes the window off every tag and the focus; frame callbacks keep arriving while staged; a screenshot is the stage's size and holds what the client drew; a click lands at window-local coordinates and the seat's pointer focus goes back; presenting puts it on the selected monitor's tags, focused; a pid named before its window maps makes it map staged; an every-window entry stages a program's second window too, and after one of them is presented a third maps on screen; and a forgotten entry stages nothing, nor does one whose program's last staged window has gone.
+=test-stage= runs a real Wayland client in a real headless compositor: staging leaves the monitor and layout counts alone and takes the window off every tag and the focus; frame callbacks keep arriving while staged; a screenshot is the stage's size and holds what the client drew; a click lands at window-local coordinates and the seat's pointer focus goes back; presenting puts it on the selected monitor's tags, focused; a pid named before its window maps makes it map staged; an every-window entry stages a program's second window too, and after one of them is presented a third maps on screen; and a forgotten entry stages nothing, nor does one whose program's last staged window has gone; a popup of a staged window is configured inside its stage; a window asked for when every stage is taken maps minimized and unfocused; and a staged window's idle inhibitor does not inhibit.  =test-x11-windows= checks that a staged or embedded X11 window that configures itself keeps its place.

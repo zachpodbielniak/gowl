@@ -1083,6 +1083,296 @@ test_teardown_while_locked(void)
 	rig_down(&r);
 }
 
+/* The seat's keyboard focus, as a surface. */
+static struct wlr_surface *
+kb_focus(Rig *r)
+{
+	return r->comp->wlr_seat->keyboard_state.focused_surface;
+}
+
+/*
+ * The built-in lock (the screenlock module's path) clears the keyboard
+ * focus.  It set `locked' first and then asked the focus gate, whose
+ * first rule refuses every change while locked: the window behind the
+ * lock kept wl_keyboard focus, its text input and its X focus.
+ */
+static void
+test_builtin_lock_clears_focus(void)
+{
+	Rig r;
+	GowlClient *w;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	wlr_seat_set_capabilities(r.comp->wlr_seat,
+	                          WL_SEAT_CAPABILITY_KEYBOARD
+	                          | WL_SEAT_CAPABILITY_POINTER);
+	xdg_map(&r, "behind-the-lock");
+	w = client_titled(&r, "behind-the-lock");
+	g_assert_nonnull(w);
+	gowl_compositor_focus_client(r.comp, w, TRUE);
+	pump(&r, 20);
+	g_assert_true(kb_focus(&r) == gowl_client_get_wlr_surface(w));
+
+	gowl_compositor_set_locked(r.comp, TRUE);
+	pump(&r, 20);
+	g_assert_true(r.comp->locked);
+	g_assert_null(kb_focus(&r));
+
+	gowl_compositor_set_locked(r.comp, FALSE);
+	pump(&r, 20);
+	g_assert_true(kb_focus(&r) == gowl_client_get_wlr_surface(w));
+	rig_down(&r);
+}
+
+/* Maps a keyboard-exclusive layer surface (a launcher) on the TOP
+ * layer and returns it. */
+static struct zwlr_layer_surface_v1 *
+map_launcher(Rig *r)
+{
+	Cl *c = &r->c;
+	struct zwlr_layer_surface_v1 *layer;
+
+	c->surface = wl_compositor_create_surface(c->compositor);
+	layer = zwlr_layer_shell_v1_get_layer_surface(c->layer_shell,
+		c->surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "launcher");
+	zwlr_layer_surface_v1_add_listener(layer, &layer_listener, c);
+	zwlr_layer_surface_v1_set_size(layer, 300, 200);
+	zwlr_layer_surface_v1_set_keyboard_interactivity(layer,
+		ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+	c->configured = FALSE;
+	wl_surface_commit(c->surface);
+	pump(r, 50);
+	g_assert_true(c->configured);
+	zwlr_layer_surface_v1_ack_configure(layer, c->serial);
+	wl_surface_attach(c->surface, make_buffer(c, 300, 200), 0, 0);
+	wl_surface_commit(c->surface);
+	pump(r, 50);
+	return layer;
+}
+
+/*
+ * A launcher open when the session locks has the keyboard again after
+ * unlock -- on every unlock path.  Locking drops its grab, and none of
+ * the unlock paths gave it back: the launcher stayed on screen and
+ * every key, Escape included, went to the window under it.
+ */
+static void
+test_unlock_regrants_launcher(void)
+{
+	Rig r;
+	struct zwlr_layer_surface_v1 *layer;
+	struct wl_surface *launcher;
+	GowlLayerSurface *grab;
+	gint pass;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	g_assert_nonnull(r.c.layer_shell);
+	wlr_seat_set_capabilities(r.comp->wlr_seat,
+	                          WL_SEAT_CAPABILITY_KEYBOARD
+	                          | WL_SEAT_CAPABILITY_POINTER);
+	xdg_map(&r, "under-the-launcher");
+	layer = map_launcher(&r);
+	launcher = r.c.surface;
+	grab = r.comp->exclusive_layer;
+	g_assert_nonnull(grab);
+	g_assert_true(kb_focus(&r) == grab->wlr_layer_surface->surface);
+
+	/* The built-in unlock, then the administrative one. */
+	for (pass = 0; pass < 2; pass++) {
+		gowl_compositor_set_locked(r.comp, TRUE);
+		pump(&r, 20);
+		g_assert_null(r.comp->exclusive_layer);
+		if (pass == 0)
+			gowl_compositor_set_locked(r.comp, FALSE);
+		else
+			gowl_compositor_unlock_session(r.comp);
+		pump(&r, 20);
+		g_assert_false(r.comp->locked);
+		g_assert_true(r.comp->exclusive_layer == grab);
+		g_assert_true(kb_focus(&r) == grab->wlr_layer_surface->surface);
+	}
+
+	/* And a lock client's own unlock (ext-session-lock-v1). */
+	if (r.c.lock_mgr != NULL) {
+		struct ext_session_lock_v1 *lock;
+
+		lock = ext_session_lock_manager_v1_lock(r.c.lock_mgr);
+		pump(&r, 50);
+		g_assert_true(r.comp->locked);
+		g_assert_null(r.comp->exclusive_layer);
+		ext_session_lock_v1_unlock_and_destroy(lock);
+		pump(&r, 50);
+		g_assert_false(r.comp->locked);
+		g_assert_true(r.comp->exclusive_layer == grab);
+		g_assert_true(kb_focus(&r) == grab->wlr_layer_surface->surface);
+	}
+
+	zwlr_layer_surface_v1_destroy(layer);
+	wl_surface_destroy(launcher);
+	pump(&r, 50);
+	rig_down(&r);
+}
+
+/*
+ * The solid lock backdrop stays until EVERY output has an animated lock
+ * frame.  It went as soon as any one did, and the lock client draws
+ * transparently over the animation: the other monitors showed the
+ * desktop through the lock (at lock-up, after a hotplug, after a mode
+ * change cleared one frame).
+ */
+static void
+test_lock_cover_waits_for_every_output(void)
+{
+	Rig r;
+	GowlMonitor *a, *b;
+	guint8 px[16 * 16 * 4];
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 2);
+	a = r.comp->monitors->data;
+	b = r.comp->monitors->next->data;
+	memset(px, 0x40, sizeof px);
+
+	gowl_compositor_set_locked(r.comp, TRUE);
+	pump(&r, 20);
+	g_assert_true(r.comp->locked_bg->node.enabled);
+
+	/* One output's frame: the other is still uncovered. */
+	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(a),
+	                                px, 16, 16, 16 * 4);
+	g_assert_true(r.comp->locked_bg->node.enabled);
+
+	/* Both: the animation shows. */
+	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(b),
+	                                px, 16, 16, 16 * 4);
+	g_assert_false(r.comp->locked_bg->node.enabled);
+
+	/* One cleared (a mode change does that): covered again. */
+	gowl_compositor_clear_lock_frame(r.comp, gowl_monitor_get_name(a));
+	g_assert_true(r.comp->locked_bg->node.enabled);
+
+	/* A third output plugged in mid-lock has no frame yet. */
+	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(a),
+	                                px, 16, 16, 16 * 4);
+	g_assert_false(r.comp->locked_bg->node.enabled);
+	plug_output(&r);
+	g_assert_true(r.comp->locked_bg->node.enabled);
+
+	gowl_compositor_clear_lock_frame(r.comp, NULL);
+	gowl_compositor_set_locked(r.comp, FALSE);
+	pump(&r, 20);
+	g_assert_false(r.comp->locked_bg->node.enabled);
+	rig_down(&r);
+}
+
+/*
+ * A DPMS-off output does not hold the lock backdrop up.  It stays in
+ * the layout (powered_off) but the screensaver renders no lock frame
+ * for a disabled output, so counting it kept the solid backdrop over
+ * every screen for the whole lock and the animation never showed.
+ */
+static void
+test_lock_cover_skips_powered_off(void)
+{
+	Rig r;
+	GowlMonitor *a, *b;
+	guint8 px[16 * 16 * 4];
+
+	if (!rig_up(&r, "2")) {
+		rig_down(&r);
+		return;
+	}
+	g_assert_cmpuint(g_list_length(r.comp->monitors), ==, 2);
+	a = r.comp->monitors->data;
+	b = r.comp->monitors->next->data;
+	memset(px, 0x40, sizeof px);
+
+	gowl_compositor_set_monitor_powered(r.comp, b, FALSE);
+	pump(&r, 20);
+	g_assert_true(b->powered_off);
+	g_assert_false(b->wlr_output->enabled);
+	g_assert_nonnull(wlr_output_layout_get(r.comp->output_layout,
+	                                       b->wlr_output));
+
+	gowl_compositor_set_locked(r.comp, TRUE);
+	pump(&r, 20);
+	g_assert_true(r.comp->locked_bg->node.enabled);
+
+	/* The one lit output's frame is all there is to wait for. */
+	gowl_compositor_push_lock_frame(r.comp, gowl_monitor_get_name(a),
+	                                px, 16, 16, 16 * 4);
+	g_assert_false(r.comp->locked_bg->node.enabled);
+
+	gowl_compositor_clear_lock_frame(r.comp, NULL);
+	gowl_compositor_set_locked(r.comp, FALSE);
+	pump(&r, 20);
+	rig_down(&r);
+}
+
+/*
+ * Locking clears an X11 popup's keyboard grab (exclusive_focus) with
+ * the layer grab, on both lock paths.  Only the layer grab was cleared,
+ * so the focus gate refused the clear (DENY_EXCLUSIVE_CLIENT) and the
+ * window holding the grab kept wl_keyboard focus and its text-input
+ * under the lock.  An xdg window stands in for the popup: the gate
+ * asks only that the holder wants focus.
+ */
+static void
+test_lock_clears_popup_grab(void)
+{
+	Rig r;
+	GowlClient *w;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	wlr_seat_set_capabilities(r.comp->wlr_seat,
+	                          WL_SEAT_CAPABILITY_KEYBOARD
+	                          | WL_SEAT_CAPABILITY_POINTER);
+	xdg_map(&r, "holds-the-grab");
+	w = client_titled(&r, "holds-the-grab");
+	g_assert_nonnull(w);
+	gowl_compositor_focus_client(r.comp, w, TRUE);
+	pump(&r, 20);
+	g_assert_true(kb_focus(&r) == gowl_client_get_wlr_surface(w));
+
+	/* The built-in lock. */
+	r.comp->exclusive_focus = w;
+	gowl_compositor_set_locked(r.comp, TRUE);
+	pump(&r, 20);
+	g_assert_null(r.comp->exclusive_focus);
+	g_assert_null(kb_focus(&r));
+	gowl_compositor_set_locked(r.comp, FALSE);
+	pump(&r, 20);
+	g_assert_true(kb_focus(&r) == gowl_client_get_wlr_surface(w));
+
+	/* A lock client (ext-session-lock-v1). */
+	if (r.c.lock_mgr != NULL) {
+		struct ext_session_lock_v1 *lock;
+
+		r.comp->exclusive_focus = w;
+		lock = ext_session_lock_manager_v1_lock(r.c.lock_mgr);
+		pump(&r, 50);
+		g_assert_true(r.comp->locked);
+		g_assert_null(r.comp->exclusive_focus);
+		g_assert_null(kb_focus(&r));
+		ext_session_lock_v1_unlock_and_destroy(lock);
+		pump(&r, 50);
+		g_assert_false(r.comp->locked);
+	}
+	rig_down(&r);
+}
+
 /*
  * A focus token outliving its client reads NULL rather than a freed
  * pointer: it held the client raw, and an embedder holding a token
@@ -1153,6 +1443,16 @@ main(int argc, char *argv[])
 	                test_geometry_cannot_overflow);
 	g_test_add_func("/lifecycle/token-and-renderer-hold-weakly",
 	                test_token_and_renderer_hold_weakly);
+	g_test_add_func("/lifecycle/builtin-lock-clears-focus",
+	                test_builtin_lock_clears_focus);
+	g_test_add_func("/lifecycle/unlock-regrants-launcher",
+	                test_unlock_regrants_launcher);
+	g_test_add_func("/lifecycle/lock-cover-skips-powered-off",
+	                test_lock_cover_skips_powered_off);
+	g_test_add_func("/lifecycle/lock-clears-popup-grab",
+	                test_lock_clears_popup_grab);
+	g_test_add_func("/lifecycle/lock-cover-waits-for-every-output",
+	                test_lock_cover_waits_for_every_output);
 	g_test_add_func("/lifecycle/teardown-while-locked",
 	                test_teardown_while_locked);
 

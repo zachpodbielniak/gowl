@@ -416,7 +416,9 @@ static GowlMonitor *xytomon       (GowlCompositor *self,
 	((C)->isoverlay ? (C)->overlay_visible : \
 	 (GOWL_CLIENT_PINNED(C) \
 	  || ((C)->tags & (M)->tagset[(M)->seltags]) != 0)))
-#define TAGMASK          ((1u << 9) - 1)
+/* There is no fixed TAGMASK: the tags that exist follow the configured
+ * tag-count (gowl_compositor_get_tag_mask()).  A fixed nine-bit mask
+ * made the keybinds for tags 10 and up mask to nothing. */
 
 /* -----------------------------------------------------------
  * GObject lifecycle
@@ -951,8 +953,12 @@ gowl_compositor_class_init(GowlCompositorClass *klass)
 	 *
 	 * An output was unplugged.  Emitted while the monitor is still
 	 * alive but already out of the compositor's list, so a handler may
-	 * read its name and drop what it keyed on it; the object is
-	 * released as soon as the emission returns.
+	 * read its name and drop what it keyed on it; the compositor drops
+	 * its reference as soon as the emission returns.  A handler that
+	 * keeps a reference (or runs later, as every cmacs Lisp handler
+	 * does) holds a GONE monitor: its wlr_output is NULL, every
+	 * gowl_monitor_*() accessor answers "nothing", and
+	 * gowl_monitor_get_name() still gives the name it had.
 	 */
 	g_signal_new("monitor-removed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
 	             0, NULL, NULL, NULL, G_TYPE_NONE, 1, GOWL_TYPE_MONITOR);
@@ -1205,11 +1211,14 @@ gowl_compositor_class_init(GowlCompositorClass *klass)
 	 * GowlCompositor::stage-changed:
 	 * @compositor: the compositor
 	 * @client: the window
-	 * @what: "staged", "presented", "ready" or "closed"
-	 * @note: (nullable): the ready note, for "ready"
+	 * @what: "staged", "presented", "ready", "closed" or "refused"
+	 * @note: (nullable): the ready note, for "ready"; why, for
+	 *   "refused"
 	 *
 	 * A window went onto a stage, off it, was marked ready by the
 	 * program driving it, or closed while staged (gowl-stage.c).
+	 * "refused": it was to map staged and no stage could be had, so
+	 * it mapped minimized -- never on screen, never focused.
 	 */
 	compositor_signals[SIGNAL_STAGE_CHANGED] =
 		g_signal_new("stage-changed",
@@ -1459,6 +1468,18 @@ gowl_compositor_set_config(
 	 * `force-seat-keyboard'.  A no-op before the seat exists; start()
 	 * announces it then. */
 	gowl_compositor_update_seat_capabilities(self);
+
+	/* The key mode in force came from the old config's binds.  A new
+	 * one that dropped or renamed it left the compositor in a mode no
+	 * bind declares -- every key went to applications, none got back
+	 * out -- so a reload (any path: the keybind, the socket, cmacs)
+	 * falls back to the default mode instead. */
+	if (self->key_mode != NULL
+	    && !gowl_compositor_key_mode_is_declared(self, self->key_mode)) {
+		g_message("key mode '%s' is not in the new config; back to "
+		          "the default mode", self->key_mode);
+		gowl_compositor_set_key_mode(self, NULL);
+	}
 }
 
 /**
@@ -1975,6 +1996,54 @@ recording_indicator_sync(GowlCompositor *self)
  *
  * Called wherever the layout changes, alongside the recording frame.
  */
+/*
+ * lock_cover_sync:
+ * @self: the compositor
+ *
+ * Decides whether the solid lock backdrop is shown, from the animated
+ * lock frames (the screensaver's lock background, gowl-frame-sink.c).
+ * There is one backdrop for the whole layout and it sits above the
+ * frames, so it can only go once EVERY output in the layout has a
+ * frame showing: it used to go as soon as any one did, and the lock
+ * client draws transparently over the animation by design -- so an
+ * output plugged in mid-lock, one whose frame was cleared for a mode
+ * change, or the second monitor in the gap before its first frame
+ * showed the desktop through the lock screen.
+ *
+ * Only acts while locked; unlocking hides the backdrop by itself.
+ */
+static void
+lock_cover_sync(GowlCompositor *self)
+{
+	gboolean covered;
+	GList *l;
+
+	if (self == NULL || !self->locked || self->locked_bg == NULL)
+		return;
+
+	covered = self->lock_sink != NULL
+	          && !gowl_frame_sink_is_empty(self->lock_sink)
+	          && !gowl_frame_sink_has_blank(self->lock_sink);
+	for (l = self->monitors; l != NULL && covered; l = l->next) {
+		GowlMonitor *m = (GowlMonitor *)l->data;
+
+		if (m->wlr_output == NULL || self->output_layout == NULL
+		    || wlr_output_layout_get(self->output_layout,
+		                             m->wlr_output) == NULL)
+			continue;
+		/* A DPMS-off output stays in the layout (powered_off) but
+		 * shows nothing, and the screensaver renders no lock frame
+		 * for a disabled output -- counting it would keep the
+		 * backdrop over every screen for the whole lock. */
+		if (!m->wlr_output->enabled)
+			continue;
+		if (!gowl_frame_sink_has_frame(self->lock_sink,
+		                               m->wlr_output->name))
+			covered = FALSE;
+	}
+	wlr_scene_node_set_enabled(&self->locked_bg->node, !covered);
+}
+
 static void
 backdrops_sync(GowlCompositor *self)
 {
@@ -1998,6 +2067,9 @@ backdrops_sync(GowlCompositor *self)
 		wlr_scene_node_set_position(&self->locked_bg->node,
 		                            full.x, full.y);
 	}
+	/* An output that came or went while locked changes whether the
+	 * animated lock frames cover everything. */
+	lock_cover_sync(self);
 }
 
 /**
@@ -2221,10 +2293,12 @@ static void compositor_handle_button (GowlCompositor *self,
                                       guint32 time_msec,
                                       gboolean synthetic);
 static void compositor_handle_key (GowlCompositor *self,
+                                   struct wlr_keyboard *kb,
                                    guint32 raw_keycode,
                                    guint32 state,
                                    guint32 time_msec,
                                    gboolean synthetic);
+static struct wlr_keyboard *group_keyboard (GowlCompositor *self);
 
 void
 gowl_compositor_inject_pointer_motion(
@@ -2531,7 +2605,7 @@ gowl_compositor_inject_key(
 	 * compositor_handle_key() forwards to the client itself when
 	 * nothing claims the key, so the pass-through case is unchanged.
 	 */
-	compositor_handle_key(self, keycode,
+	compositor_handle_key(self, kb, keycode,
 		pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
 		        : WL_KEYBOARD_KEY_STATE_RELEASED,
 		inject_now_msec(), TRUE);
@@ -2802,15 +2876,11 @@ gowl_compositor_push_lock_frame(
 	                          x, y, pixels, width, height, stride))
 		return;
 
-	/* The animated frame now provides the lock backdrop, so hide the
-	 * solid lock rect (it would otherwise sit above the frame and
-	 * occlude it).  Restored when the last lock frame is cleared, and by
-	 * a GPU reset, which blanks every frame: it goes again only once
-	 * each monitor has a new one, or a monitor still waiting for its
-	 * frame would show the desktop through the lock. */
-	if (self->locked_bg != NULL
-	    && !gowl_frame_sink_has_blank(self->lock_sink))
-		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
+	/* The animated frames provide the lock backdrop once they cover
+	 * every output, so the solid lock rect (which sits above them and
+	 * would occlude them) goes then -- and not before: see
+	 * lock_cover_sync(). */
+	lock_cover_sync(self);
 }
 
 void
@@ -2824,12 +2894,11 @@ gowl_compositor_clear_lock_frame(GowlCompositor *self, const char *monitor)
 		gowl_frame_sink_clear(self->lock_sink, monitor);
 	else
 		gowl_frame_sink_clear_all(self->lock_sink);
-	if (gowl_frame_sink_is_empty(self->lock_sink)) {
+	if (gowl_frame_sink_is_empty(self->lock_sink))
 		g_clear_pointer(&self->lock_sink, gowl_frame_sink_free);
-		/* Restore the solid lock backdrop while still locked. */
-		if (self->locked && self->locked_bg != NULL)
-			wlr_scene_node_set_enabled(&self->locked_bg->node, TRUE);
-	}
+	/* Restore the solid lock backdrop while still locked, for the last
+	 * frame gone and for one output's (a mode change clears it). */
+	lock_cover_sync(self);
 }
 
 gboolean
@@ -3011,6 +3080,33 @@ lock_take_pointer(GowlCompositor *self)
 	gowl_compositor_motionnotify(self, 0);
 }
 
+/*
+ * lock_restore_input:
+ * @self: the compositor, just unlocked (`locked' already FALSE)
+ *
+ * Hands the keyboard and pointer back after an unlock -- all three
+ * unlock paths (a lock client's unlock, the built-in module's, the
+ * administrative override) come here.  Locking dropped any layer
+ * surface's keyboard grab, and nothing re-grants it by itself: a
+ * launcher (or the Super+space menu) open when the lock came up was
+ * left on screen after unlock with every key, Escape included, going
+ * to the window under it.  So the layers are arranged again first,
+ * which re-grants the grab to a keyboard-interactive surface, and only
+ * when none takes it does the top window get the focus.
+ */
+static void
+lock_restore_input(GowlCompositor *self)
+{
+	GList *l;
+
+	for (l = self->monitors; l != NULL; l = l->next)
+		gowl_compositor_arrangelayers(self, (GowlMonitor *)l->data);
+	if (self->exclusive_layer == NULL)
+		gowl_compositor_focus_client(self,
+			focustop(self, self->selmon), TRUE);
+	gowl_compositor_motionnotify(self, 0);
+}
+
 /**
  * gowl_compositor_set_locked:
  * @self: a #GowlCompositor
@@ -3034,8 +3130,6 @@ gowl_compositor_set_locked(
 	if (self->locked == locked)
 		return;
 
-	self->locked = locked;
-
 	if (locked) {
 		/* Enable locked background */
 		wlr_scene_node_set_enabled(&self->locked_bg->node, TRUE);
@@ -3043,8 +3137,27 @@ gowl_compositor_set_locked(
 		 * input now, and a grab left standing would refuse the
 		 * focus restore on unlock. */
 		self->exclusive_layer = NULL;
-		/* Unfocus all clients */
+		/* And an X11 popup's grab: the focus gate refuses a clear
+		 * while one holds the keyboard (DENY_EXCLUSIVE_CLIENT), so
+		 * the menu and its window kept wl_keyboard focus and their
+		 * text-input under the lock. */
+		self->exclusive_focus = NULL;
+		/* Unfocus all clients -- BEFORE `locked' is set, as
+		 * on_new_session_lock() does.  The focus gate refuses every
+		 * change while locked (DENY_LOCKED), so clearing after it
+		 * was a no-op: the window behind the lock kept wl_keyboard
+		 * focus, its activated state, X focus and its text-input,
+		 * and an IME commit still landed in it. */
+		/* Let go of a confinement first, so it is released for the
+		 * lock: clearing focus below would otherwise release it as
+		 * "focus", and whoever watches the reason would not learn
+		 * that a lock took it. */
+		gowl_compositor_release_pointer_confine(self, "lock");
 		gowl_compositor_focus_client(self, NULL, FALSE);
+		/* Releases go to the lock from here, so the presses recorded
+		 * as sent to a client would never be cleared. */
+		gowl_text_input_forget_presses(self);
+		self->locked = TRUE;
 		/* The pointer too: see lock_take_pointer(). */
 		lock_take_pointer(self);
 		/* The backdrop is what hides the desktop behind the module's
@@ -3053,12 +3166,12 @@ gowl_compositor_set_locked(
 		backdrops_sync(self);
 		g_debug("Session locked (built-in)");
 	} else {
+		self->locked = FALSE;
 		/* Disable locked background */
 		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
-		/* Restore focus and cursor */
-		gowl_compositor_focus_client(self,
-			focustop(self, self->selmon), TRUE);
-		gowl_compositor_motionnotify(self, 0);
+		/* Restore the keyboard (a launcher's grab first) and the
+		 * cursor. */
+		lock_restore_input(self);
 		g_debug("Session unlocked (built-in)");
 	}
 	gowl_compositor_notify_lock_state(self, locked);
@@ -3614,8 +3727,7 @@ gowl_compositor_unlock_session(GowlCompositor *self)
 	self->locked = FALSE;
 	if (self->locked_bg != NULL)
 		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
-	gowl_compositor_focus_client(self, focustop(self, self->selmon), TRUE);
-	gowl_compositor_motionnotify(self, 0);
+	lock_restore_input(self);
 	gowl_compositor_notify_lock_state(self, FALSE);
 }
 
@@ -6346,6 +6458,14 @@ setfullscreen(
 
 	if (c->isoverlay)
 		return;
+	/* An embedded window's place belongs to Emacs: fullscreen would
+	 * reparent it into the FS layer and size it to the output, on top
+	 * of the editor and fighting the embed geometry.  Refused from
+	 * every source (a taskbar, the socket, Lisp, the client itself);
+	 * leaving fullscreen is still allowed, for a window embedded while
+	 * it was fullscreen. */
+	if (fullscreen && c->isembedded)
+		return;
 	c->isfullscreen = fullscreen;
 	gowl_foreign_toplevel_client_fullscreen(c, fullscreen);
 
@@ -6516,6 +6636,14 @@ gowl_compositor_move_client(
 
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 	g_return_if_fail(GOWL_IS_CLIENT(client));
+
+	/* Only tags that exist; a mask naming none of them moves nothing
+	 * (setmon() would read 0 as "what the output views"). */
+	if (tags != 0) {
+		tags &= gowl_compositor_get_tag_mask(self);
+		if (tags == 0)
+			return;
+	}
 
 	target = monitor != NULL ? monitor : client->mon;
 	if (target != client->mon) {
@@ -6945,6 +7073,32 @@ gowl_compositor_run_command(GowlCompositor *self, const gchar *line)
 }
 
 /**
+ * gowl_compositor_get_tag_mask:
+ * @self: the #GowlCompositor
+ *
+ * See the header.
+ *
+ * Returns: the bitmask of the configured tags
+ */
+guint32
+gowl_compositor_get_tag_mask(GowlCompositor *self)
+{
+	gint count;
+
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self),
+	                     GOWL_TAGMASK_ALL(GOWL_DEFAULT_TAG_COUNT));
+
+	count = self->config != NULL
+	        ? gowl_config_get_tag_count(self->config)
+	        : GOWL_DEFAULT_TAG_COUNT;
+	if (count < 1)
+		count = 1;
+	if (count > GOWL_MAX_TAGS)
+		count = GOWL_MAX_TAGS;
+	return GOWL_TAGMASK_ALL(count);
+}
+
+/**
  * gowl_compositor_view_tags:
  * @self: the #GowlCompositor
  * @monitor: the monitor whose view to switch (%NULL is a no-op)
@@ -6964,6 +7118,10 @@ gowl_compositor_view_tags(
 ){
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 
+	/* Only tags that exist: a view of tag 11 on a nine-tag config is
+	 * an empty screen no keybind leads back from, and a window that
+	 * maps meanwhile lands on a tag no bar draws. */
+	tags &= gowl_compositor_get_tag_mask(self);
 	if (monitor == NULL || tags == 0)
 		return;
 
@@ -7104,6 +7262,8 @@ gowl_compositor_unminimize_client(
 		target = client->mon;
 	if (target == NULL)
 		return FALSE;
+	/* Only tags that exist; none of them falls back like 0 does. */
+	tags &= gowl_compositor_get_tag_mask(self);
 	if (tags == 0)
 		tags = target->tagset[target->seltags];
 	if (tags == 0)
@@ -7377,6 +7537,9 @@ gowl_compositor_adopt_overlay(
 	c->overlay_group = group;
 	c->isfloating = TRUE;
 	c->tags = 0;
+	/* Off the taskbars: an overlay is shown and hidden by its owner,
+	 * and an entry for a hidden scratchpad window would be a lie. */
+	gowl_foreign_toplevel_client_relist(self, c, FALSE);
 	if (c->scene != NULL) {
 		wlr_scene_node_reparent(&c->scene->node,
 		                        self->layers[GOWL_SCENE_LAYER_OVERLAY]);
@@ -7437,6 +7600,9 @@ gowl_compositor_release_overlay(
 	c->overlay_group = 0;
 	c->isfullscreen = FALSE;
 	c->isfloating = c->overlay_was_floating;
+	/* Back on the taskbars; the handle is made on the output it is
+	 * leaving and moved below with the rest of setmon()'s work. */
+	gowl_foreign_toplevel_client_relist(self, c, FALSE);
 	/* The parts of setmon() that are not placement -- the placement
 	 * is below, from the box it floated in: the foreign-toplevel handle
 	 * moves to the new output, and the output it leaves re-tiles.  Only
@@ -9749,6 +9915,11 @@ on_monitor_destroy(struct wl_listener *listener, void *data)
 		g_list_free(layers);
 	}
 
+	/* Kept past the output, for handlers that run after it is freed
+	 * (below).  Set before the emit so the name is the same either way. */
+	g_free(m->gone_name);
+	m->gone_name = g_strdup(m->wlr_output->name);
+
 	/* While it is still alive: a handler that keyed anything on this
 	 * output has this one chance to read its name. */
 	g_signal_emit_by_name(self, "monitor-removed", m);
@@ -9756,6 +9927,18 @@ on_monitor_destroy(struct wl_listener *listener, void *data)
 		gowl_ipc_push_event(self->ipc, "EVENT monitor-removed %s",
 		                    gowl_monitor_get_name(m) != NULL
 		                    ? gowl_monitor_get_name(m) : "");
+
+	/*
+	 * wlroots frees the wlr_output as soon as this listener returns,
+	 * but the monitor can outlive it: a handler may hold a ref, and
+	 * under cmacs EVERY Lisp handler does -- emitted here on the
+	 * dispatch thread, it is copied (ref and all) and run later on
+	 * Emacs's thread, where `gowl-monitor-info' walked the freed modes
+	 * list (a crash on every unplug).  Clear the pointer so each
+	 * gowl_monitor_*() accessor sees a gone monitor and answers
+	 * "nothing", and gowl_monitor_get_name() answers from `gone_name'.
+	 */
+	m->wlr_output = NULL;
 
 	g_object_unref(m);
 
@@ -11784,7 +11967,7 @@ run_keybind_entry(
 		GList *cl;
 		if (self->selmon == NULL || kb->arg == NULL)
 			return TRUE;
-		newtags = (guint32)atoi(kb->arg) & TAGMASK;
+		newtags = (guint32)atoi(kb->arg) & gowl_compositor_get_tag_mask(self);
 		if (newtags == 0)
 			return TRUE;
 		self->selmon->tagset[self->selmon->seltags] = newtags;
@@ -11817,7 +12000,7 @@ run_keybind_entry(
 		sel = focustop(self, self->selmon);
 		if (sel == NULL)
 			return TRUE;
-		newtags = (guint32)atoi(kb->arg) & TAGMASK;
+		newtags = (guint32)atoi(kb->arg) & gowl_compositor_get_tag_mask(self);
 		if (newtags == 0)
 			return TRUE;
 		sel->tags = newtags;
@@ -11958,7 +12141,7 @@ run_keybind_entry(
 			return TRUE;
 
 		newtags = self->selmon->tagset[self->selmon->seltags] ^
-		          ((guint32)atoi(kb->arg) & TAGMASK);
+		          ((guint32)atoi(kb->arg) & gowl_compositor_get_tag_mask(self));
 
 		/* Must have at least one tag visible */
 		if (newtags == 0)
@@ -12003,7 +12186,7 @@ run_keybind_entry(
 		if (sel == NULL)
 			return TRUE;
 
-		newtags = sel->tags ^ ((guint32)atoi(kb->arg) & TAGMASK);
+		newtags = sel->tags ^ ((guint32)atoi(kb->arg) & gowl_compositor_get_tag_mask(self));
 
 		/* Client must have at least one tag */
 		if (newtags == 0)
@@ -12151,6 +12334,16 @@ run_keybind_entry(
 		gowl_compositor_lock_session(self);
 		return TRUE;
 	case GOWL_ACTION_MODE:
+		/* The same refusal as the `mode' command and keymode.set:
+		 * a mode nothing declares leaves no key bound, not even one
+		 * to leave it by.  Here, because `action mode X' and
+		 * action.run reach this without either of those checks. */
+		if (!gowl_compositor_key_mode_is_declared(self, kb->arg)) {
+			g_message("mode: no keybind is in mode '%s'; staying in "
+			          "'%s'", kb->arg,
+			          gowl_compositor_get_key_mode(self));
+			return FALSE;
+		}
 		gowl_compositor_set_key_mode(self, kb->arg);
 		return TRUE;
 	case GOWL_ACTION_SWITCH_LAYOUT:
@@ -12570,15 +12763,21 @@ observer_key_fill(
  *     handed straight back out to whoever sent it;
  *   - key repeat, because the sender repeats for itself.
  */
+/*
+ * @kb is the keyboard the key is read in and forwarded with: the
+ * group's for real keys and gowl_compositor_inject_key(), a virtual
+ * keyboard's own for its keys (gowl_compositor_handle_virtual_key()),
+ * whose keycodes mean something only in the keymap it uploaded.
+ */
 static void
 compositor_handle_key(
-	GowlCompositor *self,
-	guint32         raw_keycode,
-	guint32         state,
-	guint32         time_msec,
-	gboolean        synthetic
+	GowlCompositor      *self,
+	struct wlr_keyboard *kb,
+	guint32              raw_keycode,
+	guint32              state,
+	guint32              time_msec,
+	gboolean             synthetic
 ){
-	struct wlr_keyboard *kb;
 	const xkb_keysym_t *xkb_syms;
 	xkb_keysym_t syms[GOWL_KB_REPEAT_MAX_SYMS];
 	guint32 mods;
@@ -12588,9 +12787,8 @@ compositor_handle_key(
 	xkb_keycode_t keycode;
 	guint keymap_serial;
 
-	if (self->wlr_kb_group == NULL)
+	if (kb == NULL || kb->xkb_state == NULL || kb->keymap == NULL)
 		return;
-	kb = &self->wlr_kb_group->keyboard;
 	keycode = raw_keycode + 8;
 
 	/* Translate keycode to keysyms using XKB state
@@ -12743,8 +12941,8 @@ compositor_handle_key(
 	handled = FALSE;
 
 	/* keyboard-shortcuts-inhibit: the focused surface asked for every
-	 * key.  No configured bind, module bind or embedder intercept runs;
-	 * the escape hatches further down still do (see
+	 * key.  No configured bind or module bind runs; the embedder's
+	 * intercept and the escape hatches further down still do (see
 	 * gowl-shortcuts-inhibit.c). */
 	inhibited = gowl_shortcuts_inhibited(self);
 
@@ -12915,7 +13113,17 @@ compositor_handle_key(
 		}
 	}
 
-	if (!handled && !inhibited && self->key_intercept_func != NULL) {
+	/*
+	 * The embedder's intercept runs whether or not the focused surface
+	 * inhibits shortcuts.  Under cmacs it is the prefix-key policy and
+	 * sticky ESC -- the keyboard's way back to Emacs from an embedded
+	 * application -- which gowl-shortcuts-inhibit.c promises stays
+	 * outside the inhibitor.  It was gated on !inhibited like the
+	 * binds, so an embedded VM console, RDP or VNC viewer, or a
+	 * browser using the Keyboard Lock API took every prefix key and
+	 * ESC, and only a mouse click got the person back.
+	 */
+	if (!handled && self->key_intercept_func != NULL) {
 		for (i = 0; i < nsyms; i++) {
 			if (self->key_intercept_func(
 				    self, mods, (guint)syms[i],
@@ -12998,6 +13206,35 @@ compositor_handle_key(
 		wl_event_source_timer_update(self->key_repeat_source, 0);
 	}
 }
+/* The keyboard group's wlr_keyboard, which real and injected keys are
+   read in; NULL before there is a group. */
+static struct wlr_keyboard *
+group_keyboard(GowlCompositor *self)
+{
+	return self->wlr_kb_group != NULL ? &self->wlr_kb_group->keyboard
+	                                  : NULL;
+}
+
+/*
+ * A key from a virtual keyboard that is not the input method's own
+ * (gowl-text-input.c): synthetic, and read in @kb, the virtual
+ * keyboard, whose keymap and modifiers are its client's.
+ */
+void
+gowl_compositor_handle_virtual_key(
+	GowlCompositor      *self,
+	struct wlr_keyboard *kb,
+	guint32              keycode,
+	guint32              state,
+	guint32              time_msec
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	if (self->wlr_seat == NULL)
+		return;
+	compositor_handle_key(self, kb, keycode, state, time_msec, TRUE);
+}
+
 /**
  * on_kb_key:
  *
@@ -13015,8 +13252,8 @@ on_kb_key(struct wl_listener *listener, void *data)
 	self = wl_container_of(listener, self, kb_key);
 	event = (struct wlr_keyboard_key_event *)data;
 
-	compositor_handle_key(self, event->keycode, event->state,
-	                      event->time_msec, FALSE);
+	compositor_handle_key(self, group_keyboard(self), event->keycode,
+	                      event->state, event->time_msec, FALSE);
 }
 
 /*
@@ -13032,7 +13269,7 @@ gowl_compositor_remap_handle_key(
 	guint32         time_msec
 ){
 	self->remap_feeding = TRUE;
-	compositor_handle_key(self, keycode, state, time_msec, FALSE);
+	compositor_handle_key(self, group_keyboard(self), keycode, state, time_msec, FALSE);
 	self->remap_feeding = FALSE;
 }
 
@@ -13352,13 +13589,17 @@ gowl_compositor_motionnotify(GowlCompositor *self, guint32 time_msec)
 		 * delta of a mouselook flick reaches a barrier the clamped
 		 * cursor never could. */
 		if (self->active_constraint == NULL
-		    && self->confine_client == NULL)
-			gowl_input_capture_check_crossing(
+		    && self->confine_client == NULL
+		    && gowl_input_capture_check_crossing(
 				self->input_capture,
 				self->prev_cursor_x,
 				self->prev_cursor_y,
 				self->prev_cursor_x + self->cap_motion_dx,
-				self->prev_cursor_y + self->cap_motion_dy);
+				self->prev_cursor_y + self->cap_motion_dy))
+			/* Keys now go to the other machine, releases too:
+			 * a key held across the crossing leaves a record
+			 * of a press sent to a client that nothing clears. */
+			gowl_text_input_forget_presses(self);
 		if (gowl_input_capture_is_active(self->input_capture)) {
 			/* Re-warp the cursor back to the frozen point; the
 			 * relative delta has already been pushed to the sink by
@@ -16645,6 +16886,8 @@ on_client_map(struct wl_listener *listener, void *data)
 	/* Insert into client lists */
 	self->clients = g_list_prepend(self->clients, c);
 	self->fstack  = g_list_prepend(self->fstack, c);
+	/* Until it is listed below, the map path decides its lists. */
+	self->mapping_client = c;
 
 	/* Emit client-pre-map so modules (windowrules) can mutate
 	 * isfloating/tags/monitor/geom before initial placement.
@@ -16842,6 +17085,7 @@ on_client_map(struct wl_listener *listener, void *data)
 	/* List it for taskbars.  After the rules, the hints and the
 	 * embedder: each of those can make it a window no taskbar should
 	 * show (gowl-foreign-toplevel.c). */
+	self->mapping_client = NULL;
 	gowl_foreign_toplevel_client_map(self, c);
 
 	if (self->ipc != NULL && !c->isembedded)
@@ -16855,6 +17099,11 @@ on_client_map(struct wl_listener *listener, void *data)
 	if (self->capture_provider != NULL && !c->isembedded)
 		gowl_capture_provider_add_window(
 			(GowlCaptureProvider *)self->capture_provider, c);
+
+	/* A window that was to be staged and could not maps minimized;
+	 * say so only now, after client-added and the taskbar listing, so
+	 * no listener hears of an id it has never seen. */
+	gowl_stage_announce_refused(self, c);
 
 	g_debug("Client mapped: %s (%s)",
 	        c->title  != NULL ? c->title  : "(untitled)",
@@ -17215,8 +17464,10 @@ on_client_fullscreen(struct wl_listener *listener, void *data)
 	 * keybind and wins.  Refusing means re-sending the windowed
 	 * configure, or the client keeps drawing at fullscreen size.
 	 */
-	/* A staged window has no screen to fill: say no, at its size. */
-	if (want && c->isstaged) {
+	/* A staged window has no screen to fill, and an embedded one's
+	 * place is Emacs's (setfullscreen() refuses it): say no, at its
+	 * size. */
+	if (want && c->isembedded) {
 #ifdef GOWL_HAVE_XWAYLAND
 		if (client_is_x11(c))
 			wlr_xwayland_surface_set_fullscreen(c->xwayland_surface,
@@ -17304,8 +17555,10 @@ on_client_set_title(struct wl_listener *listener, void *data)
 	g_signal_emit_by_name(self, "client-title-changed", c);
 
 	/* Refresh the screencast window list's title/app_id (no-op on
-	 * monitor-only wlroots or for untracked clients). */
-	if (self->capture_provider != NULL)
+	 * monitor-only wlroots).  The wlroots provider ADDS a window it
+	 * does not track yet, so an embedded one is skipped here or its
+	 * first title change would put it on the list it was left off. */
+	if (self->capture_provider != NULL && !c->isembedded)
 		gowl_capture_provider_update_window(
 			(GowlCaptureProvider *)self->capture_provider, c);
 }
@@ -17389,8 +17642,16 @@ on_xwayland_request_configure(struct wl_listener *listener, void *data)
 	 * another.  Not while the pointer is dragging it: the grab owns
 	 * the geometry until the button comes up.  A fullscreen or tiled
 	 * window gets its managed geometry re-asserted instead.
+	 *
+	 * So does a staged or an embedded window, floating as both are.
+	 * Their place is not theirs: a staged window's is its stage cell
+	 * (gowl-stage.c), and following an X11 program that positions
+	 * itself (Wine centring, Java restoring its geometry) moved an
+	 * agent's window onto the person's screen, out of the stage
+	 * capture; an embedded window's is the area its host gave it.
 	 */
-	if (c->isfloating && !c->isfullscreen && c != self->grabbed_client) {
+	if (c->isfloating && !c->isfullscreen && c != self->grabbed_client
+	    && !c->isstaged && !c->isembedded) {
 		struct wlr_box want;
 
 		/* The frame around the asked-for content: the border, plus
@@ -17723,8 +17984,20 @@ on_popup_commit(struct wl_listener *listener, void *data)
 		}
 	}
 
-	/* Constrain popup to monitor bounds */
-	if (c != NULL && c->mon != NULL) {
+	/* Constrain popup to monitor bounds -- except a staged window's,
+	 * which is constrained to its own stage cell.  A staged window
+	 * keeps a c->mon but sits tens of thousands of pixels away from
+	 * it; the monitor box would slide the popup across onto the
+	 * person's real screen, drawn over their desktop and taking
+	 * their clicks.  The stage output is exactly the window's
+	 * geometry (borderless, gowl-stage.c), so the box is that. */
+	if (c != NULL && c->isstaged) {
+		box.x = 0;
+		box.y = 0;
+		box.width = c->geom.width;
+		box.height = c->geom.height;
+		wlr_xdg_popup_unconstrain_from_box(popup, &box);
+	} else if (c != NULL && c->mon != NULL) {
 		box = c->mon->w;
 		box.x -= c->geom.x;
 		box.y -= c->geom.y;
@@ -18208,11 +18481,17 @@ on_new_session_lock(struct wl_listener *listener, void *data)
 
 	/* Drop any layer-surface keyboard grab before unfocusing: the
 	 * lock client owns input from here, and a grab left standing
-	 * would refuse both this clear and the restore on unlock. */
+	 * would refuse both this clear and the restore on unlock.  The
+	 * same for an X11 popup's keyboard grab (exclusive_focus), which
+	 * the focus gate honours just as strictly. */
 	self->exclusive_layer = NULL;
+	self->exclusive_focus = NULL;
 
 	/* Unfocus all clients */
 	gowl_compositor_focus_client(self, NULL, FALSE);
+
+	/* Releases go to the lock client from here (see set_locked). */
+	gowl_text_input_forget_presses(self);
 
 	/* Store lock reference */
 	self->cur_lock = session_lock;
@@ -18410,10 +18689,8 @@ on_session_unlock(struct wl_listener *listener, void *data)
 
 	wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
 
-	/* Restore focus and cursor */
-	gowl_compositor_focus_client(self,
-		focustop(self, self->selmon), TRUE);
-	gowl_compositor_motionnotify(self, 0);
+	/* Restore the keyboard (a launcher's grab first) and the cursor. */
+	lock_restore_input(self);
 
 	gowl_compositor_notify_lock_state(self, FALSE);
 	g_debug("Session unlocked");

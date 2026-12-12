@@ -406,6 +406,16 @@ gowl_client_set_tags(
 
 	g_return_if_fail(GOWL_IS_CLIENT(self));
 
+	/* A window put on a tag past the configured count is on no tag any
+	 * bar draws or any keybind reaches; keep only tags that exist, and
+	 * refuse a mask with none in it.  0 (no tag: hidden, minimized) is
+	 * still allowed. */
+	if (self->compositor != NULL && tags != 0) {
+		tags &= gowl_compositor_get_tag_mask(self->compositor);
+		if (tags == 0)
+			return;
+	}
+
 	old_tags = self->tags;
 	self->tags = tags;
 
@@ -1210,8 +1220,20 @@ gowl_client_set_embedded(
 	GowlClient *self,
 	gboolean    embedded
 ){
+	gboolean was;
+
 	g_return_if_fail(GOWL_IS_CLIENT(self));
-	self->isembedded = embedded;
+	was = self->isembedded;
+	self->isembedded = embedded ? TRUE : FALSE;
+
+	/* Embedding is usually decided after map (M-x gowl-embed-client,
+	 * an xwidget view), and unembedding always is.  An embedded window
+	 * is on no taskbar, screencast window list or IPC client list, so
+	 * those follow the flag -- a taskbar entry left on an embedded
+	 * window could fullscreen it over Emacs. */
+	if (self->compositor != NULL && was != self->isembedded)
+		gowl_foreign_toplevel_client_relist(self->compositor, self,
+		                                    TRUE);
 }
 
 /* --- Alpha / opacity --- */

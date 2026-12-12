@@ -38,6 +38,8 @@
 #include <stdarg.h>
 #include <string.h>
 
+#define GOWL_MACRO_MAX_HELD_BUTTONS (8)
+
 struct _GowlMacroContext {
 	gint                 ref_count;
 	GowlCompositor      *compositor;
@@ -56,6 +58,14 @@ struct _GowlMacroContext {
 	GCond                cond;
 	gchar               *result;
 	guint                timeout_ms;
+
+	/* Buttons a button-down step pressed and no button-up released yet
+	 * (a recorded drag is down ... waits ... up).  Compositor thread
+	 * only.  Released when the run ends however it ends -- stopped,
+	 * cancelled, faulted -- or the button stays held in the seat, with
+	 * the implicit grab on whatever window it was over */
+	guint32              held_buttons[GOWL_MACRO_MAX_HELD_BUTTONS];
+	guint                n_held_buttons;
 };
 
 /* --- GowlMacroTrigger --- */
@@ -690,7 +700,11 @@ gowl_macro_step_execute(
 
 	if (step->kind == GOWL_MACRO_STEP_WAIT)
 		return TRUE;
-	if (compositor->locked)
+	/* Nothing new is pressed while locked -- but a button-up still
+	 * goes out: its down predates the lock, and skipping it would leave
+	 * the button held (and its window grabbing the pointer) after */
+	if (compositor->locked
+	    && !(step->kind == GOWL_MACRO_STEP_BUTTON_STATE && !step->pressed))
 		return FALSE;
 
 	if (step->has_target) {
@@ -782,10 +796,64 @@ gowl_macro_step_execute(
 	return ok;
 }
 
+/**
+ * gowl_macro_context_execute_step: (skip)
+ * @ctx: the run the step belongs to
+ * @step: the step
+ *
+ * gowl_macro_step_execute() on the run's compositor, keeping count of
+ * the buttons the run holds down (see
+ * gowl_macro_context_release_held()).  Compositor thread.
+ *
+ * Returns: %TRUE when the step did something
+ */
+gboolean
+gowl_macro_context_execute_step(
+	GowlMacroContext *ctx,
+	GowlMacroStep    *step
+){
+	gboolean ok;
+	guint i;
+
+	g_return_val_if_fail(ctx != NULL && step != NULL, FALSE);
+	ok = gowl_macro_step_execute(ctx->compositor, step);
+	if (!ok || step->kind != GOWL_MACRO_STEP_BUTTON_STATE)
+		return ok;
+	for (i = 0; i < ctx->n_held_buttons; i++)
+		if (ctx->held_buttons[i] == step->button)
+			break;
+	if (step->pressed && i == ctx->n_held_buttons
+	    && ctx->n_held_buttons < GOWL_MACRO_MAX_HELD_BUTTONS)
+		ctx->held_buttons[ctx->n_held_buttons++] = step->button;
+	else if (!step->pressed && i < ctx->n_held_buttons)
+		ctx->held_buttons[i] = ctx->held_buttons[--ctx->n_held_buttons];
+	return ok;
+}
+
+/**
+ * gowl_macro_context_release_held: (skip)
+ * @ctx: a run that has ended
+ *
+ * Releases every button the run pressed and did not release: a run
+ * stopped between a drag's down and its up.  Compositor thread, while
+ * the compositor is alive.
+ */
+void
+gowl_macro_context_release_held(GowlMacroContext *ctx)
+{
+	g_return_if_fail(ctx != NULL);
+	while (ctx->n_held_buttons > 0) {
+		guint32 button = ctx->held_buttons[--ctx->n_held_buttons];
+
+		if (ctx->compositor != NULL)
+			gowl_compositor_inject_button(ctx->compositor, button, FALSE);
+	}
+}
+
 typedef struct {
-	GowlCompositor *compositor;
-	GowlMacroStep  *step;
-	gboolean        ok;
+	GowlMacroContext *ctx;
+	GowlMacroStep    *step;
+	gboolean          ok;
 } StepCall;
 
 static void
@@ -793,7 +861,7 @@ step_call_trampoline(gpointer data)
 {
 	StepCall *c = data;
 
-	c->ok = gowl_macro_step_execute(c->compositor, c->step);
+	c->ok = gowl_macro_context_execute_step(c->ctx, c->step);
 }
 
 /*
@@ -817,7 +885,7 @@ submit(
 		if (ctx->host != NULL && ctx->host->queue_step != NULL)
 			return ctx->host->queue_step(ctx, step);
 		/* No host (a test): perform it now; waits are no-ops. */
-		ok = gowl_macro_step_execute(ctx->compositor, step);
+		ok = gowl_macro_context_execute_step(ctx, step);
 		gowl_macro_step_free(step);
 		return ok;
 	}
@@ -831,7 +899,7 @@ submit(
 	{
 		StepCall c;
 
-		c.compositor = ctx->compositor;
+		c.ctx = ctx;
 		c.step = step;
 		c.ok = FALSE;
 		if (ctx->host != NULL && ctx->host->invoke_sync != NULL)

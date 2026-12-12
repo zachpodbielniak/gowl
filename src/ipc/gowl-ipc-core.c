@@ -351,12 +351,20 @@ add_monitor(GowlCompositor *self, JsonBuilder *b, GowlMonitor *m)
 static GowlClient *
 client_by_id(GowlCompositor *self, const gchar *arg)
 {
-	guint id;
+	guint64 id;
+	gchar *end = NULL;
 	GList *l;
 
 	if (arg == NULL || *arg == '\0')
 		return NULL;
-	id = (guint)strtoul(arg, NULL, 10);
+	/* All digits and within a window id's range: a (guint) cast made
+	 * `close 4294967297' close window 1. */
+	id = g_ascii_strtoull(arg, &end, 10);
+	while (end != NULL && g_ascii_isspace(*end))
+		end++;
+	if (end == arg || *end != '\0' || !g_ascii_isdigit(*arg)
+	    || id > G_MAXUINT)
+		return NULL;
 	for (l = self->clients; l != NULL; l = l->next)
 		if (((GowlClient *)l->data)->id == id)
 			return (GowlClient *)l->data;
@@ -405,6 +413,15 @@ run_action(GowlCompositor *self, const gchar *args)
 	memset(&kb, 0, sizeof kb);
 	kb.action = val->value;
 	kb.arg = (parts[1] != NULL && *parts[1] != '\0') ? parts[1] : NULL;
+	/* The `mode' command's refusal, with its words: the action itself
+	 * refuses too (it does nothing), but "did nothing" hides why. */
+	if (kb.action == GOWL_ACTION_MODE
+	    && !gowl_compositor_ipc_mode_declared(self, kb.arg)) {
+		g_autofree gchar *reply = g_strdup_printf(
+			"ERROR no keybind is in mode '%s'", kb.arg);
+
+		return g_utf8_make_valid(reply, -1);
+	}
 	ok = gowl_compositor_run_keybind_entry(self, &kb);
 	return g_strdup(ok ? "OK" : "ERROR action did nothing");
 }
@@ -704,6 +721,11 @@ ipc_command_full(
 			return g_strdup("ERROR no such output");
 		if (mask == 0)
 			return g_strdup("ERROR tag mask must not be 0");
+		/* Only tags that exist: `view 1024' on nine tags used to show
+		 * an empty tag no keybind leads back from. */
+		mask &= gowl_compositor_get_tag_mask(self);
+		if (mask == 0)
+			return g_strdup("ERROR no such tag (see tag-count)");
 		gowl_monitor_set_tags(m, mask);
 		self->selmon = m;
 		gowl_compositor_focus_client(self, focustop_public(self, m), TRUE);

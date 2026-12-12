@@ -113,6 +113,9 @@ guint             gowl_macro_context_get_timeout  (GowlMacroContext    *ctx);
 void              gowl_macro_context_set_timeout_default (GowlMacroContext *ctx,
                                                    guint                timeout_ms);
 const gchar      *gowl_macro_context_get_result   (GowlMacroContext    *ctx);
+gboolean          gowl_macro_context_execute_step (GowlMacroContext    *ctx,
+                                                   GowlMacroStep       *step);
+void              gowl_macro_context_release_held (GowlMacroContext    *ctx);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(GowlMacroContext, gowl_macro_context_unref)
 

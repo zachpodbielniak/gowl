@@ -1754,6 +1754,28 @@ gowl_ipc_push_json_event(GowlIpc *self, const gchar *name, JsonNode *data)
 }
 
 /**
+ * gowl_ipc_flatten_lines:
+ * @text: (inout): a string to put on one line, modified in place
+ *
+ * Replaces every CR and LF in @text with a space.
+ *
+ * Returns: (transfer none): @text
+ */
+gchar *
+gowl_ipc_flatten_lines(gchar *text)
+{
+	gchar *p;
+
+	if (text == NULL)
+		return NULL;
+	for (p = text; *p != '\0'; p++) {
+		if (*p == '\n' || *p == '\r')
+			*p = ' ';
+	}
+	return text;
+}
+
+/**
  * gowl_ipc_push_event:
  * @self: the IPC server
  * @format: printf-style format string for the event line
@@ -1794,6 +1816,11 @@ gowl_ipc_push_event(GowlIpc *self, const gchar *format, ...)
 		g_free(body);
 		body = valid;
 	}
+	/* And it must stay ONE line.  A title of "x\nEVENT lock unlocked"
+	 * -- any client sets its own -- or a gowl.command line holding a
+	 * newline went out with it intact, and every text subscriber read
+	 * a second, forged event.  CR too, for readers that split on it. */
+	gowl_ipc_flatten_lines(body);
 
 	self->depth++;
 

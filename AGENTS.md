@@ -80,7 +80,9 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   presenting puts it on the selected monitor's tags, focused; a pid named
   before its window maps makes it map staged; an every-window entry (what
   a program gowl-hop moves in gets) stages each window until one is
-  presented, and a forgotten one stages nothing
+  presented, and a forgotten one stages nothing; a staged window's popup
+  stays on its stage, its idle inhibitor does not count, and a window
+  asked for when every stage is taken maps minimized and unfocused
 - `test-interactive-resize` -- A real Wayland client that can hold
   its acks: while it holds, fifty resize motion events send ONE
   configure (the old core sent fifty, plus one per commit); when it
@@ -127,13 +129,30 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   xdg-foreign, text-input, input-method); then the dpms timer powers the
   headless output off, input powers it on, an explicit `output-power off'
   survives the key release that follows it, and `xkb-layout: us,de` gives
-  two layouts that `switch-layout` steps through with the signal
+  two layouts that `switch-layout` steps through with the signal; a
+  window embedded or adopted as an overlay after map leaves the taskbar
+  (foreign-toplevel) and comes back when released, an embedded window
+  cannot go fullscreen, and tags follow `tag-count` on every route
+  (keybind, IPC `view`, `view_tags`, `gowl_monitor_set_tags`)
+- `test-ext-workspace` -- ext-workspace-v1 against a raw client on the
+  test's own thread (a bar): `activate` switches and deactivates the
+  workspace left (it once read the workspace id as a pointer -- a
+  SIGSEGV per click), handles and the group the client destroys are
+  forgotten, `stop` destroys the manager after `finished`, a removed
+  workspace leaves the group first, a new active workspace is announced
+  active, and the compositor going with a bar bound touches no freed
+  manager (the use-after-frees show under valgrind)
 - `test-ipc` -- The IPC socket end to end: a plain socket client against
   a headless compositor gets one line back per line sent -- JSON for
   `clients`/`monitors`/`tags`, OK/ERROR for `view`/`action`/`dispatch`,
   `ERROR unknown command` for nonsense -- and a subscriber sees `EVENT
   mode` and `EVENT power` lines.  Before the handler existed the socket
   answered nothing at all
+- `test-gowl-msg` -- the real `gowl-msg` against a socket that reads and
+  never answers: a blank command or one holding a newline is a usage
+  error that connects nowhere, a JSON-RPC notification is sent and not
+  waited for, and anything else gives up after `--timeout` (exit 3).
+  It used to wait forever
 - `test-tag-transition` -- Which tag transition runs: the tour is the
   fixed canonical order whatever order modules registered in, Super+:
   steps round the loaded ones and `random` with a toast, an unknown name
@@ -309,6 +328,13 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   the evdev-to-xkb `+8` offset (getting it wrong types a *different
   letter*, silently), Shift/Ctrl/Alt actually modifying, and local and
   remote modifiers composing on one state
+- `test-seat-injection` -- synthetic keys as a real client receives them
+  (keys, modifiers, locks, keymap): `gowl_seat_send_key()` takes XKB
+  codes (9 is Escape), `gowl_seat_send_text()` shifts through
+  wl_keyboard.modifiers, injected keys never inherit Caps Lock, a
+  virtual keyboard's keys arrive in its own keymap with its modifiers,
+  the embedder's key intercept runs under a shortcuts inhibitor, and a
+  release follows its press past an input method's keyboard grab
 - `test-input-recorder` -- Input recording: consent gate, bounded ring,
   motion coalescing, self-stop deadline, secret-suppression policy,
   payload shape, and the config-to-recorder wiring
@@ -328,7 +354,8 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
 - `test-broadcast-delivery` -- broadcasting end to end against real
   Wayland toplevels with a keyboard and pointer plugged in through the
   backend: toggle, mirror, translate + `local: block`, held keys released
-  on off and on panic, round-robin, focus keys, a scaled click
+  on off and on panic, round-robin, focus keys, a scaled click, a
+  stagger stopped midway dropping the presses not yet sent
 - `test-broadcast-x11` -- keys into X11 windows without focus: the seat
   route misses them (Xwayland routes by X focus), the confirmed activate
   route reaches them, batches, macros' targeted text, and the module
@@ -407,7 +434,10 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   remaps holding a modifier across physical ones, Caps Lock layers that
   never toggle, actions, modes, timers, hooks, input hooks, functions,
   scripts rebuilt and taken back, faults contained, IPC, JSON-RPC and
-  `org.gowl.Hotkey1` under GTestDBus
+  `org.gowl.Hotkey1` under GTestDBus; what a Send holds released by
+  hotkey-cancel and by the lock, nothing typed while locked, an input
+  hook's release, re-enabling (timers, modes, the swallowed table) and a
+  hi-res wheel's v120 parts adding up to a notch
 - `test-bar-gabbrev` -- the bar's gabbrev widget fed the module's replies:
   muted when off or absent, a count while expansions resolve, rows that
   cancel a job or accept a suggestion, `x' dismissing only a suggestion,

@@ -13,7 +13,7 @@ gowl-msg -s                     # text events: "EVENT focus 12", "EVENT mode res
 | Command | Reply |
 |---|---|
 | `clients`, `focused`, `monitors`, `profile`, `tags [OUTPUT]`, `layouts`, `keybinds` | JSON |
-| `layout [NAME]`, `mode [NAME]`, `keyboard-layout [next\|prev\|N]` | read, or set then read |
+| `layout [NAME]`, `mode [NAME]`, `keyboard-layout [next\|prev\|N]` | read, or set then read; a mode no bind or module declares is `ERROR` (so is `action mode NAME`), and a reload that drops the mode in force returns to `default` |
 | `focus ID`, `close ID`, `view TAGMASK [OUTPUT]` | OK / ERROR |
 | `dispatch KEY`, `action NAME [ARG]` | run a binding / an action |
 | `power on\|off\|toggle`, `hdr [on\|off\|toggle] [OUTPUT]`, `hdr-state [OUTPUT]`, `crt [on\|off\|toggle]` | OK on/off |
@@ -40,4 +40,4 @@ An unknown command answers `ERROR unknown command 'X'`. `gowl-msg help` prints t
 
 ## Text events
 
-`EVENT client-added ID APP_ID`, `client-removed ID`, `focus ID`, `title TEXT`, `tags OUTPUT ACTIVE OCCUPIED 0 ACTIVE` (keybind paths only), `layout OUTPUT SYMBOL`, `mode NAME`, `keymap INDEX NAME`, `power OUTPUT on|off`, `profile NAME`, `monitor-added|removed OUTPUT`, `lock locked|unlocked`, `pointer-confine ...`, `crt on|off`, `backdrop STYLE`, `command LINE`, and module events. The wire protocol's events carry all of these structured, plus `window.changed`, `tags.changed` from every source, `layout.changed` and `monitor.changed`.
+Every event is one line: CR/LF inside one (a title, a `gowl.command` line) is sent as a space. `EVENT client-added ID APP_ID`, `client-removed ID`, `focus ID`, `title TEXT`, `tags OUTPUT ACTIVE OCCUPIED 0 ACTIVE` (keybind paths only), `layout OUTPUT SYMBOL`, `mode NAME`, `keymap INDEX NAME`, `power OUTPUT on|off`, `profile NAME`, `monitor-added|removed OUTPUT`, `lock locked|unlocked`, `pointer-confine ...`, `crt on|off`, `backdrop STYLE`, `command LINE`, and module events. The wire protocol's events carry all of these structured, plus `window.changed`, `tags.changed` from every source, `layout.changed` and `monitor.changed`.

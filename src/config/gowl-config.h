@@ -2926,8 +2926,10 @@ gint         gowl_config_get_shadow_offset_x (GowlConfig *self);
 gint         gowl_config_get_shadow_offset_y (GowlConfig *self);
 const gchar *gowl_config_get_shadow_color (GowlConfig *self);
 
-/* gowl has nine tags (TAGMASK in gowl-compositor.c), and anything keyed
- * by tag is sized by this rather than by a literal. */
+/* Per-tag settings (per-tag wallpaper, expo) are kept for the first
+ * nine tags, and anything keyed by tag that way is sized by this rather
+ * than by a literal.  The tags themselves follow `tag-count' (up to
+ * GOWL_MAX_TAGS; gowl_compositor_get_tag_mask()). */
 #define GOWL_CONFIG_MAX_TAGS 9
 
 /* --- Per-tag wallpaper (modules/wallpaper) ---

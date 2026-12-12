@@ -39,7 +39,11 @@
  * hotstrings and X hotstrings through the real gabbrev; every IPC
  * command's OK and ERROR; the JSON-RPC methods registered when the IPC
  * server arrives and gone when the module is switched off; and a remap
- * target released when the module is.
+ * target released when the module is.  Then what must not stay held or
+ * lost: a Send's {Ctrl down} released by hotkey-cancel and by the lock,
+ * timer and hook Sends skipped while locked, an input hook's release
+ * eaten with its press, timers and modes back after re-enabling with no
+ * stale swallowed key, and a hi-res wheel's parts adding up to a notch.
  */
 
 #include <glib.h>
@@ -1516,6 +1520,232 @@ test_dbus(
 	g_setenv("XDG_RUNTIME_DIR", runtime, TRUE);
 }
 
+/* ── Held keys, re-enabling, the wheel, the lock ───────────────────── */
+
+/* The modifiers the seat holds now (the keyboard group's state) */
+static guint32
+seat_mods(Bench *b)
+{
+	return wlr_keyboard_get_modifiers(&b->r.compositor->wlr_kb_group->keyboard);
+}
+
+/* Whether window 0 saw a release of @code since reset_keys() */
+static gboolean
+released_in(
+	Bench   *b,
+	guint32  code
+){
+	gboolean seen = FALSE;
+	gint i;
+
+	pump(&b->r, 20);
+	g_mutex_lock(&b->r.client.lock);
+	for (i = 0; i < b->r.client.n_keys; i++) {
+		KeySeen *k = &b->r.client.keys[i];
+
+		if (k->window == 0 && k->state == 0 && k->key == code)
+			seen = TRUE;
+	}
+	g_mutex_unlock(&b->r.client.lock);
+	return seen;
+}
+
+/*
+ * hotkey-cancel in the middle of `{Ctrl down}{Sleep 400}{Ctrl up}'
+ * releases the Ctrl the Send pressed.  It used to free the plan and
+ * leave Ctrl held in the seat: every later key a Ctrl+key.
+ */
+static void
+test_cancel_releases_held(
+	Bench         *b,
+	gconstpointer  data
+){
+	(void)data;
+	BENCH_UP(b);
+	add(b, "{key: F9, do: {send: \"{Ctrl down}{Sleep 400}{Ctrl up}\"}}");
+	tap(b, KEY_F9);
+	g_assert_true(pressed_in(b, 0, KEY_LEFTCTRL));
+	g_assert_cmpuint(seat_mods(b) & WLR_MODIFIER_CTRL, !=, 0);
+	command_ok(b, "hotkey-cancel");
+	pump(&b->r, 30);
+	g_assert_cmpuint(seat_mods(b) & WLR_MODIFIER_CTRL, ==, 0);
+	g_assert_true(released_in(b, KEY_LEFTCTRL));
+	g_assert_cmpuint(b->r.client.mods & WLR_MODIFIER_CTRL, ==, 0);
+	/* and the plan is gone: no late `{Ctrl up}' or anything after it */
+	pump(&b->r, 500);
+	g_assert_cmpuint(seat_mods(b) & WLR_MODIFIER_CTRL, ==, 0);
+	/* a `mouse down' waiting for its up is let go the same way */
+	add(b, "{key: F10, do: {mouse: down, button: right}}");
+	tap(b, KEY_F10);
+	pump(&b->r, 30);
+	g_assert_cmpuint(b->r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 1);
+	command_ok(b, "hotkey-cancel");
+	pump(&b->r, 30);
+	g_assert_cmpuint(b->r.compositor->wlr_seat->pointer_state.button_count,
+	                 ==, 0);
+}
+
+/*
+ * An input hook that ends on a press (its length) hands the release of
+ * that key to the module: eaten like its press, never sent alone, and
+ * never left behind to eat the same key's release in the next hook.
+ */
+static void
+test_input_hook_release(
+	Bench         *b,
+	gconstpointer  data
+){
+	(void)data;
+	BENCH_UP(b);
+	add(b, "hotkeys:\n"
+	       "  - {key: F8, do: [{input: one, length: 1}, {custom: one-done}]}\n"
+	       "  - {key: F7, do: [{input: two, visible: true, length: 5}, "
+	       "{custom: two-done}]}\n");
+	tap(b, KEY_F8);
+	pump(&b->r, 30);
+	reset_keys(&b->r);
+	tap(b, KEY_X);
+	g_assert_true(await_custom(b, "one-done", 1000));
+	/* neither half of the x reached the window */
+	g_assert_false(pressed_in(b, 0, KEY_X));
+	g_assert_false(released_in(b, KEY_X));
+	/* a visible hook next: x goes through, press AND release */
+	tap(b, KEY_F7);
+	pump(&b->r, 30);
+	reset_keys(&b->r);
+	tap(b, KEY_X);
+	g_assert_true(pressed_in(b, 0, KEY_X));
+	g_assert_true(released_in(b, KEY_X));
+	command_ok(b, "hotkey-input-stop");
+}
+
+/*
+ * Switching the module off and on again brings back what switching it
+ * off took away: timers run, modes are declared, hotstrings are back.
+ */
+static void
+test_reenable(
+	Bench         *b,
+	gconstpointer  data
+){
+	GowlModule *hk;
+
+	(void)data;
+	BENCH_UP(b);
+	add(b, "modes:\n  resize:\n    hotkeys: [{key: Esc, do: {mode: default}}]\n"
+	       "timers: [{id: tick, every: 40, do: {custom: tick}}]\n");
+	pump(&b->r, 150);
+	g_assert_cmpuint(count_custom(b, "tick"), >=, 1);
+	g_assert_true(gowl_compositor_key_mode_is_declared(b->r.compositor,
+	                                                   "resize"));
+	hk = gowl_module_manager_find_module(b->r.modules, "hotkey");
+	gowl_module_deactivate(hk);
+	g_assert_false(gowl_compositor_key_mode_is_declared(b->r.compositor,
+	                                                    "resize"));
+	gowl_module_activate(hk);
+	g_ptr_array_set_size(b->custom, 0);
+	pump(&b->r, 300);
+	g_assert_cmpuint(count_custom(b, "tick"), >=, 2);
+	g_assert_true(gowl_compositor_key_mode_is_declared(b->r.compositor,
+	                                                   "resize"));
+}
+
+/*
+ * A key's press taken by the module while it is switched off keeps no
+ * entry that eats the key's release after it is switched on again.
+ */
+static void
+test_reenable_forgets_swallowed(
+	Bench         *b,
+	gconstpointer  data
+){
+	GowlModule *hk;
+
+	(void)data;
+	BENCH_UP(b);
+	/* the suspend key (Super+Shift+Pause): its press is the module's */
+	key(b, KEY_LEFTMETA, TRUE);
+	key(b, KEY_LEFTSHIFT, TRUE);
+	key(b, KEY_PAUSE, TRUE);
+	hk = gowl_module_manager_find_module(b->r.modules, "hotkey");
+	gowl_module_deactivate(hk);
+	key(b, KEY_PAUSE, FALSE);
+	key(b, KEY_LEFTSHIFT, FALSE);
+	key(b, KEY_LEFTMETA, FALSE);
+	gowl_module_activate(hk);
+	command_ok(b, "hotkey-suspend off");
+	reset_keys(&b->r);
+	tap(b, KEY_PAUSE);
+	g_assert_true(pressed_in(b, 0, KEY_PAUSE));
+	g_assert_true(released_in(b, KEY_PAUSE));
+}
+
+/*
+ * A hi-res wheel sends parts of a notch (v120 = 30 is a quarter).  Four
+ * of them are one WheelUp, not twenty.
+ */
+static void
+test_hires_wheel(
+	Bench         *b,
+	gconstpointer  data
+){
+	gint i;
+
+	(void)data;
+	BENCH_UP(b);
+	add(b, "{key: WheelUp, do: {custom: up}}");
+	wheel(b, -30);
+	pump(&b->r, 50);
+	g_assert_cmpuint(count_custom(b, "up"), ==, 0);
+	for (i = 0; i < 3; i++)
+		wheel(b, -30);
+	pump(&b->r, 50);
+	g_assert_cmpuint(count_custom(b, "up"), ==, 1);
+	/* a whole notch at once, as a plain wheel sends it */
+	wheel(b, -120);
+	pump(&b->r, 50);
+	g_assert_cmpuint(count_custom(b, "up"), ==, 2);
+}
+
+/*
+ * Locked, nothing types: a Send in flight stops and lets go of what it
+ * held, and a timer's or a hook's Send is skipped (the rest of their
+ * actions still run).
+ */
+static void
+test_locked_no_typing(
+	Bench         *b,
+	gconstpointer  data
+){
+	(void)data;
+	BENCH_UP(b);
+	add(b, "{key: F9, do: {send: \"{Ctrl down}{Sleep 400}{Ctrl up}\"}}");
+	tap(b, KEY_F9);
+	pump(&b->r, 50);
+	g_assert_cmpuint(seat_mods(b) & WLR_MODIFIER_CTRL, !=, 0);
+	gowl_compositor_set_locked(b->r.compositor, TRUE);
+	pump(&b->r, 20);
+	g_assert_cmpuint(seat_mods(b) & WLR_MODIFIER_CTRL, ==, 0);
+	gowl_compositor_set_locked(b->r.compositor, FALSE);
+	pump(&b->r, 20);
+
+	/* a hook on the lock, and a timer that fires while locked */
+	add(b, "on:\n"
+	       "  lock: [{send: \"{Shift down}\"}, {custom: lock-hook}]\n"
+	       "timers: [{id: idle, every: 40, delay: 150, "
+	       "do: [{send: \"{Ctrl down}\"}, {custom: idle-tick}]}]\n");
+	gowl_compositor_set_locked(b->r.compositor, TRUE);
+	g_assert_true(await_custom(b, "lock-hook", 1000));
+	g_assert_true(await_custom(b, "idle-tick", 1000));
+	pump(&b->r, 50);
+	g_assert_cmpuint(seat_mods(b)
+	                 & (WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT), ==, 0);
+	gowl_compositor_set_locked(b->r.compositor, FALSE);
+	command_ok(b, "hotkey-timer-disable idle");
+	command_ok(b, "hotkey-cancel");
+}
+
 int
 main(
 	int    argc,
@@ -1555,6 +1785,12 @@ main(
 	T("json-rpc", test_json_rpc);
 	T("scripts", test_scripts);
 	T("dbus", test_dbus);
+	T("cancel-releases-held", test_cancel_releases_held);
+	T("input-hook-release", test_input_hook_release);
+	T("reenable", test_reenable);
+	T("reenable-forgets-swallowed", test_reenable_forgets_swallowed);
+	T("hires-wheel", test_hires_wheel);
+	T("locked-no-typing", test_locked_no_typing);
 #undef T
 
 	{

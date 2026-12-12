@@ -24,6 +24,7 @@
 
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <string.h>
 #include <wayland-client-core.h>
@@ -31,6 +32,7 @@
 #include <wayland-server-core.h>
 #include <wlr/backend/headless.h>
 #include <wlr/backend/multi.h>
+#include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output.h>
 
 #include "gowl-input-capture-v1-client-protocol.h"
@@ -396,10 +398,54 @@ test_unchanged_layout_is_quiet(void)
 	rig_down(&r);
 }
 
+/*
+ * An inject object that goes away lets go of what it held.  A KVM
+ * sender that dropped the connection mid-chord used to leave its Ctrl
+ * depressed in the keyboard group's xkb state -- shared with the real
+ * keyboard, so every local key arrived as Ctrl+key -- and its button in
+ * the compositor's held set, keeping the pointer in an implicit grab;
+ * both until the same key or button was pressed again here.
+ */
+static void
+test_inject_released_on_destroy(void)
+{
+	struct zgowl_input_inject_v1 *inject;
+	struct wlr_keyboard *kb;
+	Rig r;
+
+	if (!rig_up(&r)) {
+		g_test_skip("no headless compositor here");
+		return;
+	}
+	kb = &r.compositor->wlr_kb_group->keyboard;
+
+	inject = zgowl_input_capture_manager_v1_create_inject(r.c.manager);
+	zgowl_input_inject_v1_key(inject, KEY_LEFTCTRL, 1);
+	zgowl_input_inject_v1_key(inject, KEY_LEFTSHIFT, 1);
+	zgowl_input_inject_v1_key(inject, KEY_LEFTSHIFT, 0);
+	zgowl_input_inject_v1_button(inject, BTN_LEFT, 1);
+	zgowl_input_inject_v1_frame(inject);
+	pump(&r, 100);
+	g_assert_cmpuint(wlr_keyboard_get_modifiers(kb) & WLR_MODIFIER_CTRL,
+	                 ==, WLR_MODIFIER_CTRL);
+	g_assert_cmpuint(wlr_keyboard_get_modifiers(kb) & WLR_MODIFIER_SHIFT,
+	                 ==, 0);
+	g_assert_cmpuint(r.compositor->held_count, ==, 1);
+
+	zgowl_input_inject_v1_destroy(inject);
+	pump(&r, 100);
+	g_assert_cmpuint(wlr_keyboard_get_modifiers(kb) & WLR_MODIFIER_CTRL,
+	                 ==, 0);
+	g_assert_cmpuint(r.compositor->held_count, ==, 0);
+	rig_down(&r);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/input-capture/inject/released-on-destroy",
+	                test_inject_released_on_destroy);
 	g_test_add_func("/input-capture/zones/rotation",
 	                test_rotation_reaches_the_session);
 	g_test_add_func("/input-capture/zones/hotplug",

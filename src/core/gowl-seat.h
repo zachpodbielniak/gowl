@@ -119,10 +119,11 @@ void      gowl_seat_set_focused_client (GowlSeat *self,
 /**
  * gowl_seat_send_key:
  * @self: a #GowlSeat
- * @keycode: the XKB keycode to inject
+ * @keycode: the XKB keycode to inject (evdev + 8: 9 is Escape)
  * @pressed: %TRUE for press, %FALSE for release
  *
- * Inject a synthetic key event to the focused surface.
+ * Inject a synthetic key event to the focused surface, in the keyboard
+ * group's keymap.  A keycode below 8 has no evdev code and is ignored.
  */
 void      gowl_seat_send_key            (GowlSeat     *self,
                                           guint32       keycode,
@@ -134,7 +135,10 @@ void      gowl_seat_send_key            (GowlSeat     *self,
  * @text: UTF-8 text to type
  *
  * Inject synthetic key events to type @text character-by-character
- * on the focused surface.
+ * on the focused surface.  Each key goes with the modifiers and the
+ * layout that produce its character (a wl_keyboard.modifiers of its
+ * own), never with a locked Caps Lock; the real modifiers are put back
+ * afterwards.
  */
 void      gowl_seat_send_text           (GowlSeat     *self,
                                           const gchar  *text);
@@ -221,7 +225,12 @@ gint      gowl_seat_open_primary_selection (GowlSeat  *self);
  * Reads to end of stream and closes @fd.  Touches no compositor
  * state, so it needs no lock and should be called without one.
  *
- * Returns: (transfer full) (nullable): the text, or %NULL if empty
+ * Bounded: a source that offers more than
+ * %GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES, or is still writing
+ * %GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS after the read began, fails it.
+ *
+ * Returns: (transfer full) (nullable): the text, or %NULL if empty,
+ *   too large or too slow
  */
 gchar    *gowl_seat_read_selection_fd   (gint          fd);
 
@@ -443,6 +452,19 @@ gboolean  gowl_seat_read_primary_selection_async (
  * instead of keeping the watch, the buffer and the caller waiting.
  */
 #define GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS (5000)
+
+/**
+ * GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS:
+ *
+ * How long gowl gives a reader to take all of one of gowl's own
+ * clipboard or primary-selection payloads: 30 seconds.  A reader that
+ * keeps the pipe open and stops reading has it closed under it then,
+ * rather than pinning the write (and its payload) for good.  The
+ * synchronous read (gowl_seat_read_selection_fd()) is bounded by
+ * %GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS and
+ * %GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES, like the asynchronous one.
+ */
+#define GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS (30000)
 
 /**
  * GowlSeatClipboardRead:

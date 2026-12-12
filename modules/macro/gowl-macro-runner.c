@@ -278,6 +278,8 @@ handle_done(
 	if (!g_hash_table_contains(self->runs, GUINT_TO_POINTER(run->id)))
 		return;
 	if (run->signo != 0) {
+		if (self->compositor != NULL)
+			gowl_macro_context_release_held(run->ctx);
 		if (self->cb->journal != NULL)
 			self->cb->journal(self->module, run->name, FALSE);
 		if (self->cb->faulted != NULL)
@@ -515,6 +517,8 @@ gowl_macro_runner_shutdown(GowlMacroRunner *self)
 			wl_event_source_remove(run->timer);
 			run->timer = NULL;
 		}
+		if (self->compositor != NULL)
+			gowl_macro_context_release_held(run->ctx);
 	}
 	g_hash_table_remove_all(self->runs);
 	if (self->efd_source != NULL) {
@@ -537,6 +541,10 @@ run_finish(
 		wl_event_source_remove(run->timer);
 		run->timer = NULL;
 	}
+	/* A drag cut short (macro-stop, the stop key, a recording whose
+	 * button-up was never reached) lets go of its button */
+	if (self->compositor != NULL)
+		gowl_macro_context_release_held(run->ctx);
 	if (self->cb->journal != NULL)
 		self->cb->journal(self->module, run->name, FALSE);
 	if (self->cb->finished != NULL)
@@ -567,7 +575,7 @@ on_timeline_tick(gpointer data)
 			run_unref(run);
 			return 0;
 		}
-		gowl_macro_step_execute(run->runner->compositor, step);
+		gowl_macro_context_execute_step(run->ctx, step);
 		gowl_macro_step_free(step);
 	}
 	run_finish(run, gowl_macro_is_cancelled(run->ctx));

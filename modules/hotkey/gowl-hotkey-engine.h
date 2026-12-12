@@ -123,6 +123,8 @@ void      hk_engine_reset           (HkEngine     *e,
 
 gboolean  hk_engine_key_is_down     (HkEngine     *e,
                                      const GowlHotkeyInput *input);
+gboolean  hk_engine_user_holds_key  (HkEngine     *e,
+                                     guint32       keycode);
 guint     hk_engine_n_held          (HkEngine     *e);
 const gchar *hk_engine_get_prior    (HkEngine     *e,
                                      gint64       *time_ms);

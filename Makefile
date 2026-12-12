@@ -617,6 +617,10 @@ $(OUTDIR)/test-animation-scene: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs pix
 # test-ipc speaks to the headless compositor's socket as a plain client.
 $(OUTDIR)/test-ipc: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs gio-unix-2.0 json-glib-1.0)
 $(OBJDIR)/tests/test-ipc.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0 json-glib-1.0)
+# test-gowl-msg runs the real gowl-msg against a socket that never answers.
+$(OUTDIR)/test-gowl-msg: $(OUTDIR)/gowl-msg
+$(OUTDIR)/test-gowl-msg: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs gio-unix-2.0)
+$(OBJDIR)/tests/test-gowl-msg.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0) -DGOWL_TEST_GOWL_MSG='"$(abspath $(OUTDIR)/gowl-msg)"'
 $(OBJDIR)/tests/test-file-transfer.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0)
 $(OUTDIR)/test-file-transfer: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs gio-unix-2.0)
 
@@ -626,6 +630,17 @@ $(OUTDIR)/test-file-transfer: TEST_LDFLAGS += $(shell $(PKG_CONFIG) --libs gio-u
 # client-side protocol code as well.
 $(OUTDIR)/test-protocols: $(OBJDIR)/bar/xdg-shell-protocol.o
 $(OBJDIR)/tests/test-protocols.o: xdg-shell-client-protocol.h
+
+# test-ext-workspace is a bar: a raw ext-workspace-v1 client on the
+# test's own thread.  The interfaces come from the same private code
+# libgowl is built with; only the client header is generated for it.
+$(OUTDIR)/test-ext-workspace: $(OBJDIR)/ext-workspace-v1-protocol.o
+$(OBJDIR)/tests/test-ext-workspace.o: ext-workspace-v1-client-protocol.h
+$(OUTDIR)/test-ext-workspace: TEST_LDFLAGS += $(OBJDIR)/ext-workspace-v1-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-ext-workspace.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+ext-workspace-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/staging/ext-workspace/ext-workspace-v1.xml $@
 
 # test-lock-input is a real ext-session-lock-v1 client in a headless
 # compositor: it takes the lock and has to receive an injected key.
@@ -675,6 +690,12 @@ $(OUTDIR)/test-macro-targeted-key $(OUTDIR)/test-macro-examples: $(OBJDIR)/tests
 $(OBJDIR)/tests/test-macro-targeted-key.o $(OBJDIR)/tests/test-macro-examples.o: xdg-shell-client-protocol.h tests/macro-test-client.h
 $(OUTDIR)/test-macro-targeted-key $(OUTDIR)/test-macro-examples: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-macro-targeted-key.o $(OBJDIR)/tests/test-macro-examples.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+# test-seat-injection is the same client, recording the modifiers, the
+# locks and the keymap every synthetic key arrived under.
+$(OUTDIR)/test-seat-injection: $(OBJDIR)/tests/xdg-shell-protocol.o
+$(OBJDIR)/tests/test-seat-injection.o: xdg-shell-client-protocol.h tests/macro-test-client.h
+$(OUTDIR)/test-seat-injection: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-seat-injection.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 # test-broadcast-delivery: the same client (now also recording clicks),
 # three toplevels, a keyboard and a pointer plugged in through the
 # backend, and the real broadcast.so.
@@ -1017,10 +1038,24 @@ $(OBJDIR)/tests/test-lifecycle.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags 
 $(OBJDIR)/tests/wlr-layer-shell-unstable-v1-protocol.o: wlr-layer-shell-unstable-v1-protocol.c wlr-layer-shell-unstable-v1-client-protocol.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
-$(OUTDIR)/test-stage: $(OBJDIR)/tests/xdg-shell-protocol.o
-$(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h
-$(OUTDIR)/test-stage: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+# test-stage also takes an idle inhibitor (a staged window's must not
+# count), so it links the idle-inhibit client code.
+STAGE_PROTO := $(OBJDIR)/tests/xdg-shell-protocol.o \
+               $(OBJDIR)/tests/idle-inhibit-unstable-v1-protocol.o
+$(OUTDIR)/test-stage: $(STAGE_PROTO)
+$(OBJDIR)/tests/test-stage.o: xdg-shell-client-protocol.h \
+                              idle-inhibit-unstable-v1-client-protocol.h
+$(OUTDIR)/test-stage: TEST_LDFLAGS += $(STAGE_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-stage.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+idle-inhibit-unstable-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml $@
+idle-inhibit-unstable-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml $@
+$(OBJDIR)/tests/idle-inhibit-unstable-v1-protocol.o: idle-inhibit-unstable-v1-protocol.c idle-inhibit-unstable-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 # The floating desktop's state machine, file format, placement and app
 # catalog, compiled straight into the test the way the remap engine is:
 # no compositor, every transition driven from a plain struct.

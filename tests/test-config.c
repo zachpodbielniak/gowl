@@ -20,6 +20,7 @@
 #include "config/gowl-keybind.h"
 #include "gowl-enums.h"
 #include <glib/gstdio.h>
+#include <math.h>
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -741,6 +742,81 @@ test_config_unknown_keys_are_counted(void)
 	/* A clean load resets the count. */
 	g_assert_true(load_yaml_from_string(config, "sloppyfocus: false\n", &err));
 	g_assert_cmpuint(gowl_config_get_problem_count(config), ==, 0);
+	g_object_unref(config);
+}
+
+/*
+ * The mistakes --check-config and a reload's reply used to miss: each
+ * only warned (or, for an out-of-range number, logged a GLib CRITICAL
+ * from g_object_set), so a config holding all of these said "config
+ * ok".  Every one is now a counted problem, and none takes effect.  An
+ * unknown action in `keybinds:' was also bound as `none', which the
+ * dispatcher treats as handled: the chord reached no application.
+ */
+static void
+test_config_mistakes_are_counted(void)
+{
+	GowlConfig *config;
+	GError *err = NULL;
+	const GowlMonitorConfig *mc;
+	GArray *binds;
+	guint i;
+	const gchar *yaml =
+		"tag-count: 99\n"                     /* 1: out of range */
+		"mfact: 2.0\n"                        /* 2: out of range */
+		"window-backdrop: frosted\n"          /* 3: unknown style */
+		"magnifier-step: nan\n"               /* 4: not finite */
+		"scroll-column-width: inf\n"          /* 5: not finite */
+		"keybinds:\n"
+		"  \"Super+Retrun\": { action: zoom }\n"       /* 6 */
+		"  \"Ctrl+c\": { action: kill_clinet }\n"      /* 7 */
+		"  \"Super+y\": { arg: \"x\" }\n"              /* 8 */
+		"mousebinds:\n"
+		"  \"Super+Buton1\": { action: zoom }\n"       /* 9 */
+		"gestures:\n"
+		"  \"swipe-sideways-3\": { action: zoom }\n"   /* 10 */
+		"monitors:\n"
+		"  DP-1:\n"
+		"    transform: sideways\n"                /* 11 */
+		"    x: 2147480000\n"                      /* 12 */
+		"    scale: 0.001\n"                       /* 13 */
+		"    refresh: nan\n";                      /* 14: read as 0 */
+
+	GLogLevelFlags fatal;
+
+	config = gowl_config_new();
+	/* Every one of them warns, some from the key parsers themselves
+	 * ("gowl_mousebind_parse: ..."): let the warnings through, as
+	 * test_tag_wallpapers_bad_keys does.  A CRITICAL stays fatal --
+	 * the old g_object_set() of an out-of-range number was one. */
+	fatal = g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+	g_assert_true(load_yaml_from_string(config, yaml, &err));
+	g_assert_no_error(err);
+	g_log_set_always_fatal(fatal);
+
+	g_assert_cmpuint(gowl_config_get_problem_count(config), ==, 14);
+
+	/* Refused values left the defaults alone. */
+	g_assert_cmpint(gowl_config_get_tag_count(config), ==, 9);
+	g_assert_cmpfloat(gowl_config_get_mfact(config), <=, 0.95);
+	g_assert_true(isfinite(gowl_config_get_magnifier_step(config)));
+	g_assert_true(isfinite(gowl_config_get_scroll_column_width(config)));
+
+	/* The unknown action is not bound at all. */
+	binds = gowl_config_get_keybinds(config);
+	for (i = 0; binds != NULL && i < binds->len; i++) {
+		GowlKeybindEntry *kb = &g_array_index(binds, GowlKeybindEntry, i);
+
+		g_assert_false(kb->keysym == XKB_KEY_c
+		               && kb->modifiers == GOWL_KEY_MOD_CTRL);
+	}
+
+	mc = gowl_config_get_monitor_config(config, "DP-1");
+	g_assert_nonnull(mc);
+	g_assert_cmpint(mc->transform, ==, -1);
+	g_assert_cmpint(mc->x, ==, G_MININT);
+	g_assert_cmpfloat(mc->scale, ==, 0.0);
+	g_assert_true(isfinite(mc->refresh));
 	g_object_unref(config);
 }
 
@@ -2027,6 +2103,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/config/rules/vocabulary", test_config_rule_vocabulary);
 	g_test_add_func("/config/unknown-keys-counted",
 	                test_config_unknown_keys_are_counted);
+	g_test_add_func("/config/mistakes-are-counted",
+	                test_config_mistakes_are_counted);
 	g_test_add_func("/config/set-properties", test_config_set_properties);
 	g_test_add_func("/config/generate-yaml", test_config_generate_yaml);
 	g_test_add_func("/config/add-rule", test_config_add_rule);

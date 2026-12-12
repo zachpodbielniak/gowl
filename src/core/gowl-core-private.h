@@ -850,6 +850,16 @@ struct _GowlCompositor {
 	 */
 	gboolean             inside_foreign_session;
 #endif
+
+	/*
+	 * The window on_client_map() is in the middle of mapping, else
+	 * NULL.  Its rules, hints and embedder may embed it before the map
+	 * path lists it; gowl_foreign_toplevel_client_relist() leaves such
+	 * a window to the map path, or it would announce `client-removed'
+	 * for a window never announced.  Kept last: modules read this
+	 * struct.
+	 */
+	GowlClient          *mapping_client;
 };
 
 /**
@@ -883,6 +893,16 @@ struct _GowlMonitor {
 	 * timer, as opposed to disabled by the lid policy: the output
 	 * stays in the layout with its clients, and comes straight back. */
 	gboolean powered_off;
+	/* The mode it ran at when it was powered off, so powering on
+	 * restores it rather than the preferred mode: a 1080p mode set
+	 * on a 4K panel (wlr-randr, kanshi) must survive a DPMS wake.
+	 * @power_mode is one of the output's own modes (they live as
+	 * long as it does), NULL for a custom mode, which is kept in
+	 * @power_width/@power_height/@power_refresh. */
+	struct wlr_output_mode *power_mode;
+	gint     power_width;
+	gint     power_height;
+	gint     power_refresh;
 	/* Adaptive sync as configured (`vrr' in monitors:), -1 unset, 0
 	 * off, 1 on, 2 on demand; and whether the last commit enabled it,
 	 * so on-demand only touches the output state on a change. */
@@ -1016,6 +1036,17 @@ struct _GowlMonitor {
 	gchar   *layout_symbol;
 
 	GowlCompositor *compositor;  /* back-reference (unowned) */
+
+	/*
+	 * The output's name, copied when the output goes.  on_monitor_destroy()
+	 * clears `wlr_output' (wlroots frees it as soon as that listener
+	 * returns), but a monitor-removed handler running later -- under
+	 * cmacs every Lisp handler is deferred to Emacs's thread, holding
+	 * only a ref on this object -- still needs to know WHICH output went.
+	 * gowl_monitor_get_name() answers from here once `wlr_output' is
+	 * NULL.  NULL while the output is alive.
+	 */
+	gchar   *gone_name;
 
 	/* per-monitor layer surfaces (GList of GowlLayerSurface*) */
 	GList   *layer_surfaces;
@@ -1159,6 +1190,11 @@ struct _GowlClient {
 	 * is the GowlStage that owns that output, NULL otherwise. */
 	gboolean isstaged;
 	gpointer stage;
+	/* Asked to map staged, but no stage could be had (every one taken,
+	 * or its output could not be made): it maps minimized instead,
+	 * never shown and never focused, and gowl_stage_announce_refused()
+	 * says so.  Only meaningful during on_client_map(). */
+	gboolean stage_refused;
 	/* Mapped down the X11 override-redirect (unmanaged) path.  Decided
 	 * once in on_client_map from the surface's override_redirect bit
 	 * and held until unmap: an X client may change that bit at any
@@ -1285,6 +1321,10 @@ struct _GowlSeat {
 	gpointer keyboard_group;     /* GowlKeyboardGroup* */
 	gpointer cursor;             /* GowlCursor* */
 };
+
+/* For tests: shortens the clipboard writer's overall limit
+   (GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS).  Returns the old one. */
+guint gowl_seat_set_clipboard_write_timeout_ms (guint ms);
 
 /**
  * struct _GowlKeyboardGroup:
@@ -1524,9 +1564,19 @@ gboolean gowl_text_input_grab_key          (GowlCompositor *self, struct wlr_key
                                             guint32 time_msec, guint32 keycode,
                                             guint32 state);
 gboolean gowl_text_input_grab_modifiers    (GowlCompositor *self, struct wlr_keyboard *kb);
+void     gowl_text_input_forget_presses    (GowlCompositor *self);
 gboolean gowl_text_input_has_virtual_keyboard(GowlCompositor *self);
 struct wlr_virtual_keyboard_manager_v1 *
          gowl_text_input_virtual_keyboard_manager(GowlCompositor *self);
+struct wlr_input_method_manager_v2 *
+         gowl_text_input_input_method_manager(GowlCompositor *self);
+/* A key from a virtual keyboard other than the input method's own: the
+ * key decision, synthetic, read in @kb's own keymap and state and
+ * forwarded with @kb (gowl-compositor.c). */
+void     gowl_compositor_handle_virtual_key(GowlCompositor *self,
+                                            struct wlr_keyboard *kb,
+                                            guint32 keycode, guint32 state,
+                                            guint32 time_msec);
 
 /* The one place the seat's capabilities are decided: gowl-compositor.c.
  * Called whenever something they depend on changes -- a device arrives,
@@ -1619,6 +1669,8 @@ void     gowl_client_detach_mirrors        (GowlClient *self);
 void     gowl_foreign_toplevel_init        (GowlCompositor *self);
 void     gowl_foreign_toplevel_client_map  (GowlCompositor *self, GowlClient *c);
 void     gowl_foreign_toplevel_client_unmap(GowlClient *c);
+void     gowl_foreign_toplevel_client_relist(GowlCompositor *self, GowlClient *c,
+                                             gboolean embed_changed);
 void     gowl_foreign_toplevel_client_title(GowlClient *c);
 void     gowl_foreign_toplevel_client_activated (GowlClient *c, gboolean activated);
 void     gowl_foreign_toplevel_client_fullscreen(GowlClient *c, gboolean fullscreen);
@@ -1632,6 +1684,7 @@ gboolean gowl_stage_owns_output            (GowlCompositor *self,
 gboolean gowl_stage_claim_on_map           (GowlCompositor *self, GowlClient *c,
                                             GowlClient *parent);
 void     gowl_stage_place_claimed          (GowlCompositor *self, GowlClient *c);
+void     gowl_stage_announce_refused       (GowlCompositor *self, GowlClient *c);
 void     gowl_stage_client_unmapped        (GowlCompositor *self, GowlClient *c);
 void     gowl_compositor_emit_stage_changed(GowlCompositor *self, GowlClient *c,
                                             const gchar *what, const gchar *note);

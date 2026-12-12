@@ -25,7 +25,7 @@ These are the main compositor objects, all =G_DECLARE_FINAL_TYPE= singletons or 
 | Type                | Description                                                                                                  |
 |---------------------+--------------------------------------------------------------------------------------------------------------|
 | =GowlCompositor=    | Main singleton. Owns the Wayland display, wlroots backend, renderer, allocator, and scene graph.             |
-| =GowlMonitor=       | Represents a physical output (monitor). Holds the wlr_output, layout geometry, tag state, and active layout. |
+| =GowlMonitor=       | Represents a physical output (monitor). Holds the wlr_output, layout geometry, tag state, and active layout. A monitor referenced past its unplug (a =monitor-removed= handler that kept it) is *gone*: its wlr_output is NULL, =gowl_monitor_get_name()= gives the name it had, every other accessor answers "nothing". |
 | =GowlClient=        | Represents a toplevel surface (window). Holds surface state, geometry, tags, floating/fullscreen state.      |
 | =GowlSeat=          | Represents the input seat. Manages keyboard, pointer, and touch state.                                       |
 | =GowlKeyboardGroup= | Keyboard group management. Handles XKB keymap and repeat settings.                                           |
@@ -463,7 +463,18 @@ Three things this needs from the compositor, each of which was missing:
   (=end_interactive()=; the window went on following the pointer behind
   the lock), and the pointer focus is resolved again, so the window that
   had it is sent leave at once instead of keeping it until the next
-  motion. Module pointer handlers hear no motion and no wheel while
+  motion. The keyboard focus is cleared BEFORE =locked= is set, on both
+  paths: the focus gate refuses every change while locked, so a clear
+  after it left the window behind the lock its keyboard, text input and
+  X focus (=/lifecycle/builtin-lock-clears-focus=). Every unlock path
+  ends in =lock_restore_input()=, which arranges the layers first so a
+  launcher that was open gets its keyboard grab back, and only then
+  focuses the top window (=/lifecycle/unlock-regrants-launcher=). Text
+  fields are neither read nor written while locked
+  (=gowl_compositor_read_text_field()= / =replace_text()= refuse; an
+  IME commit reaches only a lock surface), and a new window capture
+  (ext-image-copy-capture of a toplevel) is refused.
+  Module pointer handlers hear no motion and no wheel while
   locked, as they already heard no buttons: a wheel hotkey is a desktop
   action. =tests/test-pointer-grab.c= (=/pointer-grab/locked-...=,
   =/pointer-grab/lock-ends-a-move=) locks with no lock surface up and
@@ -606,17 +617,17 @@ and checks the ones applications give up silently without.
 | xdg-activation, xdg-output, wlr-output-management, fractional-scale, viewporter, presentation-time, wlr-gamma-control | gowl-compositor.c | |
 | linux-dmabuf, wl_drm, export-dmabuf, single-pixel-buffer, linux-drm-syncobj (explicit sync, when the renderer has timelines) | gowl-compositor.c | |
 | wlr-screencopy, ext-image-capture-source (outputs and toplevels), ext-image-copy-capture, ext-foreign-toplevel-list | gowl-capture-wlroots.c | |
-| wlr-foreign-toplevel-management | gowl-foreign-toplevel.c | one handle per managed window; activate obeys =focus-on-activate= |
+| wlr-foreign-toplevel-management | gowl-foreign-toplevel.c | one handle per managed window; activate obeys =focus-on-activate=; embedded, overlay and staged windows are not listed, and the handle follows the window when that changes after map (=gowl_foreign_toplevel_client_relist()=); fullscreen is refused for an embedded window |
 | cursor-shape, pointer-constraints, relative-pointer, pointer-gestures, virtual-pointer, tablet-v2 | gowl-compositor.c, gowl-tablet.c | |
-| text-input-v3, input-method-v2, virtual-keyboard | gowl-text-input.c | the relay, the keyboard grab, popups; virtual keyboards from the input method go straight to the focused surface, any other goes through the synthetic key path; any of them counts as a keyboard for the seat's =wl_keyboard= capability, which is decided in one place (=gowl_compositor_update_seat_capabilities()=) |
-| keyboard-shortcuts-inhibit | gowl-shortcuts-inhibit.c | active only for the focused surface; the escape hatches stay |
+| text-input-v3, input-method-v2, virtual-keyboard | gowl-text-input.c | the relay, the keyboard grab, popups; virtual keyboards from the input method go straight to the focused surface, any other (wtype, an on-screen keyboard) goes through the synthetic key path READ IN ITS OWN KEYMAP AND MODIFIERS (=gowl_compositor_handle_virtual_key()=) and is forwarded with them, its modifiers requests reach the focused surface, and nothing it held stays held when it goes; a release whose press went to the client follows it there even if an input method grabbed the keyboard in between (sway's =state_pressed_sent=), and a record whose release was taken elsewhere (the lock, an InputCapture crossing, a swallowed release) is dropped on lock, on an InputCapture crossing and at the key's next press (a key cannot go down twice); any of them counts as a keyboard for the seat's =wl_keyboard= capability, which is decided in one place (=gowl_compositor_update_seat_capabilities()=) |
+| keyboard-shortcuts-inhibit | gowl-shortcuts-inhibit.c | active only for the focused surface; the escape hatches and the embedder's key intercept (cmacs's prefix keys and sticky ESC) stay outside it |
 | idle-inhibit, ext-idle-notify | gowl-idle-manager.c | an inhibitor counts on a visible surface only; both timers and the screenlock's auto-lock hold off |
 | wlr-output-power-management | gowl-output-power.c | powered-off outputs keep their layout place and windows |
 | tearing-control, content-type | gowl-compositor.c (frame handler) | tearing for a fullscreen window that asks, with =allow-tearing=; content-type drives =vrr: on-demand= |
 | xdg-foreign v1/v2 | gowl-compositor.c | a portal dialog parents itself to a sandboxed app's window |
 | wlr-data-control, primary-selection, ext-session-lock | gowl-compositor.c, gowl-session-lock.c | the lock client owns the screen; the compositor owns the locked STATE, so a client that dies leaves it locked -- see [[#locking-and-the-seat-side-of-it][Locking]] |
 | wp-color-management-v1 | gowl-compositor.c, gowl-monitor.c | parametric descriptions and a mastering display volume; no ICC.  What is advertised comes from the renderer where it can convert colour, and otherwise is what a pass-through compositor honestly takes (sRGB primaries, gamma 2.2).  Both halves matter: a set too narrow tells clients gowl cannot describe ORDINARY colour, which is how Chromium ends up logging "Unable to set image primaries"; a set too WIDE tells them it can encode PQ when it cannot, which is how the same browser ends up correctly encoding itself at 203 cd/m2 on a screen where everything else is being emitted at the panel's peak.  =hdr-unmanaged= is the opt-out |
-| ext-workspace-v1 | protocols/gowl-ext-workspace.c | with a workspace provider installed |
+| ext-workspace-v1 | protocols/gowl-ext-workspace.c | with a workspace provider installed; =activate= switches and deactivates the workspace left; =stop= is answered with =finished= and the manager object destroyed; a removed workspace leaves the group first; every handle forgets the client (and the client the manager) when either goes first -- =tests/test-ext-workspace.c= |
 | gowl-input-capture (private) | gowl-input-capture.c | the InputCapture / RemoteDesktop portal backend |
 | security-context-v1 | gowl-security-context.c | tells a sandbox's clients apart; see [[#sandboxed-clients][Sandboxed clients]] |
 
@@ -3074,6 +3085,24 @@ closes each:
   (=own-text-whole=, =own-primary-whole=, =own-text-async-read=) reads
   200,000 characters back each way; on the old code all three hang.
 
+  Both directions are bounded as a whole, not per chunk.  The
+  synchronous read (=gowl_seat_read_selection_fd()=, behind
+  =gowl_seat_get_clipboard()= and cmacs's =gowl-clipboard-get= on every
+  yank) gives up -- =NULL=, not a cut-off text -- past
+  =GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES= or
+  =GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS= from the start of the read; its
+  deadline used to move on after every chunk and its buffer had no
+  ceiling, so a source that kept writing held the reader (Emacs's main
+  thread) as long as it liked.  The writer closes a paste whose reader
+  has stopped reading after =GOWL_SEAT_CLIPBOARD_WRITE_TIMEOUT_MS=, on a
+  timer on the same =wl_event_loop=; it used to keep the fd watch and a
+  reference on the payload (a screenshot, say) for the reader's whole
+  life.  =gowl_seat_set_primary_selection()= emits
+  =primary-selection-changed=, as its clipboard twin and a client's set
+  always did.  =test-seat-clipboard-read.c= (=sync-size-cap=,
+  =sync-deadline-is-overall=, =primary-set-is-announced=,
+  =writer-gives-up-on-a-silent-reader=) fails on the old code.
+
 =tests/test-lifecycle.c= holds each of these with a real client on the
 test's own thread; the use-after-frees were found under ASan, which the
 suite does not build with, so the cases assert the cleared pointer or
@@ -3195,8 +3224,12 @@ gboolean gowl_compositor_monitor_bg_covered   (self, monitor);
   =monitor_bg_covered= reports whether a monitor's wallpaper is fully occluded
   by a visible fullscreen client, letting an animated producer pause it.
 - *Lock frames* go on the =BLOCK= (session-lock) layer, kept beneath the
-  password UI; while a lock frame is present the solid lock backdrop
-  (=locked_bg=) is hidden so the frame shows through, and the screenlock
+  password UI; once *every* output in the layout has a lock frame the solid
+  lock backdrop (=locked_bg=) is hidden so the frames show through
+  (=lock_cover_sync()=: an output with none -- plugged in mid-lock, its
+  frame cleared for a mode change, or not drawn yet -- keeps the backdrop
+  up, since the lock client draws transparently; a DPMS-off output is
+  passed over, since it shows nothing and gets no frame), and the screenlock
   module renders its password surface transparently (so the box, dots, and
   status text composite on top).  =has_lock_frame= is how screenlock knows.
 

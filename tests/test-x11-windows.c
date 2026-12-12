@@ -131,6 +131,63 @@ a_floating_window_that_configures_itself_is_followed(void)
 }
 
 /*
+ * A staged or embedded X11 window that configures itself keeps the
+ * place the compositor gave it.  Both are floating, so the "follow a
+ * floating window" branch above took them too: a staged program that
+ * centred itself (Wine, Java restoring its geometry) moved off its
+ * stage cell onto the person's screen, and an embedded one left the
+ * area its host gave it.
+ */
+static void
+a_staged_or_embedded_window_keeps_its_place(void)
+{
+	X11Rig r;
+	xcb_window_t win;
+	GowlClient *c;
+	struct wlr_box before;
+	gint pass;
+
+	if (!x11_rig_up(&r, "x11-staged-configure"))
+		return;
+
+	win = x11_rig_create_toplevel(&r, "kept", 0, 0, 300, 200);
+	c = x11_rig_map_managed(&r, win);
+	g_assert_nonnull(c);
+
+	for (pass = 0; pass < 2; pass++) {
+		if (pass == 0) {
+			if (!gowl_compositor_stage_client(r.compositor, c, 300,
+			                                  200, NULL)) {
+				g_test_message("staging unavailable; embedded only");
+				continue;
+			}
+		} else {
+			if (c->isstaged)
+				g_assert_true(gowl_compositor_present_client(
+					r.compositor, c, NULL));
+			gowl_compositor_set_floating(r.compositor, c, TRUE);
+			gowl_client_set_embedded(c, TRUE);
+		}
+		x11_rig_pump(&r, 100);
+		g_assert_true(c->isfloating);
+		before = c->geom;
+
+		/* Somewhere on the real monitor, at another size. */
+		x11_rig_configure(&r, win, 100, 80, 400, 300);
+		x11_rig_pump(&r, 300);
+
+		g_assert_cmpint(c->geom.x, ==, before.x);
+		g_assert_cmpint(c->geom.y, ==, before.y);
+		g_assert_cmpint(c->geom.width, ==, before.width);
+		g_assert_cmpint(c->geom.height, ==, before.height);
+		g_assert_cmpint(c->scene->node.x, ==, before.x);
+		g_assert_cmpint(c->scene->node.y, ==, before.y);
+	}
+
+	x11_rig_down(&r);
+}
+
+/*
  * A menu that moves after it mapped is drawn where it went.
  *
  * A tooltip that follows the pointer, a submenu re-anchored to fit on
@@ -468,6 +525,7 @@ a_menu_cannot_be_dragged(void)
 static void skip(void) { g_test_skip("built without Xwayland"); }
 static void a_transient_floats_on_its_parent(void) { skip(); }
 static void a_floating_window_that_configures_itself_is_followed(void) { skip(); }
+static void a_staged_or_embedded_window_keeps_its_place(void) { skip(); }
 static void a_menu_that_moves_is_drawn_where_it_went(void) { skip(); }
 static void an_urgent_hint_marks_the_window(void) { skip(); }
 static void a_menu_over_a_fullscreen_window_is_seen(void) { skip(); }
@@ -485,6 +543,8 @@ main(int argc, char **argv)
 	                a_transient_floats_on_its_parent);
 	g_test_add_func("/x11/a-floating-window-that-configures-itself-is-followed",
 	                a_floating_window_that_configures_itself_is_followed);
+	g_test_add_func("/x11/a-staged-or-embedded-window-keeps-its-place",
+	                a_staged_or_embedded_window_keeps_its_place);
 	g_test_add_func("/x11/a-menu-that-moves-is-drawn-where-it-went",
 	                a_menu_that_moves_is_drawn_where_it_went);
 	g_test_add_func("/x11/an-urgent-hint-marks-the-window",

@@ -261,6 +261,15 @@ gowl_frame_sink_has_blank(GowlFrameSink *self)
 	return g_hash_table_size(self->blank) > 0;
 }
 
+gboolean
+gowl_frame_sink_has_frame(GowlFrameSink *self, const gchar *mon_name)
+{
+	if (self == NULL || mon_name == NULL)
+		return FALSE;
+	return g_hash_table_contains(self->buffers, mon_name)
+	       && !g_hash_table_contains(self->blank, mon_name);
+}
+
 void
 gowl_frame_sink_free(GowlFrameSink *self)
 {

@@ -114,6 +114,11 @@ void     gowl_frame_sink_mark_blank (GowlFrameSink *self);
 /* TRUE while a monitor marked blank has not had a frame pushed since. */
 gboolean gowl_frame_sink_has_blank (GowlFrameSink *self);
 
+/* TRUE if MON_NAME has a frame showing: one was pushed and it has not
+ * been cleared or blanked by a GPU reset since. */
+gboolean gowl_frame_sink_has_frame (GowlFrameSink *self,
+                                    const gchar   *mon_name);
+
 /* Destroy the sink and all its scene buffers. */
 void     gowl_frame_sink_free (GowlFrameSink *self);
 

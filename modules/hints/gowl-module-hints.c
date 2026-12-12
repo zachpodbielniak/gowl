@@ -82,6 +82,7 @@
 #include "util/gowl-backdrop-plan.h"
 #include "interfaces/gowl-client-decorator.h"
 #include "interfaces/gowl-ipc-handler.h"
+#include "ipc/gowl-ipc.h"
 #include "interfaces/gowl-keybind-handler.h"
 #include "interfaces/gowl-mouse-handler.h"
 #include "interfaces/gowl-scene-effect.h"
@@ -966,11 +967,16 @@ hints_handle_command(GowlIpcHandler *handler, const gchar *command,
 
 		for (i = 0; i < mod->hints->len; i++) {
 			GowlHint *hint = &g_array_index(mod->hints, GowlHint, i);
+			/* One window per line, so a title -- the client's own
+			 * choice -- must not bring a line break of its own. */
+			g_autofree gchar *title = g_strdup(
+				gowl_client_get_title(hint->client) != NULL
+				? gowl_client_get_title(hint->client) : "");
 
+			gowl_ipc_flatten_lines(title);
 			g_string_append_printf(out, "%s %u %s\n", hint->label,
 			                       gowl_client_get_id(hint->client),
-			                       gowl_client_get_title(hint->client) != NULL
-			                       ? gowl_client_get_title(hint->client) : "");
+			                       title);
 		}
 		return g_string_free(out, FALSE);
 	}

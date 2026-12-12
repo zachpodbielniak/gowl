@@ -80,7 +80,8 @@ typedef struct _GowlIpc             GowlIpc;
 #define GOWL_TAG_IS_SET(mask, n) (((mask) & GOWL_TAGMASK(n)) != 0)
 
 /* All tags bitmask */
-#define GOWL_TAGMASK_ALL(count) ((guint32)((1 << (count)) - 1))
+/* Unsigned: at 31 tags, a signed 1 << 31 is undefined behaviour. */
+#define GOWL_TAGMASK_ALL(count) ((guint32)((1u << (count)) - 1u))
 
 /* Clean modifier mask (remove Caps Lock bit 1 and Num Lock bit 4) */
 #define GOWL_CLEANMASK(mask) ((mask) & ~((guint)(1 << 1)) & ~((guint)(1 << 4)))

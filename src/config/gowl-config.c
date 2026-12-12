@@ -35,6 +35,7 @@ gboolean gowl_security_context_interface_is_privileged(
 #include <glib.h>
 #include <glib-object.h>
 #include <string.h>
+#include <math.h>
 #include <linux/input-event-codes.h>
 
 /* yaml-glib headers -- available via -Ideps/yaml-glib/src */
@@ -1154,7 +1155,7 @@ struct _GowlConfig {
 G_DEFINE_FINAL_TYPE(GowlConfig, gowl_config, G_TYPE_OBJECT)
 
 static void output_profile_free(gpointer data);
-static gint gowl_parse_monitor_transform(YamlMapping *cm);
+static gint gowl_parse_monitor_transform(GowlConfig *self, YamlMapping *cm);
 
 /* --- Signal IDs --- */
 enum {
@@ -2671,16 +2672,141 @@ output_profile_free(gpointer data)
 	g_free(p);
 }
 
+/* The largest output position or size a config may name: what X11 can
+ * express, and the bound the IPC's monitor.configure enforces. */
+#define GOWL_CONFIG_MAX_OUTPUT_EXTENT (32767)
+
+/*
+ * config_double:
+ * @self: the config, which counts the problem
+ * @mapping: the mapping holding @key
+ * @key: the member to read
+ *
+ * yaml_mapping_get_double_member() for the config reader.  yaml-glib
+ * parses `nan' and `inf' like any number, and CLAMP() passes NaN
+ * straight through: `scroll-column-width: nan' made INT_MIN-wide
+ * columns, `magnifier-step: nan' stuck the magnifier, and a NaN shader
+ * uniform draws garbage.  A non-finite value is a problem and reads as
+ * 0.0, which every reader then clamps to its lowest value or refuses
+ * (a scale, a refresh and the like must be above it).
+ *
+ * Most readers call it inside CLAMP(), a macro that evaluates its
+ * argument up to three times, so the same member is reported once:
+ * the last one reported is remembered (and forgotten at the start of
+ * every load, gowl_config_apply_mapping()).
+ *
+ * Returns: the value, or 0.0 when it is not finite
+ */
+static YamlMapping *config_double_last_mapping;
+static const gchar *config_double_last_key;
+
+static gdouble
+config_double(GowlConfig *self, YamlMapping *mapping, const gchar *key)
+{
+	gdouble v = yaml_mapping_get_double_member(mapping, key);
+
+	if (isfinite(v))
+		return v;
+	if (mapping == config_double_last_mapping
+	    && g_strcmp0(key, config_double_last_key) == 0)
+		return 0.0;
+	config_double_last_mapping = mapping;
+	config_double_last_key = key;
+	g_warning("gowl_config: %s: '%s' is not a finite number; read as 0",
+	          key, yaml_mapping_get_string_member(mapping, key));
+	self->problems++;
+	return 0.0;
+}
+
+/* Whether @v is within [@lo, @hi]; when not, says so and counts it. */
+static gboolean
+config_int_in_range(GowlConfig *self, const gchar *what, gint64 v,
+                    gint64 lo, gint64 hi)
+{
+	if (v >= lo && v <= hi)
+		return TRUE;
+	g_warning("gowl_config: %s: %" G_GINT64_FORMAT " is out of range "
+	          "(%" G_GINT64_FORMAT " to %" G_GINT64_FORMAT "); ignored",
+	          what, v, lo, hi);
+	self->problems++;
+	return FALSE;
+}
+
+/* The same for a double; NaN is never in range. */
+static gboolean
+config_double_in_range(GowlConfig *self, const gchar *what, gdouble v,
+                       gdouble lo, gdouble hi)
+{
+	if (v >= lo && v <= hi)
+		return TRUE;
+	g_warning("gowl_config: %s: %g is out of range (%g to %g); ignored",
+	          what, v, lo, hi);
+	self->problems++;
+	return FALSE;
+}
+
+/*
+ * config_set_number:
+ * @self: the config
+ * @prop: an int, uint or double property of it
+ * @v: the value the file gave
+ *
+ * g_object_set() of a number read from the file, refused (reported,
+ * counted, the property left as it was) when it is outside the
+ * property's own range.  A bare g_object_set() of `tag-count: 99' or
+ * `mfact: 2.0' logged a GLib CRITICAL -- fatal under
+ * G_DEBUG=fatal-criticals -- and was not a problem as far as
+ * --check-config or a reload's reply could tell.
+ */
+static void
+config_set_number(GowlConfig *self, const gchar *prop, gdouble v)
+{
+	GParamSpec *ps = g_object_class_find_property(
+		G_OBJECT_GET_CLASS(self), prop);
+	gdouble lo, hi;
+
+	g_return_if_fail(ps != NULL);
+
+	if (G_IS_PARAM_SPEC_INT(ps)) {
+		lo = G_PARAM_SPEC_INT(ps)->minimum;
+		hi = G_PARAM_SPEC_INT(ps)->maximum;
+	} else if (G_IS_PARAM_SPEC_UINT(ps)) {
+		lo = G_PARAM_SPEC_UINT(ps)->minimum;
+		hi = G_PARAM_SPEC_UINT(ps)->maximum;
+	} else if (G_IS_PARAM_SPEC_DOUBLE(ps)) {
+		lo = G_PARAM_SPEC_DOUBLE(ps)->minimum;
+		hi = G_PARAM_SPEC_DOUBLE(ps)->maximum;
+	} else {
+		g_return_if_reached();
+	}
+	if (!config_double_in_range(self, prop, v, lo, hi))
+		return;
+	if (G_IS_PARAM_SPEC_INT(ps))
+		g_object_set(self, prop, (gint)v, NULL);
+	else if (G_IS_PARAM_SPEC_UINT(ps))
+		g_object_set(self, prop, (guint)v, NULL);
+	else
+		g_object_set(self, prop, v, NULL);
+}
+
 /**
  * parse_monitor_config:
+ * @self: the config, which counts the problems found
  * @mon_cfg_map: one output's mapping, from `monitors:` or a profile
  *
- * Reads the per-output keys; unset fields keep their sentinels.
+ * Reads the per-output keys; unset fields keep their sentinels.  A
+ * value out of range is refused -- reported, counted, and left unset
+ * -- with the bounds the IPC's monitor.configure uses: a position
+ * within +-GOWL_CONFIG_MAX_OUTPUT_EXTENT, a size within 1 to it, a
+ * scale 0.25 to 8, a refresh 0 to 1000 Hz.  Taken as written, `x:
+ * 2147480000' put the output's box at INT_MAX, where every `m.x +
+ * width' in arrange and the bar overflows, and `scale: 0.001' made
+ * the output two million pixels wide.
  *
  * Returns: (transfer full): a new #GowlMonitorConfig
  */
 static GowlMonitorConfig *
-parse_monitor_config(YamlMapping *mon_cfg_map)
+parse_monitor_config(GowlConfig *self, YamlMapping *mon_cfg_map)
 {
 	GowlMonitorConfig *mc = g_new0(GowlMonitorConfig, 1);
 
@@ -2688,30 +2814,56 @@ parse_monitor_config(YamlMapping *mon_cfg_map)
 	if (mon_cfg_map == NULL)
 		return mc;
 
-	if (yaml_mapping_has_member(mon_cfg_map, "width"))
-		mc->width = (gint)yaml_mapping_get_int_member(
-			mon_cfg_map, "width");
-	if (yaml_mapping_has_member(mon_cfg_map, "height"))
-		mc->height = (gint)yaml_mapping_get_int_member(
-			mon_cfg_map, "height");
-	if (yaml_mapping_has_member(mon_cfg_map, "refresh"))
-		mc->refresh = yaml_mapping_get_double_member(
-			mon_cfg_map, "refresh");
-	if (yaml_mapping_has_member(mon_cfg_map, "x"))
-		mc->x = (gint)yaml_mapping_get_int_member(
-			mon_cfg_map, "x");
-	if (yaml_mapping_has_member(mon_cfg_map, "y"))
-		mc->y = (gint)yaml_mapping_get_int_member(
-			mon_cfg_map, "y");
-	if (yaml_mapping_has_member(mon_cfg_map, "scale"))
-		mc->scale = yaml_mapping_get_double_member(
-			mon_cfg_map, "scale");
+	if (yaml_mapping_has_member(mon_cfg_map, "width")) {
+		gint64 v = yaml_mapping_get_int_member(mon_cfg_map, "width");
+
+		if (config_int_in_range(self, "monitors: width", v, 1,
+		                        GOWL_CONFIG_MAX_OUTPUT_EXTENT))
+			mc->width = (gint)v;
+	}
+	if (yaml_mapping_has_member(mon_cfg_map, "height")) {
+		gint64 v = yaml_mapping_get_int_member(mon_cfg_map, "height");
+
+		if (config_int_in_range(self, "monitors: height", v, 1,
+		                        GOWL_CONFIG_MAX_OUTPUT_EXTENT))
+			mc->height = (gint)v;
+	}
+	if (yaml_mapping_has_member(mon_cfg_map, "refresh")) {
+		gdouble v = config_double(self, mon_cfg_map, "refresh");
+
+		if (config_double_in_range(self, "monitors: refresh", v,
+		                           0.0, 1000.0))
+			mc->refresh = v;
+	}
+	if (yaml_mapping_has_member(mon_cfg_map, "x")) {
+		gint64 v = yaml_mapping_get_int_member(mon_cfg_map, "x");
+
+		if (config_int_in_range(self, "monitors: x", v,
+		                        -GOWL_CONFIG_MAX_OUTPUT_EXTENT,
+		                        GOWL_CONFIG_MAX_OUTPUT_EXTENT))
+			mc->x = (gint)v;
+	}
+	if (yaml_mapping_has_member(mon_cfg_map, "y")) {
+		gint64 v = yaml_mapping_get_int_member(mon_cfg_map, "y");
+
+		if (config_int_in_range(self, "monitors: y", v,
+		                        -GOWL_CONFIG_MAX_OUTPUT_EXTENT,
+		                        GOWL_CONFIG_MAX_OUTPUT_EXTENT))
+			mc->y = (gint)v;
+	}
+	if (yaml_mapping_has_member(mon_cfg_map, "scale")) {
+		gdouble v = config_double(self, mon_cfg_map, "scale");
+
+		if (config_double_in_range(self, "monitors: scale", v,
+		                           0.25, 8.0))
+			mc->scale = v;
+	}
 	if (yaml_mapping_has_member(mon_cfg_map, "enabled"))
 		mc->enabled = yaml_mapping_get_boolean_member(
 			mon_cfg_map, "enabled") ? 1 : 0;
 	if (yaml_mapping_has_member(mon_cfg_map, "transform"))
 		mc->transform = gowl_parse_monitor_transform(
-			mon_cfg_map);
+			self, mon_cfg_map);
 	/* `vrr' takes a bool or the string "on-demand":
 	 * adaptive sync only while a fullscreen game or
 	 * video is up, which is the mode that does not
@@ -2757,6 +2909,10 @@ gowl_parse_percent(const gchar *text)
 	if (text == NULL || *text == '\0')
 		return 0.0;
 	v = g_ascii_strtod(text, &end);
+	/* "nan" and "inf" parse; CLAMP-style tests pass NaN straight
+	 * through, so a non-finite size reads as unset. */
+	if (!isfinite(v))
+		return 0.0;
 	if (end != NULL && *end == '%')
 		v /= 100.0;
 	if (v < 0.0)
@@ -2777,7 +2933,7 @@ gowl_parse_percent(const gchar *text)
  * and warns on miss or unparseable input -- the field is optional.
  */
 static gint
-gowl_parse_monitor_transform(YamlMapping *cm)
+gowl_parse_monitor_transform(GowlConfig *self, YamlMapping *cm)
 {
 	const gchar *raw;
 	gchar *end;
@@ -2807,6 +2963,7 @@ gowl_parse_monitor_transform(YamlMapping *cm)
 	g_warning("gowl_config: invalid transform '%s' (expected 0..7 "
 	          "or one of: normal, 90, 180, 270, flipped, flipped-90, "
 	          "flipped-180, flipped-270)", raw);
+	self->problems++;
 	return -1;
 }
 
@@ -3168,12 +3325,12 @@ parse_output_profiles(GowlConfig *self, YamlMapping *mapping)
 				/* `eDP-1: {}` and a bare `eDP-1:` both mean "must be
 				 * present, leave it as it is". */
 				g_hash_table_insert(profile->outputs, g_strdup(okey),
-				                    parse_monitor_config(NULL));
+				                    parse_monitor_config(self, NULL));
 				continue;
 			}
 			check_known_keys(self, omap, "profiles", monitor_keys);
 			g_hash_table_insert(profile->outputs, g_strdup(okey),
-			                    parse_monitor_config(omap));
+			                    parse_monitor_config(self, omap));
 		}
 		if (g_hash_table_size(profile->outputs) == 0) {
 			g_warning("gowl_config: profiles.%s names no outputs", pname);
@@ -3214,6 +3371,7 @@ yaml_action_entry(
 	action_str = yaml_mapping_get_string_member(val_map, "action");
 	if (action_str == NULL) {
 		g_warning("gowl_config: bind without an action");
+		self->problems++;
 		return FALSE;
 	}
 	action_class = (GEnumClass *)g_type_class_ref(gowl_action_get_type());
@@ -3291,6 +3449,7 @@ gowl_config_load_keybind_mapping(
 		if (!gowl_keybind_parse(bind_str, &mods, &keysym)) {
 			g_warning("gowl_config: failed to parse keybind '%s' "
 			          "in mode '%s'", bind_str, mode);
+			self->problems++;
 			continue;
 		}
 		gowl_config_add_keybind_ex(self, mods, keysym, action, arg_str,
@@ -3327,11 +3486,13 @@ gowl_config_apply_mapping(
 	/* Everything the sections below do not know is reported here; the
 	 * count is what --check-config and a reload's message read. */
 	self->problems = 0;
+	config_double_last_mapping = NULL;
+	config_double_last_key = NULL;
 	check_known_keys(self, mapping, "config", top_level_keys);
 
 	if (yaml_mapping_has_member(mapping, "border-width")) {
 		gint64 val = yaml_mapping_get_int_member(mapping, "border-width");
-		g_object_set(self, "border-width", (gint)val, NULL);
+		config_set_number(self, "border-width", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "border-color-focus")) {
 		const gchar *val = yaml_mapping_get_string_member(mapping, "border-color-focus");
@@ -3383,14 +3544,14 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "animation-popin-scale")) {
-		gdouble v = yaml_mapping_get_double_member(mapping, "animation-popin-scale");
+		gdouble v = config_double(self, mapping, "animation-popin-scale");
 
 		/* Keep invalid input from collapsing or inverting a window. */
 		if (v >= 0.5 && v <= 1.0)
 			self->animation_popin_scale = v;
 	}
 	if (yaml_mapping_has_member(mapping, "animation-jiggle-strength")) {
-		gdouble v = yaml_mapping_get_double_member(mapping, "animation-jiggle-strength");
+		gdouble v = config_double(self, mapping, "animation-jiggle-strength");
 
 		if (v >= 0.0 && v <= 2.0)
 			self->animation_jiggle_strength = v;
@@ -3457,23 +3618,23 @@ gowl_config_apply_mapping(
 		self->cube_faces = CLAMP(v, 3, 12);
 	}
 	if (yaml_mapping_has_member(mapping, "cube-zoom")) {
-		self->cube_zoom = CLAMP(yaml_mapping_get_double_member(
+		self->cube_zoom = CLAMP(config_double(self, 
 			mapping, "cube-zoom"), 1.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "cube-pitch")) {
-		self->cube_pitch = CLAMP(yaml_mapping_get_double_member(
+		self->cube_pitch = CLAMP(config_double(self, 
 			mapping, "cube-pitch"), -30.0, 30.0);
 	}
 	if (yaml_mapping_has_member(mapping, "cube-shading")) {
-		self->cube_shading = CLAMP(yaml_mapping_get_double_member(
+		self->cube_shading = CLAMP(config_double(self, 
 			mapping, "cube-shading"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "cube-reflection")) {
-		self->cube_reflection = CLAMP(yaml_mapping_get_double_member(
+		self->cube_reflection = CLAMP(config_double(self, 
 			mapping, "cube-reflection"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "cube-motion-blur")) {
-		self->cube_motion_blur = CLAMP(yaml_mapping_get_double_member(
+		self->cube_motion_blur = CLAMP(config_double(self, 
 			mapping, "cube-motion-blur"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "cube-backdrop-color")) {
@@ -3502,11 +3663,11 @@ gowl_config_apply_mapping(
 	if (yaml_mapping_has_member(mapping, "magnifier"))
 		self->magnifier = yaml_mapping_get_boolean_member(mapping, "magnifier");
 	if (yaml_mapping_has_member(mapping, "magnifier-max")) {
-		self->magnifier_max = CLAMP(yaml_mapping_get_double_member(
+		self->magnifier_max = CLAMP(config_double(self, 
 			mapping, "magnifier-max"), 1.0, 32.0);
 	}
 	if (yaml_mapping_has_member(mapping, "magnifier-step")) {
-		self->magnifier_step = CLAMP(yaml_mapping_get_double_member(
+		self->magnifier_step = CLAMP(config_double(self, 
 			mapping, "magnifier-step"), 1.01, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "magnifier-smoothing")) {
@@ -3556,15 +3717,15 @@ gowl_config_apply_mapping(
 			mapping, "expo-columns"), 0, GOWL_CONFIG_MAX_TAGS);
 	}
 	if (yaml_mapping_has_member(mapping, "expo-gap")) {
-		self->expo_gap = CLAMP(yaml_mapping_get_double_member(
+		self->expo_gap = CLAMP(config_double(self, 
 			mapping, "expo-gap"), 0.0, 0.4);
 	}
 	if (yaml_mapping_has_member(mapping, "expo-corner")) {
-		self->expo_corner = CLAMP(yaml_mapping_get_double_member(
+		self->expo_corner = CLAMP(config_double(self, 
 			mapping, "expo-corner"), 0.0, 0.3);
 	}
 	if (yaml_mapping_has_member(mapping, "expo-dim")) {
-		self->expo_dim = CLAMP(yaml_mapping_get_double_member(
+		self->expo_dim = CLAMP(config_double(self, 
 			mapping, "expo-dim"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "expo-hide-empty")) {
@@ -3599,19 +3760,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "switcher-scale")) {
-		self->switcher_scale = CLAMP(yaml_mapping_get_double_member(
+		self->switcher_scale = CLAMP(config_double(self, 
 			mapping, "switcher-scale"), 0.2, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "switcher-spacing")) {
-		self->switcher_spacing = CLAMP(yaml_mapping_get_double_member(
+		self->switcher_spacing = CLAMP(config_double(self, 
 			mapping, "switcher-spacing"), 0.3, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "switcher-angle")) {
-		self->switcher_angle = CLAMP(yaml_mapping_get_double_member(
+		self->switcher_angle = CLAMP(config_double(self, 
 			mapping, "switcher-angle"), 0.0, 80.0);
 	}
 	if (yaml_mapping_has_member(mapping, "switcher-reflection")) {
-		self->switcher_reflection = CLAMP(yaml_mapping_get_double_member(
+		self->switcher_reflection = CLAMP(config_double(self, 
 			mapping, "switcher-reflection"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "switcher-all-tags")) {
@@ -3640,7 +3801,7 @@ gowl_config_apply_mapping(
 			mapping, "blur-passes"), 1, 6);
 	}
 	if (yaml_mapping_has_member(mapping, "blur-brightness")) {
-		self->blur_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->blur_brightness = CLAMP(config_double(self, 
 			mapping, "blur-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "shadow"))
@@ -3650,7 +3811,7 @@ gowl_config_apply_mapping(
 			mapping, "shadow-radius"), 0, 128);
 	}
 	if (yaml_mapping_has_member(mapping, "shadow-opacity")) {
-		self->shadow_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->shadow_opacity = CLAMP(config_double(self, 
 			mapping, "shadow-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "shadow-offset-x")) {
@@ -3687,22 +3848,24 @@ gowl_config_apply_mapping(
 		}
 		if (ev != NULL)
 			self->backdrop_style = ev->value;
-		else
+		else {
 			g_warning("gowl_config: unknown window-backdrop '%s'; "
 			          "expected none, blur, glass, water, rain, snow, "
 			          "leaves or fizz",
 			          v != NULL ? v : "(null)");
+			self->problems++;
+		}
 	}
 	if (yaml_mapping_has_member(mapping, "glass-bevel")) {
-		self->glass_bevel = CLAMP(yaml_mapping_get_double_member(
+		self->glass_bevel = CLAMP(config_double(self, 
 			mapping, "glass-bevel"), 1.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-thickness")) {
-		self->glass_thickness = CLAMP(yaml_mapping_get_double_member(
+		self->glass_thickness = CLAMP(config_double(self, 
 			mapping, "glass-thickness"), 0.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-slope")) {
-		self->glass_slope = CLAMP(yaml_mapping_get_double_member(
+		self->glass_slope = CLAMP(config_double(self, 
 			mapping, "glass-slope"), 0.2, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-shape")) {
@@ -3718,46 +3881,47 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: unknown glass-shape '%s'; "
 			          "expected circle, squircle or lip",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "glass-dispersion")) {
-		self->glass_dispersion = CLAMP(yaml_mapping_get_double_member(
+		self->glass_dispersion = CLAMP(config_double(self, 
 			mapping, "glass-dispersion"), 0.0, 8.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-rim")) {
-		self->glass_rim = CLAMP(yaml_mapping_get_double_member(
+		self->glass_rim = CLAMP(config_double(self, 
 			mapping, "glass-rim"), 0.0, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-shade")) {
-		self->glass_shade = CLAMP(yaml_mapping_get_double_member(
+		self->glass_shade = CLAMP(config_double(self, 
 			mapping, "glass-shade"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-edge-width")) {
-		self->glass_edge_width = CLAMP(yaml_mapping_get_double_member(
+		self->glass_edge_width = CLAMP(config_double(self, 
 			mapping, "glass-edge-width"), 0.5, 64.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-saturation")) {
-		self->glass_saturation = CLAMP(yaml_mapping_get_double_member(
+		self->glass_saturation = CLAMP(config_double(self, 
 			mapping, "glass-saturation"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-clarity")) {
-		self->glass_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->glass_clarity = CLAMP(config_double(self, 
 			mapping, "glass-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-centre-clarity")) {
-		self->glass_centre_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->glass_centre_clarity = CLAMP(config_double(self, 
 			mapping, "glass-centre-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-lens")) {
-		self->glass_lens = CLAMP(yaml_mapping_get_double_member(
+		self->glass_lens = CLAMP(config_double(self, 
 			mapping, "glass-lens"), 0.0, 0.5);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-sheen")) {
-		self->glass_sheen = CLAMP(yaml_mapping_get_double_member(
+		self->glass_sheen = CLAMP(config_double(self, 
 			mapping, "glass-sheen"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-light")) {
-		self->glass_light = CLAMP(yaml_mapping_get_double_member(
+		self->glass_light = CLAMP(config_double(self, 
 			mapping, "glass-light"), -180.0, 180.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-tint")) {
@@ -3769,11 +3933,11 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "glass-brightness")) {
-		self->glass_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->glass_brightness = CLAMP(config_double(self, 
 			mapping, "glass-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-opacity")) {
-		self->glass_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->glass_opacity = CLAMP(config_double(self, 
 			mapping, "glass-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "glass-frost")) {
@@ -3795,10 +3959,11 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: unknown water-preset '%s'; "
 			          "expected pool, fountain, pond, sea or storm",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "water-intensity")) {
-		self->water_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->water_intensity = CLAMP(config_double(self, 
 			mapping, "water-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-fps")) {
@@ -3819,19 +3984,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "water-clarity")) {
-		self->water_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->water_clarity = CLAMP(config_double(self, 
 			mapping, "water-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-opacity")) {
-		self->water_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->water_opacity = CLAMP(config_double(self, 
 			mapping, "water-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-brightness")) {
-		self->water_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->water_brightness = CLAMP(config_double(self, 
 			mapping, "water-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-light")) {
-		self->water_light = CLAMP(yaml_mapping_get_double_member(
+		self->water_light = CLAMP(config_double(self, 
 			mapping, "water-light"), -180.0, 180.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-frost")) {
@@ -3846,47 +4011,47 @@ gowl_config_apply_mapping(
 	 * config names it, which is how a preset can decide everything it was
 	 * not asked about. */
 	if (yaml_mapping_has_member(mapping, "water-amplitude")) {
-		self->water_amplitude = CLAMP(yaml_mapping_get_double_member(
+		self->water_amplitude = CLAMP(config_double(self, 
 			mapping, "water-amplitude"), 0.0, 200.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-wavelength")) {
-		self->water_wavelength = CLAMP(yaml_mapping_get_double_member(
+		self->water_wavelength = CLAMP(config_double(self, 
 			mapping, "water-wavelength"), 8.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-choppiness")) {
-		self->water_choppiness = CLAMP(yaml_mapping_get_double_member(
+		self->water_choppiness = CLAMP(config_double(self, 
 			mapping, "water-choppiness"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-depth")) {
-		self->water_depth = CLAMP(yaml_mapping_get_double_member(
+		self->water_depth = CLAMP(config_double(self, 
 			mapping, "water-depth"), 0.0, 1000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-drops")) {
-		self->water_drops = CLAMP(yaml_mapping_get_double_member(
+		self->water_drops = CLAMP(config_double(self, 
 			mapping, "water-drops"), 0.0, 6.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-shore")) {
-		self->water_shore = CLAMP(yaml_mapping_get_double_member(
+		self->water_shore = CLAMP(config_double(self, 
 			mapping, "water-shore"), 0.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-specular")) {
-		self->water_specular = CLAMP(yaml_mapping_get_double_member(
+		self->water_specular = CLAMP(config_double(self, 
 			mapping, "water-specular"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-caustics")) {
-		self->water_caustics = CLAMP(yaml_mapping_get_double_member(
+		self->water_caustics = CLAMP(config_double(self, 
 			mapping, "water-caustics"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-foam")) {
-		self->water_foam = CLAMP(yaml_mapping_get_double_member(
+		self->water_foam = CLAMP(config_double(self, 
 			mapping, "water-foam"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-fresnel")) {
-		self->water_fresnel = CLAMP(yaml_mapping_get_double_member(
+		self->water_fresnel = CLAMP(config_double(self, 
 			mapping, "water-fresnel"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "water-speed")) {
-		self->water_speed = CLAMP(yaml_mapping_get_double_member(
+		self->water_speed = CLAMP(config_double(self, 
 			mapping, "water-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-preset")) {
@@ -3900,10 +4065,11 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: unknown rain-preset '%s'; "
 			          "expected mist, drizzle, shower, downpour or storm",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "rain-intensity")) {
-		self->rain_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->rain_intensity = CLAMP(config_double(self, 
 			mapping, "rain-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-fps")) {
@@ -3924,19 +4090,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "rain-clarity")) {
-		self->rain_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->rain_clarity = CLAMP(config_double(self, 
 			mapping, "rain-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-opacity")) {
-		self->rain_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->rain_opacity = CLAMP(config_double(self, 
 			mapping, "rain-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-brightness")) {
-		self->rain_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->rain_brightness = CLAMP(config_double(self, 
 			mapping, "rain-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-light")) {
-		self->rain_light = CLAMP(yaml_mapping_get_double_member(
+		self->rain_light = CLAMP(config_double(self, 
 			mapping, "rain-light"), -180.0, 180.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-frost")) {
@@ -3949,43 +4115,43 @@ gowl_config_apply_mapping(
 	}
 	/* The overrides on the preset, each at its sentinel until named. */
 	if (yaml_mapping_has_member(mapping, "rain-cell")) {
-		self->rain_cell = CLAMP(yaml_mapping_get_double_member(
+		self->rain_cell = CLAMP(config_double(self, 
 			mapping, "rain-cell"), 8.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-density")) {
-		self->rain_density = CLAMP(yaml_mapping_get_double_member(
+		self->rain_density = CLAMP(config_double(self, 
 			mapping, "rain-density"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-bulge")) {
-		self->rain_bulge = CLAMP(yaml_mapping_get_double_member(
+		self->rain_bulge = CLAMP(config_double(self, 
 			mapping, "rain-bulge"), 0.1, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-depth")) {
-		self->rain_depth = CLAMP(yaml_mapping_get_double_member(
+		self->rain_depth = CLAMP(config_double(self, 
 			mapping, "rain-depth"), 0.0, 20.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-runs")) {
-		self->rain_runs = CLAMP(yaml_mapping_get_double_member(
+		self->rain_runs = CLAMP(config_double(self, 
 			mapping, "rain-runs"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-run-width")) {
-		self->rain_run_width = CLAMP(yaml_mapping_get_double_member(
+		self->rain_run_width = CLAMP(config_double(self, 
 			mapping, "rain-run-width"), 10.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-run-length")) {
-		self->rain_run_length = CLAMP(yaml_mapping_get_double_member(
+		self->rain_run_length = CLAMP(config_double(self, 
 			mapping, "rain-run-length"), 0.0, 4000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-beads")) {
-		self->rain_beads = CLAMP(yaml_mapping_get_double_member(
+		self->rain_beads = CLAMP(config_double(self, 
 			mapping, "rain-beads"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-fog")) {
-		self->rain_fog = CLAMP(yaml_mapping_get_double_member(
+		self->rain_fog = CLAMP(config_double(self, 
 			mapping, "rain-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-specular")) {
-		self->rain_specular = CLAMP(yaml_mapping_get_double_member(
+		self->rain_specular = CLAMP(config_double(self, 
 			mapping, "rain-specular"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-preset")) {
@@ -3996,10 +4162,11 @@ gowl_config_apply_mapping(
 			self->soap_preset = g_strdup(v);
 		} else if (v != NULL) {
 			g_warning("gowl_config: unknown soap-preset '%s'", v);
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "soap-intensity")) {
-		self->soap_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->soap_intensity = CLAMP(config_double(self, 
 			mapping, "soap-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-fps")) {
@@ -4018,19 +4185,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "soap-clarity")) {
-		self->soap_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->soap_clarity = CLAMP(config_double(self, 
 			mapping, "soap-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-opacity")) {
-		self->soap_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->soap_opacity = CLAMP(config_double(self, 
 			mapping, "soap-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-brightness")) {
-		self->soap_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->soap_brightness = CLAMP(config_double(self, 
 			mapping, "soap-brightness"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-light")) {
-		self->soap_light = yaml_mapping_get_double_member(
+		self->soap_light = config_double(self, 
 			mapping, "soap-light");
 	}
 	if (yaml_mapping_has_member(mapping, "soap-frost")) {
@@ -4042,59 +4209,59 @@ gowl_config_apply_mapping(
 			mapping, "soap-frost-passes"), 1, 6);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-thickness")) {
-		self->soap_thickness = CLAMP(yaml_mapping_get_double_member(
+		self->soap_thickness = CLAMP(config_double(self, 
 			mapping, "soap-thickness"), 60.0, 3600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-thin")) {
-		self->soap_thin = CLAMP(yaml_mapping_get_double_member(
+		self->soap_thin = CLAMP(config_double(self, 
 			mapping, "soap-thin"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-drain")) {
-		self->soap_drain = CLAMP(yaml_mapping_get_double_member(
+		self->soap_drain = CLAMP(config_double(self, 
 			mapping, "soap-drain"), 0.0, 6.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-turbulence")) {
-		self->soap_turbulence = CLAMP(yaml_mapping_get_double_member(
+		self->soap_turbulence = CLAMP(config_double(self, 
 			mapping, "soap-turbulence"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-swirl")) {
-		self->soap_swirl = CLAMP(yaml_mapping_get_double_member(
+		self->soap_swirl = CLAMP(config_double(self, 
 			mapping, "soap-swirl"), 0.5, 16.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-index")) {
-		self->soap_index = CLAMP(yaml_mapping_get_double_member(
+		self->soap_index = CLAMP(config_double(self, 
 			mapping, "soap-index"), 1.05, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-gain")) {
-		self->soap_gain = CLAMP(yaml_mapping_get_double_member(
+		self->soap_gain = CLAMP(config_double(self, 
 			mapping, "soap-gain"), 0.0, 12.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-sheen")) {
-		self->soap_sheen = CLAMP(yaml_mapping_get_double_member(
+		self->soap_sheen = CLAMP(config_double(self, 
 			mapping, "soap-sheen"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-wedge")) {
-		self->soap_wedge = CLAMP(yaml_mapping_get_double_member(
+		self->soap_wedge = CLAMP(config_double(self, 
 			mapping, "soap-wedge"), 0.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-pop")) {
-		self->soap_pop = CLAMP(yaml_mapping_get_double_member(
+		self->soap_pop = CLAMP(config_double(self, 
 			mapping, "soap-pop"), 0.0, 0.6);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-meniscus")) {
-		self->soap_meniscus = CLAMP(yaml_mapping_get_double_member(
+		self->soap_meniscus = CLAMP(config_double(self, 
 			mapping, "soap-meniscus"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-fog")) {
-		self->soap_fog = CLAMP(yaml_mapping_get_double_member(
+		self->soap_fog = CLAMP(config_double(self, 
 			mapping, "soap-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-speed")) {
-		self->soap_speed = CLAMP(yaml_mapping_get_double_member(
+		self->soap_speed = CLAMP(config_double(self, 
 			mapping, "soap-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "soap-life")) {
-		self->soap_life = CLAMP(yaml_mapping_get_double_member(
+		self->soap_life = CLAMP(config_double(self, 
 			mapping, "soap-life"), 1.0, 600.0);
 	}
 
@@ -4106,10 +4273,11 @@ gowl_config_apply_mapping(
 			self->embers_preset = g_strdup(v);
 		} else if (v != NULL) {
 			g_warning("gowl_config: unknown embers-preset '%s'", v);
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "embers-intensity")) {
-		self->embers_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->embers_intensity = CLAMP(config_double(self, 
 			mapping, "embers-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-fps")) {
@@ -4128,15 +4296,15 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "embers-clarity")) {
-		self->embers_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->embers_clarity = CLAMP(config_double(self, 
 			mapping, "embers-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-opacity")) {
-		self->embers_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->embers_opacity = CLAMP(config_double(self, 
 			mapping, "embers-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-brightness")) {
-		self->embers_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->embers_brightness = CLAMP(config_double(self, 
 			mapping, "embers-brightness"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-frost")) {
@@ -4148,67 +4316,67 @@ gowl_config_apply_mapping(
 			mapping, "embers-frost-passes"), 1, 6);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-column")) {
-		self->embers_column = CLAMP(yaml_mapping_get_double_member(
+		self->embers_column = CLAMP(config_double(self, 
 			mapping, "embers-column"), 16.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-density")) {
-		self->embers_density = CLAMP(yaml_mapping_get_double_member(
+		self->embers_density = CLAMP(config_double(self, 
 			mapping, "embers-density"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-ember")) {
-		self->embers_ember = CLAMP(yaml_mapping_get_double_member(
+		self->embers_ember = CLAMP(config_double(self, 
 			mapping, "embers-ember"), 0.4, 40.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-spacing")) {
-		self->embers_spacing = CLAMP(yaml_mapping_get_double_member(
+		self->embers_spacing = CLAMP(config_double(self, 
 			mapping, "embers-spacing"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-sway")) {
-		self->embers_sway = CLAMP(yaml_mapping_get_double_member(
+		self->embers_sway = CLAMP(config_double(self, 
 			mapping, "embers-sway"), 0.0, 200.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-drag")) {
-		self->embers_drag = CLAMP(yaml_mapping_get_double_member(
+		self->embers_drag = CLAMP(config_double(self, 
 			mapping, "embers-drag"), 0.05, 8.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-temperature")) {
-		self->embers_temperature = CLAMP(yaml_mapping_get_double_member(
+		self->embers_temperature = CLAMP(config_double(self, 
 			mapping, "embers-temperature"), 900.0, 4000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-cool")) {
-		self->embers_cool = CLAMP(yaml_mapping_get_double_member(
+		self->embers_cool = CLAMP(config_double(self, 
 			mapping, "embers-cool"), 0.0, 6.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-flicker")) {
-		self->embers_flicker = CLAMP(yaml_mapping_get_double_member(
+		self->embers_flicker = CLAMP(config_double(self, 
 			mapping, "embers-flicker"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-ash")) {
-		self->embers_ash = CLAMP(yaml_mapping_get_double_member(
+		self->embers_ash = CLAMP(config_double(self, 
 			mapping, "embers-ash"), 0.0, 0.8);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-glow")) {
-		self->embers_glow = CLAMP(yaml_mapping_get_double_member(
+		self->embers_glow = CLAMP(config_double(self, 
 			mapping, "embers-glow"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-hearth")) {
-		self->embers_hearth = CLAMP(yaml_mapping_get_double_member(
+		self->embers_hearth = CLAMP(config_double(self, 
 			mapping, "embers-hearth"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-haze")) {
-		self->embers_haze = CLAMP(yaml_mapping_get_double_member(
+		self->embers_haze = CLAMP(config_double(self, 
 			mapping, "embers-haze"), 0.0, 60.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-haze-scale")) {
-		self->embers_haze_scale = CLAMP(yaml_mapping_get_double_member(
+		self->embers_haze_scale = CLAMP(config_double(self, 
 			mapping, "embers-haze-scale"), 0.5, 24.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-fog")) {
-		self->embers_fog = CLAMP(yaml_mapping_get_double_member(
+		self->embers_fog = CLAMP(config_double(self, 
 			mapping, "embers-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "embers-speed")) {
-		self->embers_speed = CLAMP(yaml_mapping_get_double_member(
+		self->embers_speed = CLAMP(config_double(self, 
 			mapping, "embers-speed"), 0.0, 5.0);
 	}
 
@@ -4220,10 +4388,11 @@ gowl_config_apply_mapping(
 			self->submerged_preset = g_strdup(v);
 		} else if (v != NULL) {
 			g_warning("gowl_config: unknown submerged-preset '%s'", v);
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-intensity")) {
-		self->submerged_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_intensity = CLAMP(config_double(self, 
 			mapping, "submerged-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-fps")) {
@@ -4242,15 +4411,15 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-clarity")) {
-		self->submerged_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_clarity = CLAMP(config_double(self, 
 			mapping, "submerged-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-opacity")) {
-		self->submerged_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_opacity = CLAMP(config_double(self, 
 			mapping, "submerged-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-brightness")) {
-		self->submerged_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_brightness = CLAMP(config_double(self, 
 			mapping, "submerged-brightness"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-frost")) {
@@ -4262,67 +4431,67 @@ gowl_config_apply_mapping(
 			mapping, "submerged-frost-passes"), 1, 6);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-depth")) {
-		self->submerged_depth = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_depth = CLAMP(config_double(self, 
 			mapping, "submerged-depth"), 0.0, 30.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-extinction-r")) {
-		self->submerged_extinction_r = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_extinction_r = CLAMP(config_double(self, 
 			mapping, "submerged-extinction-r"), 0.0, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-extinction-g")) {
-		self->submerged_extinction_g = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_extinction_g = CLAMP(config_double(self, 
 			mapping, "submerged-extinction-g"), 0.0, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-extinction-b")) {
-		self->submerged_extinction_b = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_extinction_b = CLAMP(config_double(self, 
 			mapping, "submerged-extinction-b"), 0.0, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-murk")) {
-		self->submerged_murk = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_murk = CLAMP(config_double(self, 
 			mapping, "submerged-murk"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-caustics")) {
-		self->submerged_caustics = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_caustics = CLAMP(config_double(self, 
 			mapping, "submerged-caustics"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-caustic-scale")) {
-		self->submerged_caustic_scale = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_caustic_scale = CLAMP(config_double(self, 
 			mapping, "submerged-caustic-scale"), 0.5, 24.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-shafts")) {
-		self->submerged_shafts = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_shafts = CLAMP(config_double(self, 
 			mapping, "submerged-shafts"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-shaft-lean")) {
-		self->submerged_shaft_lean = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_shaft_lean = CLAMP(config_double(self, 
 			mapping, "submerged-shaft-lean"), -2.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-motes")) {
-		self->submerged_motes = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_motes = CLAMP(config_double(self, 
 			mapping, "submerged-motes"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-mote-size")) {
-		self->submerged_mote_size = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_mote_size = CLAMP(config_double(self, 
 			mapping, "submerged-mote-size"), 0.4, 24.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-surface")) {
-		self->submerged_surface = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_surface = CLAMP(config_double(self, 
 			mapping, "submerged-surface"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-sway")) {
-		self->submerged_sway = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_sway = CLAMP(config_double(self, 
 			mapping, "submerged-sway"), 0.0, 80.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-fog")) {
-		self->submerged_fog = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_fog = CLAMP(config_double(self, 
 			mapping, "submerged-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-speed")) {
-		self->submerged_speed = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_speed = CLAMP(config_double(self, 
 			mapping, "submerged-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "submerged-drift")) {
-		self->submerged_drift = CLAMP(yaml_mapping_get_double_member(
+		self->submerged_drift = CLAMP(config_double(self, 
 			mapping, "submerged-drift"), 1.0, 600.0);
 	}
 
@@ -4334,10 +4503,11 @@ gowl_config_apply_mapping(
 			self->dew_preset = g_strdup(v);
 		} else if (v != NULL) {
 			g_warning("gowl_config: unknown dew-preset '%s'", v);
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "dew-intensity")) {
-		self->dew_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->dew_intensity = CLAMP(config_double(self, 
 			mapping, "dew-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-fps")) {
@@ -4356,19 +4526,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "dew-clarity")) {
-		self->dew_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->dew_clarity = CLAMP(config_double(self, 
 			mapping, "dew-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-opacity")) {
-		self->dew_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->dew_opacity = CLAMP(config_double(self, 
 			mapping, "dew-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-brightness")) {
-		self->dew_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->dew_brightness = CLAMP(config_double(self, 
 			mapping, "dew-brightness"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-light")) {
-		self->dew_light = yaml_mapping_get_double_member(
+		self->dew_light = config_double(self, 
 			mapping, "dew-light");
 	}
 	if (yaml_mapping_has_member(mapping, "dew-frost")) {
@@ -4380,68 +4550,68 @@ gowl_config_apply_mapping(
 			mapping, "dew-frost-passes"), 1, 6);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-radials")) {
-		self->dew_radials = CLAMP(yaml_mapping_get_double_member(
+		self->dew_radials = CLAMP(config_double(self, 
 			mapping, "dew-radials"), 3.0, 48.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-pitch")) {
-		self->dew_pitch = CLAMP(yaml_mapping_get_double_member(
+		self->dew_pitch = CLAMP(config_double(self, 
 			mapping, "dew-pitch"), 16.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-thread")) {
-		self->dew_thread = CLAMP(yaml_mapping_get_double_member(
+		self->dew_thread = CLAMP(config_double(self, 
 			mapping, "dew-thread"), 0.4, 12.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-drop")) {
-		self->dew_drop = CLAMP(yaml_mapping_get_double_member(
+		self->dew_drop = CLAMP(config_double(self, 
 			mapping, "dew-drop"), 0.5, 60.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-spacing")) {
-		self->dew_spacing = CLAMP(yaml_mapping_get_double_member(
+		self->dew_spacing = CLAMP(config_double(self, 
 			mapping, "dew-spacing"), 8.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-sag")) {
-		self->dew_sag = CLAMP(yaml_mapping_get_double_member(
+		self->dew_sag = CLAMP(config_double(self, 
 			mapping, "dew-sag"), 0.0, 200.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-depth")) {
-		self->dew_depth = CLAMP(yaml_mapping_get_double_member(
+		self->dew_depth = CLAMP(config_double(self, 
 			mapping, "dew-depth"), 0.0, 20.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-bulge")) {
-		self->dew_bulge = CLAMP(yaml_mapping_get_double_member(
+		self->dew_bulge = CLAMP(config_double(self, 
 			mapping, "dew-bulge"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-silk")) {
-		self->dew_silk = CLAMP(yaml_mapping_get_double_member(
+		self->dew_silk = CLAMP(config_double(self, 
 			mapping, "dew-silk"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-glint")) {
-		self->dew_glint = CLAMP(yaml_mapping_get_double_member(
+		self->dew_glint = CLAMP(config_double(self, 
 			mapping, "dew-glint"), 0.0, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-shine")) {
-		self->dew_shine = CLAMP(yaml_mapping_get_double_member(
+		self->dew_shine = CLAMP(config_double(self, 
 			mapping, "dew-shine"), 1.0, 256.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-rim")) {
-		self->dew_rim = CLAMP(yaml_mapping_get_double_member(
+		self->dew_rim = CLAMP(config_double(self, 
 			mapping, "dew-rim"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-sway")) {
-		self->dew_sway = CLAMP(yaml_mapping_get_double_member(
+		self->dew_sway = CLAMP(config_double(self, 
 			mapping, "dew-sway"), 0.0, 40.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-fog")) {
-		self->dew_fog = CLAMP(yaml_mapping_get_double_member(
+		self->dew_fog = CLAMP(config_double(self, 
 			mapping, "dew-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "dew-speed")) {
-		self->dew_speed = CLAMP(yaml_mapping_get_double_member(
+		self->dew_speed = CLAMP(config_double(self, 
 			mapping, "dew-speed"), 0.0, 5.0);
 	}
 
 	if (yaml_mapping_has_member(mapping, "bokeh-radius")) {
-		self->bokeh_radius = CLAMP(yaml_mapping_get_double_member(
+		self->bokeh_radius = CLAMP(config_double(self, 
 			mapping, "bokeh-radius"), 0.0, 200.0);
 	}
 	if (yaml_mapping_has_member(mapping, "bokeh-downscale")) {
@@ -4459,23 +4629,23 @@ gowl_config_apply_mapping(
 			mapping, "bokeh-blades"), 0, 12);
 	}
 	if (yaml_mapping_has_member(mapping, "bokeh-rotation")) {
-		self->bokeh_rotation = yaml_mapping_get_double_member(
+		self->bokeh_rotation = config_double(self, 
 			mapping, "bokeh-rotation");
 	}
 	if (yaml_mapping_has_member(mapping, "bokeh-highlight")) {
-		self->bokeh_highlight = CLAMP(yaml_mapping_get_double_member(
+		self->bokeh_highlight = CLAMP(config_double(self, 
 			mapping, "bokeh-highlight"), 0.0, 32.0);
 	}
 	if (yaml_mapping_has_member(mapping, "bokeh-threshold")) {
-		self->bokeh_threshold = CLAMP(yaml_mapping_get_double_member(
+		self->bokeh_threshold = CLAMP(config_double(self, 
 			mapping, "bokeh-threshold"), 0.0, 0.99);
 	}
 	if (yaml_mapping_has_member(mapping, "bokeh-edge")) {
-		self->bokeh_edge = CLAMP(yaml_mapping_get_double_member(
+		self->bokeh_edge = CLAMP(config_double(self, 
 			mapping, "bokeh-edge"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "bokeh-brightness")) {
-		self->bokeh_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->bokeh_brightness = CLAMP(config_double(self, 
 			mapping, "bokeh-brightness"), 0.0, 2.0);
 	}
 
@@ -4494,6 +4664,7 @@ gowl_config_apply_mapping(
 			self->crt_preset = g_strdup(v);
 		} else {
 			g_warning("gowl_config: unknown crt-preset '%s'", v);
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "crt-mask-kind")) {
@@ -4507,6 +4678,7 @@ gowl_config_apply_mapping(
 		} else {
 			g_warning("gowl_config: unknown crt-mask-kind '%s'; expected "
 			          "none, grille, shadow or slot", v);
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "crt-lines")) {
@@ -4533,59 +4705,59 @@ gowl_config_apply_mapping(
 	if (yaml_mapping_has_member(mapping, "crt-curvature")) {
 		/* Past 0.9 the faceplate would have to pass the equator of its
 		 * own sphere, which is not a tube any more. */
-		self->crt_curvature = CLAMP(yaml_mapping_get_double_member(
+		self->crt_curvature = CLAMP(config_double(self, 
 			mapping, "crt-curvature"), 0.0, 0.9);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-curvature-y")) {
-		self->crt_curvature_y = CLAMP(yaml_mapping_get_double_member(
+		self->crt_curvature_y = CLAMP(config_double(self, 
 			mapping, "crt-curvature-y"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-scanline")) {
-		self->crt_scanline = CLAMP(yaml_mapping_get_double_member(
+		self->crt_scanline = CLAMP(config_double(self, 
 			mapping, "crt-scanline"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-beam")) {
-		self->crt_beam = CLAMP(yaml_mapping_get_double_member(
+		self->crt_beam = CLAMP(config_double(self, 
 			mapping, "crt-beam"), 0.08, 0.45);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-beam-bloom")) {
-		self->crt_beam_bloom = CLAMP(yaml_mapping_get_double_member(
+		self->crt_beam_bloom = CLAMP(config_double(self, 
 			mapping, "crt-beam-bloom"), 0.0, 0.40);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-mask")) {
-		self->crt_mask = CLAMP(yaml_mapping_get_double_member(
+		self->crt_mask = CLAMP(config_double(self, 
 			mapping, "crt-mask"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-bloom")) {
-		self->crt_bloom = CLAMP(yaml_mapping_get_double_member(
+		self->crt_bloom = CLAMP(config_double(self, 
 			mapping, "crt-bloom"), 0.0, 4.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-bloom-cut")) {
-		self->crt_bloom_cut = CLAMP(yaml_mapping_get_double_member(
+		self->crt_bloom_cut = CLAMP(config_double(self, 
 			mapping, "crt-bloom-cut"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-vignette")) {
-		self->crt_vignette = CLAMP(yaml_mapping_get_double_member(
+		self->crt_vignette = CLAMP(config_double(self, 
 			mapping, "crt-vignette"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-corner")) {
-		self->crt_corner = CLAMP(yaml_mapping_get_double_member(
+		self->crt_corner = CLAMP(config_double(self, 
 			mapping, "crt-corner"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-convergence")) {
-		self->crt_convergence = CLAMP(yaml_mapping_get_double_member(
+		self->crt_convergence = CLAMP(config_double(self, 
 			mapping, "crt-convergence"), 0.0, 16.0);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-hum")) {
-		self->crt_hum = CLAMP(yaml_mapping_get_double_member(
+		self->crt_hum = CLAMP(config_double(self, 
 			mapping, "crt-hum"), 0.0, 0.5);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-gamma")) {
-		self->crt_gamma = CLAMP(yaml_mapping_get_double_member(
+		self->crt_gamma = CLAMP(config_double(self, 
 			mapping, "crt-gamma"), 1.0, 3.2);
 	}
 	if (yaml_mapping_has_member(mapping, "crt-brightness")) {
-		self->crt_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->crt_brightness = CLAMP(config_double(self, 
 			mapping, "crt-brightness"), 0.0, 4.0);
 	}
 
@@ -4596,19 +4768,19 @@ gowl_config_apply_mapping(
 	if (yaml_mapping_has_member(mapping, "rain-lightning-rate")) {
 		/* Half a second is a strobe and five minutes is a rumour; both
 		 * ends are reachable and neither is a default. */
-		self->rain_lightning_rate = CLAMP(yaml_mapping_get_double_member(
+		self->rain_lightning_rate = CLAMP(config_double(self, 
 			mapping, "rain-lightning-rate"), 0.5, 300.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-lightning-power")) {
-		self->rain_lightning_power = CLAMP(yaml_mapping_get_double_member(
+		self->rain_lightning_power = CLAMP(config_double(self, 
 			mapping, "rain-lightning-power"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-impact")) {
-		self->rain_impact = CLAMP(yaml_mapping_get_double_member(
+		self->rain_impact = CLAMP(config_double(self, 
 			mapping, "rain-impact"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "rain-speed")) {
-		self->rain_speed = CLAMP(yaml_mapping_get_double_member(
+		self->rain_speed = CLAMP(config_double(self, 
 			mapping, "rain-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-preset")) {
@@ -4622,10 +4794,11 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: unknown fizz-preset '%s'; "
 			          "expected flat, sparkling, soda, seltzer or champagne",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-intensity")) {
-		self->fizz_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_intensity = CLAMP(config_double(self, 
 			mapping, "fizz-intensity"), 0.0, 3.0);
 	}
 	/* 0 means every frame the output gives us. */
@@ -4646,19 +4819,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-clarity")) {
-		self->fizz_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_clarity = CLAMP(config_double(self, 
 			mapping, "fizz-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-opacity")) {
-		self->fizz_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_opacity = CLAMP(config_double(self, 
 			mapping, "fizz-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-brightness")) {
-		self->fizz_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_brightness = CLAMP(config_double(self, 
 			mapping, "fizz-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-light")) {
-		self->fizz_light = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_light = CLAMP(config_double(self, 
 			mapping, "fizz-light"), -180.0, 180.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-frost")) {
@@ -4671,67 +4844,67 @@ gowl_config_apply_mapping(
 	}
 	/* The overrides on the preset, each at its sentinel until named. */
 	if (yaml_mapping_has_member(mapping, "fizz-cell")) {
-		self->fizz_cell = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_cell = CLAMP(config_double(self, 
 			mapping, "fizz-cell"), 8.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-bubble")) {
-		self->fizz_bubble = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_bubble = CLAMP(config_double(self, 
 			mapping, "fizz-bubble"), 0.01, 0.22);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-growth")) {
-		self->fizz_growth = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_growth = CLAMP(config_double(self, 
 			mapping, "fizz-growth"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-sites")) {
-		self->fizz_sites = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_sites = CLAMP(config_double(self, 
 			mapping, "fizz-sites"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-site-width")) {
-		self->fizz_site_width = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_site_width = CLAMP(config_double(self, 
 			mapping, "fizz-site-width"), 12.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-spacing")) {
-		self->fizz_spacing = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_spacing = CLAMP(config_double(self, 
 			mapping, "fizz-spacing"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-stray")) {
-		self->fizz_stray = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_stray = CLAMP(config_double(self, 
 			mapping, "fizz-stray"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-cling")) {
-		self->fizz_cling = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_cling = CLAMP(config_double(self, 
 			mapping, "fizz-cling"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-wobble")) {
-		self->fizz_wobble = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_wobble = CLAMP(config_double(self, 
 			mapping, "fizz-wobble"), 0.0, 200.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-foam")) {
-		self->fizz_foam = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_foam = CLAMP(config_double(self, 
 			mapping, "fizz-foam"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-foam-depth")) {
-		self->fizz_foam_depth = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_foam_depth = CLAMP(config_double(self, 
 			mapping, "fizz-foam-depth"), 0.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-depth")) {
-		self->fizz_depth = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_depth = CLAMP(config_double(self, 
 			mapping, "fizz-depth"), 0.0, 20.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-mirror")) {
-		self->fizz_mirror = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_mirror = CLAMP(config_double(self, 
 			mapping, "fizz-mirror"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-fog")) {
-		self->fizz_fog = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_fog = CLAMP(config_double(self, 
 			mapping, "fizz-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-specular")) {
-		self->fizz_specular = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_specular = CLAMP(config_double(self, 
 			mapping, "fizz-specular"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "fizz-speed")) {
-		self->fizz_speed = CLAMP(yaml_mapping_get_double_member(
+		self->fizz_speed = CLAMP(config_double(self, 
 			mapping, "fizz-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-preset")) {
@@ -4745,10 +4918,11 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: unknown leaves-preset '%s'; "
 			          "expected turning, autumn, peak, blustery or gale",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-intensity")) {
-		self->leaves_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_intensity = CLAMP(config_double(self, 
 			mapping, "leaves-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-fps")) {
@@ -4784,15 +4958,15 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-opacity")) {
-		self->leaves_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_opacity = CLAMP(config_double(self, 
 			mapping, "leaves-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-brightness")) {
-		self->leaves_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_brightness = CLAMP(config_double(self, 
 			mapping, "leaves-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-light")) {
-		self->leaves_light = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_light = CLAMP(config_double(self, 
 			mapping, "leaves-light"), -180.0, 180.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-frost")) {
@@ -4805,75 +4979,75 @@ gowl_config_apply_mapping(
 	}
 	/* The overrides on the preset, each at its sentinel until named. */
 	if (yaml_mapping_has_member(mapping, "leaves-leaf")) {
-		self->leaves_leaf = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_leaf = CLAMP(config_double(self, 
 			mapping, "leaves-leaf"), 8.0, 500.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-cell")) {
-		self->leaves_cell = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_cell = CLAMP(config_double(self, 
 			mapping, "leaves-cell"), 32.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-stuck")) {
-		self->leaves_stuck = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_stuck = CLAMP(config_double(self, 
 			mapping, "leaves-stuck"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-column")) {
-		self->leaves_column = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_column = CLAMP(config_double(self, 
 			mapping, "leaves-column"), 32.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-falling")) {
-		self->leaves_falling = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_falling = CLAMP(config_double(self, 
 			mapping, "leaves-falling"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-flutter")) {
-		self->leaves_flutter = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_flutter = CLAMP(config_double(self, 
 			mapping, "leaves-flutter"), 0.0, 0.45);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-tumble")) {
-		self->leaves_tumble = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_tumble = CLAMP(config_double(self, 
 			mapping, "leaves-tumble"), 0.0, 12.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-wind")) {
-		self->leaves_wind = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_wind = CLAMP(config_double(self, 
 			mapping, "leaves-wind"), -2000.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-gust")) {
-		self->leaves_gust = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_gust = CLAMP(config_double(self, 
 			mapping, "leaves-gust"), 0.0, 3000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-gustiness")) {
-		self->leaves_gustiness = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_gustiness = CLAMP(config_double(self, 
 			mapping, "leaves-gustiness"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-curl")) {
-		self->leaves_curl = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_curl = CLAMP(config_double(self, 
 			mapping, "leaves-curl"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-veins")) {
-		self->leaves_veins = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_veins = CLAMP(config_double(self, 
 			mapping, "leaves-veins"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-translucency")) {
-		self->leaves_translucency = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_translucency = CLAMP(config_double(self, 
 			mapping, "leaves-translucency"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-gloss")) {
-		self->leaves_gloss = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_gloss = CLAMP(config_double(self, 
 			mapping, "leaves-gloss"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-shadow")) {
-		self->leaves_shadow = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_shadow = CLAMP(config_double(self, 
 			mapping, "leaves-shadow"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-fog")) {
-		self->leaves_fog = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_fog = CLAMP(config_double(self, 
 			mapping, "leaves-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-speed")) {
-		self->leaves_speed = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_speed = CLAMP(config_double(self, 
 			mapping, "leaves-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "leaves-tenure")) {
-		self->leaves_tenure = CLAMP(yaml_mapping_get_double_member(
+		self->leaves_tenure = CLAMP(config_double(self, 
 			mapping, "leaves-tenure"), 1.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-preset")) {
@@ -4887,10 +5061,11 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: unknown snow-preset '%s'; "
 			          "expected flurry, light, steady, heavy or blizzard",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "snow-intensity")) {
-		self->snow_intensity = CLAMP(yaml_mapping_get_double_member(
+		self->snow_intensity = CLAMP(config_double(self, 
 			mapping, "snow-intensity"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-fps")) {
@@ -4910,19 +5085,19 @@ gowl_config_apply_mapping(
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "snow-clarity")) {
-		self->snow_clarity = CLAMP(yaml_mapping_get_double_member(
+		self->snow_clarity = CLAMP(config_double(self, 
 			mapping, "snow-clarity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-opacity")) {
-		self->snow_opacity = CLAMP(yaml_mapping_get_double_member(
+		self->snow_opacity = CLAMP(config_double(self, 
 			mapping, "snow-opacity"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-brightness")) {
-		self->snow_brightness = CLAMP(yaml_mapping_get_double_member(
+		self->snow_brightness = CLAMP(config_double(self, 
 			mapping, "snow-brightness"), 0.2, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-light")) {
-		self->snow_light = CLAMP(yaml_mapping_get_double_member(
+		self->snow_light = CLAMP(config_double(self, 
 			mapping, "snow-light"), -180.0, 180.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-frost")) {
@@ -4935,99 +5110,99 @@ gowl_config_apply_mapping(
 	}
 	/* The overrides on the preset, each at its sentinel until named. */
 	if (yaml_mapping_has_member(mapping, "snow-flake")) {
-		self->snow_flake = CLAMP(yaml_mapping_get_double_member(
+		self->snow_flake = CLAMP(config_double(self, 
 			mapping, "snow-flake"), 4.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-cell")) {
-		self->snow_cell = CLAMP(yaml_mapping_get_double_member(
+		self->snow_cell = CLAMP(config_double(self, 
 			mapping, "snow-cell"), 16.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-settled")) {
-		self->snow_settled = CLAMP(yaml_mapping_get_double_member(
+		self->snow_settled = CLAMP(config_double(self, 
 			mapping, "snow-settled"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-column")) {
-		self->snow_column = CLAMP(yaml_mapping_get_double_member(
+		self->snow_column = CLAMP(config_double(self, 
 			mapping, "snow-column"), 16.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-falling")) {
-		self->snow_falling = CLAMP(yaml_mapping_get_double_member(
+		self->snow_falling = CLAMP(config_double(self, 
 			mapping, "snow-falling"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-arms")) {
-		self->snow_arms = CLAMP(yaml_mapping_get_double_member(
+		self->snow_arms = CLAMP(config_double(self, 
 			mapping, "snow-arms"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-drift")) {
-		self->snow_drift = CLAMP(yaml_mapping_get_double_member(
+		self->snow_drift = CLAMP(config_double(self, 
 			mapping, "snow-drift"), -2000.0, 2000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-flutter")) {
-		self->snow_flutter = CLAMP(yaml_mapping_get_double_member(
+		self->snow_flutter = CLAMP(config_double(self, 
 			mapping, "snow-flutter"), 0.0, 0.40);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-spin")) {
-		self->snow_spin = CLAMP(yaml_mapping_get_double_member(
+		self->snow_spin = CLAMP(config_double(self, 
 			mapping, "snow-spin"), 0.0, 8.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-melt")) {
-		self->snow_melt = CLAMP(yaml_mapping_get_double_member(
+		self->snow_melt = CLAMP(config_double(self, 
 			mapping, "snow-melt"), 0.0, 0.80);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-shrink")) {
-		self->snow_shrink = CLAMP(yaml_mapping_get_double_member(
+		self->snow_shrink = CLAMP(config_double(self, 
 			mapping, "snow-shrink"), 0.05, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-depth")) {
-		self->snow_depth = CLAMP(yaml_mapping_get_double_member(
+		self->snow_depth = CLAMP(config_double(self, 
 			mapping, "snow-depth"), 0.0, 20.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-runs")) {
-		self->snow_runs = CLAMP(yaml_mapping_get_double_member(
+		self->snow_runs = CLAMP(config_double(self, 
 			mapping, "snow-runs"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-run-width")) {
-		self->snow_run_width = CLAMP(yaml_mapping_get_double_member(
+		self->snow_run_width = CLAMP(config_double(self, 
 			mapping, "snow-run-width"), 10.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-run-length")) {
-		self->snow_run_length = CLAMP(yaml_mapping_get_double_member(
+		self->snow_run_length = CLAMP(config_double(self, 
 			mapping, "snow-run-length"), 0.0, 4000.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-beads")) {
-		self->snow_beads = CLAMP(yaml_mapping_get_double_member(
+		self->snow_beads = CLAMP(config_double(self, 
 			mapping, "snow-beads"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-ice")) {
-		self->snow_ice = CLAMP(yaml_mapping_get_double_member(
+		self->snow_ice = CLAMP(config_double(self, 
 			mapping, "snow-ice"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-ice-rate")) {
-		self->snow_ice_rate = CLAMP(yaml_mapping_get_double_member(
+		self->snow_ice_rate = CLAMP(config_double(self, 
 			mapping, "snow-ice-rate"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-ice-scale")) {
-		self->snow_ice_scale = CLAMP(yaml_mapping_get_double_member(
+		self->snow_ice_scale = CLAMP(config_double(self, 
 			mapping, "snow-ice-scale"), 4.0, 400.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-sparkle")) {
-		self->snow_sparkle = CLAMP(yaml_mapping_get_double_member(
+		self->snow_sparkle = CLAMP(config_double(self, 
 			mapping, "snow-sparkle"), 0.0, 2.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-fog")) {
-		self->snow_fog = CLAMP(yaml_mapping_get_double_member(
+		self->snow_fog = CLAMP(config_double(self, 
 			mapping, "snow-fog"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-glow")) {
-		self->snow_glow = CLAMP(yaml_mapping_get_double_member(
+		self->snow_glow = CLAMP(config_double(self, 
 			mapping, "snow-glow"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-specular")) {
-		self->snow_specular = CLAMP(yaml_mapping_get_double_member(
+		self->snow_specular = CLAMP(config_double(self, 
 			mapping, "snow-specular"), 0.0, 3.0);
 	}
 	if (yaml_mapping_has_member(mapping, "snow-speed")) {
-		self->snow_speed = CLAMP(yaml_mapping_get_double_member(
+		self->snow_speed = CLAMP(config_double(self, 
 			mapping, "snow-speed"), 0.0, 5.0);
 	}
 	if (yaml_mapping_has_member(mapping, "hints-keys")) {
@@ -5047,6 +5222,7 @@ gowl_config_apply_mapping(
 			g_warning("gowl_config: hints-keys '%s' is empty, too short "
 			          "or has a repeated character; keeping the default",
 			          v != NULL ? v : "(null)");
+			self->problems++;
 		}
 	}
 	if (yaml_mapping_has_member(mapping, "hints-colors")) {
@@ -5071,7 +5247,7 @@ gowl_config_apply_mapping(
 			mapping, "hints-border-width"), 0, 32);
 	}
 	if (yaml_mapping_has_member(mapping, "hints-scrim")) {
-		self->hints_scrim = CLAMP(yaml_mapping_get_double_member(
+		self->hints_scrim = CLAMP(config_double(self, 
 			mapping, "hints-scrim"), 0.0, 1.0);
 	}
 	if (yaml_mapping_has_member(mapping, "hints-warp-pointer")) {
@@ -5169,6 +5345,7 @@ gowl_config_apply_mapping(
 					g_warning("gowl_config: wallpaper-tags key '%s' is not "
 					          "a tag number between 1 and %d", key,
 					          GOWL_CONFIG_MAX_TAGS);
+					self->problems++;
 					continue;
 				}
 				g_free(self->wallpaper_tags[tag - 1]);
@@ -5239,6 +5416,7 @@ gowl_config_apply_mapping(
 				if (path == NULL) {
 					g_warning("gowl_config: wallpaper-outputs '%s' has "
 					          "no path", key);
+					self->problems++;
 					continue;
 				}
 				gowl_config_set_wallpaper_output(self, key, path, mode);
@@ -5256,29 +5434,29 @@ gowl_config_apply_mapping(
 	}
 
 	if (yaml_mapping_has_member(mapping, "scroll-column-width")) {
-		self->scroll_column_width = yaml_mapping_get_double_member(
+		self->scroll_column_width = config_double(self, 
 			mapping, "scroll-column-width");
 	}
 
 	if (yaml_mapping_has_member(mapping, "mfact")) {
-		gdouble val = yaml_mapping_get_double_member(mapping, "mfact");
-		g_object_set(self, "mfact", val, NULL);
+		gdouble val = config_double(self, mapping, "mfact");
+		config_set_number(self, "mfact", val);
 	}
 	if (yaml_mapping_has_member(mapping, "nmaster")) {
 		gint64 val = yaml_mapping_get_int_member(mapping, "nmaster");
-		g_object_set(self, "nmaster", (gint)val, NULL);
+		config_set_number(self, "nmaster", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "tag-count")) {
 		gint64 val = yaml_mapping_get_int_member(mapping, "tag-count");
-		g_object_set(self, "tag-count", (gint)val, NULL);
+		config_set_number(self, "tag-count", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "repeat-rate")) {
 		gint64 val = yaml_mapping_get_int_member(mapping, "repeat-rate");
-		g_object_set(self, "repeat-rate", (gint)val, NULL);
+		config_set_number(self, "repeat-rate", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "repeat-delay")) {
 		gint64 val = yaml_mapping_get_int_member(mapping, "repeat-delay");
-		g_object_set(self, "repeat-delay", (gint)val, NULL);
+		config_set_number(self, "repeat-delay", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "terminal")) {
 		const gchar *val = yaml_mapping_get_string_member(mapping, "terminal");
@@ -5299,12 +5477,12 @@ gowl_config_apply_mapping(
 		g_object_set(self, "manage-lid", val, NULL);
 	}
 	if (yaml_mapping_has_member(mapping, "idle-timeout")) {
-		gint val = (gint)yaml_mapping_get_int_member(mapping, "idle-timeout");
-		g_object_set(self, "idle-timeout", val, NULL);
+		gint64 val = yaml_mapping_get_int_member(mapping, "idle-timeout");
+		config_set_number(self, "idle-timeout", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "dpms-timeout")) {
-		gint val = (gint)yaml_mapping_get_int_member(mapping, "dpms-timeout");
-		g_object_set(self, "dpms-timeout", val, NULL);
+		gint64 val = yaml_mapping_get_int_member(mapping, "dpms-timeout");
+		config_set_number(self, "dpms-timeout", (gdouble)val);
 	}
 	if (yaml_mapping_has_member(mapping, "hdr-unmanaged")) {
 		self->hdr_unmanaged = yaml_mapping_get_boolean_member(
@@ -5328,7 +5506,7 @@ gowl_config_apply_mapping(
 	if (yaml_mapping_has_member(mapping, "hdr-sdr-white")) {
 		/* Below about 40 the desktop is unreadable and above a few
 		 * hundred it is the uncorrected picture again. */
-		self->hdr_sdr_white = CLAMP(yaml_mapping_get_double_member(
+		self->hdr_sdr_white = CLAMP(config_double(self, 
 			mapping, "hdr-sdr-white"), 40.0, 600.0);
 	}
 	if (yaml_mapping_has_member(mapping, "allow-tearing")) {
@@ -5569,8 +5747,12 @@ gowl_config_apply_mapping(
 				continue;
 			if (!yaml_action_entry(self, val_map, &action, &arg_str, &desc_str))
 				continue;
-			if (!gowl_mousebind_parse(bind_str, &mods, &button))
+			if (!gowl_mousebind_parse(bind_str, &mods, &button)) {
+				g_warning("gowl_config: failed to parse mousebind '%s'",
+				          bind_str);
+				self->problems++;
 				continue;
+			}
 			gowl_config_add_mousebind(self, mods, button, action,
 			                          arg_str, desc_str);
 		}
@@ -5601,8 +5783,12 @@ gowl_config_apply_mapping(
 				continue;
 			if (!yaml_action_entry(self, val_map, &action, &arg_str, &desc_str))
 				continue;
-			if (!gowl_gesture_parse(bind_str, &kind, &dir, &fingers))
+			if (!gowl_gesture_parse(bind_str, &kind, &dir, &fingers)) {
+				g_warning("gowl_config: failed to parse gesture '%s'",
+				          bind_str);
+				self->problems++;
 				continue;
+			}
 			gowl_config_add_gesture(self, kind, dir, fingers, action,
 			                        arg_str, desc_str);
 		}
@@ -5844,8 +6030,14 @@ gowl_config_apply_mapping(
 					continue;
 
 				action_str = yaml_mapping_get_string_member(val_map, "action");
-				if (action_str == NULL)
+				if (action_str == NULL) {
+					/* Silently dropped before: --check-config
+					 * said "config ok" over it. */
+					g_warning("gowl_config: keybind '%s' has no action",
+					          bind_str);
+					self->problems++;
 					continue;
+				}
 
 				arg_str = NULL;
 				if (yaml_mapping_has_member(val_map, "arg"))
@@ -5861,6 +6053,7 @@ gowl_config_apply_mapping(
 				if (!gowl_keybind_parse(bind_str, &mods, &keysym)) {
 					g_warning("gowl_config: failed to parse keybind '%s'",
 					          bind_str);
+					self->problems++;
 					continue;
 				}
 
@@ -5875,14 +6068,20 @@ gowl_config_apply_mapping(
 					g_strdelimit(norm, "_", '-');
 					enum_val = g_enum_get_value_by_nick(action_class, norm);
 				}
-				action = GOWL_ACTION_NONE;
-				if (enum_val != NULL)
-					action = enum_val->value;
-				else {
-					g_warning("gowl_config: unknown action '%s'", action_str);
-					self->problems++;
-				}
 				g_type_class_unref(action_class);
+				/* An unknown action is skipped, as `modes:' does
+				 * (yaml_action_entry()).  It used to be bound as
+				 * `none', which the dispatcher counts as handled:
+				 * a typo -- `kill_clinet' on Ctrl+c -- swallowed
+				 * the chord for every application. */
+				if (enum_val == NULL) {
+					g_warning("gowl_config: unknown action '%s' on "
+					          "keybind '%s'; the key is left unbound",
+					          action_str, bind_str);
+					self->problems++;
+					continue;
+				}
+				action = enum_val->value;
 
 				g_debug("gowl_config: keybind '%s' -> mods=0x%x sym=0x%x action=%d",
 			        bind_str, mods, keysym, action);
@@ -5980,7 +6179,7 @@ gowl_config_apply_mapping(
 						added->fullscreen = yaml_mapping_get_boolean_member(
 							rule_map, "fullscreen");
 					if (yaml_mapping_has_member(rule_map, "opacity")) {
-						gdouble o = yaml_mapping_get_double_member(
+						gdouble o = config_double(self, 
 							rule_map, "opacity");
 						if (o < 0.05 || o > 1.0) {
 							g_warning("gowl_config: rule opacity %.2f "
@@ -6027,9 +6226,13 @@ gowl_config_apply_mapping(
 						gint t = (gint)yaml_mapping_get_int_member(
 							rule_map, "on-tag");
 
-						if (t < 1 || t > 9) {
+						/* Any tag a tag-count can make (1-31),
+						 * not a fixed nine: with tag-count 12,
+						 * on-tag 11 is a real tag. */
+						if (t < 1 || t > GOWL_MAX_TAGS) {
 							g_warning("gowl_config: rules: on-tag %d is "
-							          "not a tag (1-9)", t);
+							          "not a tag (1-%d)", t,
+							          GOWL_MAX_TAGS);
 							self->problems++;
 						} else {
 							added->on_tag = t;
@@ -6107,9 +6310,9 @@ gowl_config_apply_mapping(
 				if (yaml_mapping_has_member(dd_map, "anchor"))
 					anchor_str = yaml_mapping_get_string_member(dd_map, "anchor");
 				if (yaml_mapping_has_member(dd_map, "width-pct"))
-					width_pct = yaml_mapping_get_double_member(dd_map, "width-pct");
+					width_pct = config_double(self, dd_map, "width-pct");
 				if (yaml_mapping_has_member(dd_map, "height-pct"))
-					height_pct = yaml_mapping_get_double_member(dd_map, "height-pct");
+					height_pct = config_double(self, dd_map, "height-pct");
 				if (yaml_mapping_has_member(dd_map, "width"))
 					width_abs = (gint)yaml_mapping_get_int_member(dd_map, "width");
 				if (yaml_mapping_has_member(dd_map, "height"))
@@ -6128,6 +6331,7 @@ gowl_config_apply_mapping(
 
 				if (name == NULL || spawn_cmd == NULL) {
 					g_warning("gowl-config: dropdown entry %u missing name or spawn-cmd", i);
+					self->problems++;
 					continue;
 				}
 
@@ -6294,7 +6498,7 @@ gowl_config_apply_mapping(
 				if (mon_cfg_map == NULL)
 					continue;
 
-				mc = parse_monitor_config(mon_cfg_map);
+				mc = parse_monitor_config(self, mon_cfg_map);
 				check_known_keys(self, mon_cfg_map, "monitors", monitor_keys);
 				g_debug("gowl_config: monitor '%s': "
 				        "w=%d h=%d refresh=%.1f x=%d y=%d "

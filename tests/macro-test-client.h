@@ -68,6 +68,8 @@ typedef struct {
 	guint32  key;
 	guint32  state;
 	guint32  mods;     /* depressed mask when it arrived */
+	guint32  locked;   /* locked mask when it arrived */
+	guint    keymap;   /* how many keymaps had arrived by then */
 } KeySeen;
 
 typedef struct {
@@ -88,6 +90,9 @@ typedef struct {
 	GMutex   lock;
 	gint     focused;            /* window with keyboard focus, -1 none */
 	guint32  mods;
+	guint32  locked;
+	guint    n_keymaps;          /* wl_keyboard.keymap events seen */
+	gchar   *keymap;             /* the last keymap's text */
 	KeySeen  keys[MAX_KEYS];
 	gint     n_keys;
 	gint     enters[N_WINDOWS];
@@ -162,8 +167,25 @@ G_GNUC_UNUSED static void
 kb_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd,
           uint32_t size)
 {
-	(void)data; (void)k; (void)format; (void)size;
+	Client *c = data;
+	gchar *text = NULL;
+	void *map;
+
+	(void)k; (void)format;
+	/* Kept, so a test can tell which keyboard's keymap a key was
+	   read in (a virtual keyboard's own, or the group's). */
+	map = size > 0 ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)
+	               : MAP_FAILED;
+	if (map != MAP_FAILED) {
+		text = g_strndup(map, size);
+		munmap(map, size);
+	}
 	close(fd);
+	g_mutex_lock(&c->lock);
+	g_free(c->keymap);
+	c->keymap = text;
+	c->n_keymaps++;
+	g_mutex_unlock(&c->lock);
 }
 
 G_GNUC_UNUSED static void
@@ -207,6 +229,8 @@ kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
 		c->keys[c->n_keys].key = key;
 		c->keys[c->n_keys].state = state;
 		c->keys[c->n_keys].mods = c->mods;
+		c->keys[c->n_keys].locked = c->locked;
+		c->keys[c->n_keys].keymap = c->n_keymaps;
 		c->n_keys++;
 	}
 	g_mutex_unlock(&c->lock);
@@ -219,9 +243,10 @@ kb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
 {
 	Client *c = data;
 
-	(void)k; (void)serial; (void)latched; (void)locked; (void)group;
+	(void)k; (void)serial; (void)latched; (void)group;
 	g_mutex_lock(&c->lock);
 	c->mods = depressed;
+	c->locked = locked;
 	g_mutex_unlock(&c->lock);
 }
 
@@ -736,6 +761,7 @@ rig_down(Rig *r)
 	if (r->client.ti_log != NULL)
 		g_string_free(r->client.ti_log, TRUE);
 	g_free(r->client.ti_commit);
+	g_free(r->client.keymap);
 	g_mutex_clear(&r->client.lock);
 }
 

@@ -72,8 +72,35 @@ static void runner_step   (HkRunner *r);
 static void runner_resume (HkRunner *r);
 static void play_kick     (GowlModuleHotkey *self);
 static gint play_tick     (gpointer data);
+static void play_restore  (GowlModuleHotkey *self,
+                           HkPlay           *p);
+static void play_free     (HkPlay *p);
+static HkPostBox *post_box_ref (HkPostBox *box);
+static void post_to       (HkPostBox        *box,
+                           void            (*func) (GowlModuleHotkey *self,
+                                                    gpointer          data),
+                           gpointer          data,
+                           GDestroyNotify    destroy);
 
 /* ── Our own input ───────────────────────────────────────────────────── */
+
+/* Notes what our own typing holds down, while a Send or a mouse action
+ * injects: a press is held until its release comes by. */
+static void
+sent_note(
+	GHashTable *held,
+	guint32     code,
+	gboolean    pressed,
+	gint        level
+){
+	if (held == NULL)
+		return;
+	if (pressed)
+		g_hash_table_replace(held, GUINT_TO_POINTER(code),
+		                     GINT_TO_POINTER(level + 1));
+	else
+		g_hash_table_remove(held, GUINT_TO_POINTER(code));
+}
 
 void
 hk_inject_key(
@@ -86,6 +113,8 @@ hk_inject_key(
 
 	if (self->compositor == NULL || keycode == 0)
 		return;
+	if (self->tracking > 0)
+		sent_note(self->sent_keys, keycode, pressed, level);
 	saved = self->inject_level;
 	self->injecting++;
 	self->inject_level = level;
@@ -105,6 +134,8 @@ hk_inject_button(
 
 	if (self->compositor == NULL || button == 0)
 		return;
+	if (self->tracking > 0)
+		sent_note(self->sent_buttons, button, pressed, level);
 	saved = self->inject_level;
 	self->injecting++;
 	self->inject_level = level;
@@ -461,15 +492,76 @@ hk_cancel_all(GowlModuleHotkey *self)
 		wl_event_source_remove(self->fire_idle);
 		self->fire_idle = NULL;
 	}
+	/* The typing: what it lifted goes back, what it pressed comes up --
+	 * a `{Ctrl down}{Sleep 400}{Ctrl up}' cancelled in the sleep would
+	 * otherwise leave Ctrl held in the seat */
 	while ((p = g_queue_pop_head(self->plays)) != NULL) {
+		if (p->started)
+			play_restore(self, p);
 		hk_send_plan_free(p->plan);
 		g_free(p);
 	}
+	hk_sent_release(self);
 	if (self->play_timer != NULL) {
 		wl_event_source_remove(self->play_timer);
 		self->play_timer = NULL;
 	}
 	self->playing = FALSE;
+}
+
+/**
+ * hk_sent_release:
+ * @self: the module
+ *
+ * Releases every key and button our own typing or mouse actions pressed
+ * and have not released yet.  A key the user holds physically is left
+ * down: its own release is still to come.
+ */
+void
+hk_sent_release(GowlModuleHotkey *self)
+{
+	g_autoptr(GHashTable) keys = NULL;
+	g_autoptr(GHashTable) buttons = NULL;
+	GHashTableIter it;
+	gpointer k;
+	gpointer v;
+
+	if (self->sent_keys == NULL)
+		return;
+	/* Swapped out first: the releases are not to be recorded, and
+	 * nothing below may change the tables being walked */
+	keys = g_steal_pointer(&self->sent_keys);
+	buttons = g_steal_pointer(&self->sent_buttons);
+	self->sent_keys = g_hash_table_new(g_direct_hash, g_direct_equal);
+	self->sent_buttons = g_hash_table_new(g_direct_hash, g_direct_equal);
+	if (self->compositor == NULL)
+		return;
+	g_hash_table_iter_init(&it, keys);
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		if (hk_engine_user_holds_key(self->engine, GPOINTER_TO_UINT(k)))
+			continue;
+		hk_inject_key(self, GPOINTER_TO_UINT(k), FALSE,
+		              GPOINTER_TO_INT(v) - 1);
+	}
+	g_hash_table_iter_init(&it, buttons);
+	while (g_hash_table_iter_next(&it, &k, &v))
+		hk_inject_button(self, GPOINTER_TO_UINT(k), FALSE,
+		                 GPOINTER_TO_INT(v) - 1);
+}
+
+/* Forgets the typing and what it holds without sending anything: the
+ * display is going away and there is no seat left to send to. */
+void
+hk_sent_forget(GowlModuleHotkey *self)
+{
+	HkPlay *p;
+
+	while ((p = g_queue_pop_head(self->plays)) != NULL)
+		play_free(p);
+	if (self->sent_keys != NULL)
+		g_hash_table_remove_all(self->sent_keys);
+	if (self->sent_buttons != NULL)
+		g_hash_table_remove_all(self->sent_buttons);
 }
 
 /* ── Substitution ────────────────────────────────────────────────────── */
@@ -846,7 +938,7 @@ macro_action(
 /* ── C ───────────────────────────────────────────────────────────────── */
 
 typedef struct {
-	GowlModuleHotkey *self;
+	HkPostBox        *box;       /* ref: where the result goes */
 	HkCSpec           spec;
 	gchar            *key;
 	gchar            *cache_dir;
@@ -861,6 +953,8 @@ cbuild_free(gpointer p)
 	CBuild *b = p;
 
 	hk_c_spec_clear(&b->spec);
+	if (b->box != NULL)
+		hk_post_box_unref(b->box);
 	g_free(b->key);
 	g_free(b->cache_dir);
 	g_free(b->so_path);
@@ -925,7 +1019,8 @@ c_thread(gpointer data)
 	CBuild *b = data;
 
 	b->so_path = hk_c_build(&b->spec, b->cache_dir, &b->error);
-	hk_post(b->self, b->script ? script_built : c_built, b, cbuild_free);
+	/* Through the box, never the module: it may be gone by now */
+	post_to(b->box, b->script ? script_built : c_built, b, cbuild_free);
 	return NULL;
 }
 
@@ -994,7 +1089,7 @@ c_action(
 	if (!g_hash_table_contains(self->c_building, key)) {
 		CBuild *b = g_new0(CBuild, 1);
 
-		b->self = self;
+		b->box = post_box_ref(self->post);
 		b->spec = spec;
 		b->key = g_strdup(key);
 		b->cache_dir = g_strdup(self->cache_dir);
@@ -1354,10 +1449,18 @@ do_action(
 		return call_action(r, a);
 	case HK_ACT_SEND:
 	case HK_ACT_SEND_TEXT: {
-		g_autofree gchar *text = a->kind == HK_ACT_SEND_TEXT
-		                         ? substitute(r, a->text) : g_strdup(a->text);
+		g_autofree gchar *text = NULL;
 		HkPlay *queued;
 
+		/* Never into a lock screen: a timer's or a hook's Send would
+		 * type into the password field (an Enter submits it).  Skipped,
+		 * as the macro module skips its steps, and the runner goes on */
+		if (gowl_compositor_is_locked(self->compositor)) {
+			hk_log(self, "send skipped: the session is locked");
+			return FALSE;
+		}
+		text = a->kind == HK_ACT_SEND_TEXT ? substitute(r, a->text)
+		                                   : g_strdup(a->text);
 		if (!hk_send(self, text, a->kind == HK_ACT_SEND_TEXT, r, &e)) {
 			hk_fail(self, "send: %s", e->message);
 			g_error_free(e);
@@ -1394,7 +1497,13 @@ do_action(
 		hk_reload(self);
 		return FALSE;
 	case HK_ACT_MOUSE:
+		if (gowl_compositor_is_locked(self->compositor)) {
+			hk_log(self, "mouse %s skipped: the session is locked", a->name);
+			return FALSE;
+		}
+		self->tracking++;
 		mouse_action(r, a);
+		self->tracking--;
 		return FALSE;
 	case HK_ACT_CLIPBOARD: {
 		g_autofree gchar *text = substitute(r, a->text);
@@ -1637,15 +1746,24 @@ play_kick(GowlModuleHotkey *self)
 
 	if (self->compositor == NULL)
 		return;
+	/* Queued before the lock and due after it: never typed */
+	if (gowl_compositor_is_locked(self->compositor)) {
+		hk_plays_drop(self, "the session is locked");
+		return;
+	}
 	while ((p = g_queue_peek_head(self->plays)) != NULL) {
 		if (!p->started) {
 			p->started = TRUE;
 			play_lift(self, p);
 		}
 		while (p->index < p->plan->events->len) {
-			guint wait = play_event(self, p,
-			                        &g_array_index(p->plan->events,
-			                                       HkSendEvent, p->index++));
+			guint wait;
+
+			self->tracking++;
+			wait = play_event(self, p,
+			                  &g_array_index(p->plan->events, HkSendEvent,
+			                                 p->index++));
+			self->tracking--;
 
 			if (wait > 0 && p->index < p->plan->events->len) {
 				wl_event_source_timer_update(self->play_timer, (gint)wait);
@@ -1693,6 +1811,11 @@ hk_send(
 		            "the module has not started");
 		return FALSE;
 	}
+	if (gowl_compositor_is_locked(self->compositor)) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+		            "the session is locked");
+		return FALSE;
+	}
 	plan = text ? hk_send_text_plan(keys) : hk_send_parse(keys, error);
 	if (plan == NULL)
 		return FALSE;
@@ -1712,6 +1835,52 @@ hk_send(
 		wl_event_source_timer_update(self->play_timer, 1);
 	}
 	return TRUE;
+}
+
+/**
+ * hk_plays_drop:
+ * @self: the module
+ * @why: for the log
+ *
+ * Drops every queued and half-typed Send: the modifiers lifted for one
+ * go back, the keys and buttons typing held come up, and each runner
+ * that waited on a Send goes on with its next action (one more Send is
+ * refused while locked, so a lock never ends up typing).
+ */
+void
+hk_plays_drop(
+	GowlModuleHotkey *self,
+	const gchar      *why
+){
+	g_autoptr(GPtrArray) waiting = g_ptr_array_new();
+	HkPlay *p;
+	guint i;
+
+	if (g_queue_is_empty(self->plays) && (self->sent_keys == NULL
+	    || (g_hash_table_size(self->sent_keys) == 0
+	        && g_hash_table_size(self->sent_buttons) == 0)))
+		return;
+	while ((p = g_queue_pop_head(self->plays)) != NULL) {
+		if (p->started)
+			play_restore(self, p);
+		if (p->runner != NULL)
+			g_ptr_array_add(waiting, GUINT_TO_POINTER(p->runner->serial));
+		play_free(p);
+	}
+	hk_sent_release(self);
+	if (self->play_timer != NULL)
+		wl_event_source_timer_update(self->play_timer, 0);
+	self->playing = FALSE;
+	hk_log(self, "typing dropped: %s", why);
+	/* By serial: a runner woken first may end (or cancel) the others */
+	for (i = 0; i < waiting->len; i++) {
+		HkRunner *r = runner_by_serial(self,
+		                               GPOINTER_TO_UINT(g_ptr_array_index(
+		                                   waiting, i)));
+
+		if (r != NULL)
+			runner_resume(r);
+	}
 }
 
 /* ── Modes ───────────────────────────────────────────────────────────── */
@@ -1850,6 +2019,9 @@ hk_input_start(
 	in->end_keys = g_ptr_array_new_with_free_func(input_input_free);
 	if (in->swallowed == NULL)
 		in->swallowed = g_hash_table_new(g_direct_hash, g_direct_equal);
+	/* Empty by now (hk_input_stop hands its keys over); a stale entry
+	 * would eat the release of a key this hook lets through */
+	g_hash_table_remove_all(in->swallowed);
 	opts = g_strsplit(options != NULL ? options : "", " ", -1);
 	for (i = 0; opts[i] != NULL; i++) {
 		const gchar *o = opts[i];
@@ -1975,6 +2147,21 @@ hk_input_stop(
 	in->active = FALSE;
 	if (in->timer != NULL)
 		wl_event_source_timer_update(in->timer, 0);
+	/* Keys whose press the hook took and whose release is still to
+	 * come -- the one that ended it, at least.  Once the hook is gone
+	 * nothing asks it about that release, so the module's own table
+	 * takes them: the release is eaten like its press was, instead of
+	 * reaching the window alone now and eating the same key's release
+	 * during the next hook */
+	if (in->swallowed != NULL) {
+		GHashTableIter it;
+		gpointer k;
+
+		g_hash_table_iter_init(&it, in->swallowed);
+		while (g_hash_table_iter_next(&it, &k, NULL))
+			g_hash_table_add(self->swallowed, k);
+		g_hash_table_remove_all(in->swallowed);
+	}
 	text = g_strdup(in->text != NULL ? in->text->str : "");
 	hk_announce(self, NULL, "input %s %s %s", in->name, reason, text);
 	if (self->dbus_service != NULL)
@@ -2030,14 +2217,52 @@ typedef struct {
 	GDestroyNotify  destroy;
 } Posted;
 
+HkPostBox *
+hk_post_box_new(void)
+{
+	HkPostBox *box = g_new0(HkPostBox, 1);
+
+	box->refs = 1;
+	g_mutex_init(&box->lock);
+	box->fd = -1;
+	box->queue = g_queue_new();
+	return box;
+}
+
+static HkPostBox *
+post_box_ref(HkPostBox *box)
+{
+	g_atomic_int_inc(&box->refs);
+	return box;
+}
+
+/* Last reference: nothing can post any more, so what is left is freed
+ * (the box is closed by then -- hk_post_close -- or never opened). */
+void
+hk_post_box_unref(HkPostBox *box)
+{
+	Posted *p;
+
+	if (box == NULL || !g_atomic_int_dec_and_test(&box->refs))
+		return;
+	while ((p = g_queue_pop_head(box->queue)) != NULL) {
+		if (p->destroy != NULL && p->data != NULL)
+			p->destroy(p->data);
+		g_free(p);
+	}
+	g_queue_free(box->queue);
+	g_mutex_clear(&box->lock);
+	g_free(box);
+}
+
 /* Runs @func on the compositor thread, from any thread.  With the loop
  * gone it runs nothing and frees @data. */
-void
-hk_post(
-	GowlModuleHotkey *self,
-	void            (*func) (GowlModuleHotkey *self, gpointer data),
-	gpointer          data,
-	GDestroyNotify    destroy
+static void
+post_to(
+	HkPostBox       *box,
+	void           (*func) (GowlModuleHotkey *self, gpointer data),
+	gpointer         data,
+	GDestroyNotify   destroy
 ){
 	Posted *p = g_new0(Posted, 1);
 	guint64 one = 1;
@@ -2046,19 +2271,32 @@ hk_post(
 	p->func = func;
 	p->data = data;
 	p->destroy = destroy;
-	g_mutex_lock(&self->post_lock);
-	live = self->post_fd >= 0;
-	if (live)
-		g_queue_push_tail(self->posted, p);
-	g_mutex_unlock(&self->post_lock);
+	g_mutex_lock(&box->lock);
+	live = box->fd >= 0;
+	if (live) {
+		g_queue_push_tail(box->queue, p);
+		/* Under the lock: hk_post_close takes it before it closes the
+		 * fd, so this never writes to a number reused by then */
+		if (write(box->fd, &one, sizeof one) < 0 && errno != EAGAIN)
+			g_warning("hotkey: cannot wake the event loop: %s",
+			          g_strerror(errno));
+	}
+	g_mutex_unlock(&box->lock);
 	if (!live) {
 		if (destroy != NULL && data != NULL)
 			destroy(data);
 		g_free(p);
-		return;
 	}
-	if (write(self->post_fd, &one, sizeof one) < 0 && errno != EAGAIN)
-		g_warning("hotkey: cannot wake the event loop: %s", g_strerror(errno));
+}
+
+void
+hk_post(
+	GowlModuleHotkey *self,
+	void            (*func) (GowlModuleHotkey *self, gpointer data),
+	gpointer          data,
+	GDestroyNotify    destroy
+){
+	post_to(self->post, func, data, destroy);
 }
 
 static int
@@ -2068,6 +2306,7 @@ on_post_fd(
 	void     *data
 ){
 	GowlModuleHotkey *self = data;
+	HkPostBox *box = self->post;
 	guint64 n;
 
 	(void)mask;
@@ -2076,9 +2315,9 @@ on_post_fd(
 	for (;;) {
 		Posted *p;
 
-		g_mutex_lock(&self->post_lock);
-		p = g_queue_pop_head(self->posted);
-		g_mutex_unlock(&self->post_lock);
+		g_mutex_lock(&box->lock);
+		p = g_queue_pop_head(box->queue);
+		g_mutex_unlock(&box->lock);
 		if (p == NULL)
 			break;
 		p->func(self, p->data);
@@ -2111,34 +2350,35 @@ hk_post_open(GowlModuleHotkey *self)
 		close(fd);
 		return;
 	}
-	g_mutex_lock(&self->post_lock);
-	self->post_fd = fd;
-	g_mutex_unlock(&self->post_lock);
+	g_mutex_lock(&self->post->lock);
+	self->post->fd = fd;
+	g_mutex_unlock(&self->post->lock);
 }
 
 void
 hk_post_close(GowlModuleHotkey *self)
 {
+	HkPostBox *box = self->post;
 	gint fd;
 	Posted *p;
 
-	g_mutex_lock(&self->post_lock);
-	fd = self->post_fd;
-	self->post_fd = -1;
-	g_mutex_unlock(&self->post_lock);
+	g_mutex_lock(&box->lock);
+	fd = box->fd;
+	box->fd = -1;
+	g_mutex_unlock(&box->lock);
 	if (self->post_source != NULL) {
 		wl_event_source_remove(self->post_source);
 		self->post_source = NULL;
 	}
 	if (fd >= 0)
 		close(fd);
-	g_mutex_lock(&self->post_lock);
-	while ((p = g_queue_pop_head(self->posted)) != NULL) {
+	g_mutex_lock(&box->lock);
+	while ((p = g_queue_pop_head(box->queue)) != NULL) {
 		if (p->destroy != NULL && p->data != NULL)
 			p->destroy(p->data);
 		g_free(p);
 	}
-	g_mutex_unlock(&self->post_lock);
+	g_mutex_unlock(&box->lock);
 }
 
 /* ── Scripts ─────────────────────────────────────────────────────────── */
@@ -2296,7 +2536,7 @@ script_build(
 		return;
 	s->building = TRUE;
 	b = g_new0(CBuild, 1);
-	b->self = self;
+	b->box = post_box_ref(self->post);
 	b->spec.file = g_strdup(s->path);
 	b->key = hk_c_spec_key(&b->spec);
 	b->cache_dir = g_strdup(self->cache_dir);

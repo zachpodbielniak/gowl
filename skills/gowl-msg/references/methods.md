@@ -28,7 +28,7 @@
 | `windows.list` | `app_id?` (exact), `title?` (substring), `pid?`, `descendants_of?`, `mine?`, `monitor?`, `tags?`/`tag?`, `visible?`, `floating?`, `embedded?` (default true) | `[window]` |
 | `window.get` | `id?` | window |
 | `window.focused` | | window or null |
-| `window.focus` | `id` | window (switches to its tag/output, restores if minimized) |
+| `window.focus` | `id` | window (switches to its tag/output, restores if minimized, focuses it, whatever `focus-on-activate` says); `-32002` for an embedded, staged or hidden-overlay window |
 | `window.close` | `id` | `{ok}` |
 | `window.set_geometry` | `id?`, `x?`, `y?`, `width?`, `height?`, `relative_to?`, `units?` | window (floated) |
 | `window.move_by` | `id?`, `dx?`, `dy?`, `dwidth?`, `dheight?` | window (floated) |
@@ -101,7 +101,7 @@
 
 | Method | Params | Result |
 |---|---|---|
-| `spawn` | `argv` or `command`, `shell?`, `cwd?`, `env?`, `monitor?`, `tags?`/`tag?`, `floating?`, `x?`, `y?`, `width?`, `height?`, `relative_to?`, `units?` | `{pid}` |
+| `spawn` | `argv` or `command`, `shell?`, `cwd?`, `env?` (null unsets; a name with `=` is `-32602`), `monitor?`, `tags?`/`tag?`, `floating?`, `x?`, `y?`, `width?`, `height?`, `relative_to?`, `units?` | `{pid}` |
 | `session.lock` | | `{ok}` |
 | `session.locked` | | bool |
 | `outputs.power` | `value?` | bool |

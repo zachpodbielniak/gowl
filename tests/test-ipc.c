@@ -381,6 +381,137 @@ test_locked_refuses_and_cannot_unlock(Fixture *f, gconstpointer data)
 	g_free(r);
 }
 
+/*
+ * An event is ONE line.  A window title is the client's own choice, and
+ * a gowl.command line can hold anything; either with a newline in it
+ * went out intact, and every text subscriber read the rest as an event
+ * of its own -- "EVENT lock unlocked", forged by any window.
+ */
+static void
+test_event_stays_one_line(Fixture *f, gconstpointer data)
+{
+	static const gchar req[] =
+		"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"gowl.command\","
+		"\"params\":{\"line\":\"nosuch\\nEVENT lock unlocked\"}}";
+	g_autofree gchar *r = NULL;
+	GError *error = NULL;
+	gchar *ev;
+	gint lines;
+	(void)data;
+
+	r = ask(f, "subscribe");
+	g_assert_cmpstr(r, ==, "OK subscribed");
+
+	/* What a title change pushes, with a title holding CR and LF. */
+	gowl_ipc_push_event(f->ipc, "EVENT title %s",
+	                    "x\nEVENT lock unlocked\r");
+	gowl_ipc_push_event(f->ipc, "EVENT marker");
+	pump(f, 50);
+	ev = g_data_input_stream_read_line_utf8(f->in, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(ev, ==, "EVENT title x EVENT lock unlocked ");
+	g_free(ev);
+	ev = g_data_input_stream_read_line_utf8(f->in, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(ev, ==, "EVENT marker");
+	g_free(ev);
+
+	/* The same through gowl.command, whose line becomes `EVENT
+	 * command ...': read up to its JSON reply, and no line on the
+	 * way is the forged one. */
+	{
+		g_autofree gchar *line = g_strdup_printf("%s\n", req);
+
+		g_assert_true(g_output_stream_write_all(f->out, line,
+		                                        strlen(line), NULL,
+		                                        NULL, &error));
+		g_assert_no_error(error);
+	}
+	pump(f, 50);
+	for (lines = 0; lines < 8; lines++) {
+		ev = g_data_input_stream_read_line_utf8(f->in, NULL, NULL,
+		                                        &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(ev);
+		g_assert_cmpstr(ev, !=, "EVENT lock unlocked");
+		if (ev[0] == '{') {
+			g_free(ev);
+			break;
+		}
+		g_free(ev);
+	}
+	g_assert_cmpint(lines, <, 8);
+}
+
+/*
+ * `action mode X' and action.run reached the mode action without the
+ * check `mode X' and keymode.set have: a typo entered a mode no bind
+ * declares, and every default-mode bind went dead with none to leave.
+ */
+static void
+test_action_mode_is_checked(Fixture *f, gconstpointer data)
+{
+	gchar *r;
+	(void)data;
+
+	r = ask(f, "action mode resise");
+	g_assert_true(g_str_has_prefix(r, "ERROR no keybind is in mode"));
+	g_free(r);
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f->compositor), ==,
+	                "default");
+
+	gowl_config_add_keybind_ex(f->config, 0, XKB_KEY_Escape,
+	                           GOWL_ACTION_MODE, "default", NULL, "resize",
+	                           0);
+	r = ask(f, "action mode resize");
+	g_assert_cmpstr(r, ==, "OK");
+	g_free(r);
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f->compositor), ==,
+	                "resize");
+	r = ask(f, "action mode default");
+	g_assert_cmpstr(r, ==, "OK");
+	g_free(r);
+}
+
+/*
+ * A config replaced while in a mode the new one does not have -- the
+ * reload key, `reload', gowl.reload, cmacs -- left the compositor in a
+ * mode no bind declares.  It falls back to the default.
+ */
+static void
+test_reload_leaves_a_vanished_mode(Fixture *f, gconstpointer data)
+{
+	GowlConfig *next;
+	gchar *r;
+	(void)data;
+
+	gowl_config_add_keybind_ex(f->config, 0, XKB_KEY_Escape,
+	                           GOWL_ACTION_MODE, "default", NULL, "resize",
+	                           0);
+	r = ask(f, "mode resize");
+	g_assert_cmpstr(r, ==, "resize");
+	g_free(r);
+
+	/* A new config that still has it keeps it ... */
+	next = gowl_config_new();
+	gowl_config_add_keybind_ex(next, 0, XKB_KEY_Escape,
+	                           GOWL_ACTION_MODE, "default", NULL, "resize",
+	                           0);
+	gowl_compositor_set_config(f->compositor, next);
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f->compositor), ==,
+	                "resize");
+	gowl_compositor_set_config(f->compositor, f->config);
+	g_object_unref(next);
+
+	/* ... and one that dropped it goes back to the default. */
+	next = gowl_config_new();
+	gowl_compositor_set_config(f->compositor, next);
+	g_assert_cmpstr(gowl_compositor_get_key_mode(f->compositor), ==,
+	                "default");
+	gowl_compositor_set_config(f->compositor, f->config);
+	g_object_unref(next);
+}
+
 /* Writes @len raw bytes, NULs and all; reads the reply line. */
 static gchar *
 ask_raw(Fixture *f, const gchar *bytes, gsize len)
@@ -581,6 +712,14 @@ main(int argc, char *argv[])
 	g_test_add("/ipc/subscriber-gets-events", Fixture, NULL,
 	           fixture_setup, test_subscriber_gets_events, fixture_teardown);
 
+	g_test_add("/ipc/event-stays-one-line", Fixture, NULL,
+	           fixture_setup, test_event_stays_one_line, fixture_teardown);
+	g_test_add("/ipc/action-mode-is-checked", Fixture, NULL,
+	           fixture_setup, test_action_mode_is_checked,
+	           fixture_teardown);
+	g_test_add("/ipc/reload-leaves-a-vanished-mode", Fixture, NULL,
+	           fixture_setup, test_reload_leaves_a_vanished_mode,
+	           fixture_teardown);
 	g_test_add("/ipc/locked-refuses-and-cannot-unlock", Fixture, NULL,
 	           fixture_setup, test_locked_refuses_and_cannot_unlock,
 	           fixture_teardown);

@@ -337,6 +337,41 @@ test_output_power_action(Fixture *f, gconstpointer data)
 	g_assert_cmpint(f->power_events, ==, 2);
 }
 
+/*
+ * Powering on comes back at the mode it was powered off at, and an
+ * output enabled another way (the lid opening, output management) is
+ * no longer "powered off".  Power-on used to force the preferred mode,
+ * and the flag stayed set through those enables: the dpms timer then
+ * skipped the output and the output-power toggle's first press did
+ * nothing.
+ */
+static void
+test_power_cycle_keeps_mode_and_flag(Fixture *f, gconstpointer data)
+{
+	GowlIdleManager *idle;
+	(void)data;
+
+	idle = gowl_compositor_get_idle_manager(f->compositor);
+	gowl_idle_manager_set_dpms_timeout(idle, 0);
+
+	g_assert_true(gowl_monitor_set_mode(f->monitor, 800, 600, 0));
+	g_assert_cmpint(f->monitor->wlr_output->width, ==, 800);
+
+	gowl_compositor_set_monitor_powered(f->compositor, f->monitor, FALSE);
+	g_assert_true(f->monitor->powered_off);
+	gowl_compositor_set_monitor_powered(f->compositor, f->monitor, TRUE);
+	g_assert_false(f->monitor->powered_off);
+	g_assert_cmpint(f->monitor->wlr_output->width, ==, 800);
+	g_assert_cmpint(f->monitor->wlr_output->height, ==, 600);
+
+	/* Off, then enabled by the lid policy's path. */
+	gowl_compositor_set_monitor_powered(f->compositor, f->monitor, FALSE);
+	g_assert_true(f->monitor->powered_off);
+	g_assert_true(gowl_monitor_set_enabled(f->monitor, TRUE));
+	g_assert_false(f->monitor->powered_off);
+	g_assert_false(gowl_compositor_any_output_powered_off(f->compositor));
+}
+
 static void
 test_reload_reapplies_timeouts(Fixture *f, gconstpointer data)
 {
@@ -651,6 +686,128 @@ test_fullscreen_user_outranks_client(Fixture *f, gconstpointer data)
 	g_assert_true(c.ok);
 }
 
+/* --- the taskbar list follows embedding, and tags follow tag-count --- */
+
+/*
+ * Whether a window is on the taskbars (wlr-foreign-toplevel) used to be
+ * decided once, at map.  A window embedded in Emacs AFTER it mapped
+ * (M-x gowl-embed-client) kept its entry, and the entry's fullscreen
+ * request threw the embedded surface over the editor; a window
+ * unembedded later never got one.  Adopting a window as an overlay
+ * (the scratchpad) had the same hole.
+ */
+static void
+test_embedding_relists_the_taskbar(Fixture *f, gconstpointer data)
+{
+	FsClient c;
+	GThread *thread;
+	GowlClient *client;
+	gint i;
+	(void)data;
+
+	memset(&c, 0, sizeof c);
+	g_mutex_init(&c.lock);
+	c.socket = gowl_compositor_get_socket_name(f->compositor);
+	thread = g_thread_new("fs-client", fs_client_thread, &c);
+	for (i = 0; i < 200 && fs_only_client(f) == NULL; i++)
+		pump(f, 10);
+	client = fs_only_client(f);
+	if (client == NULL) {
+		g_mutex_lock(&c.lock);
+		c.stop = TRUE;
+		g_mutex_unlock(&c.lock);
+		g_thread_join(thread);
+		g_mutex_clear(&c.lock);
+		g_test_skip("the test client never mapped");
+		return;
+	}
+	g_assert_nonnull(client->foreign_toplevel);
+
+	/* Embedded after map: off the taskbar. */
+	gowl_client_set_embedded(client, TRUE);
+	g_assert_null(client->foreign_toplevel);
+
+	/* And no fullscreen, from any side: the compositor's own API (what
+	 * a taskbar's request lands on) and the client asking itself. */
+	gowl_compositor_set_client_fullscreen(f->compositor, client, TRUE);
+	g_assert_false(client->isfullscreen);
+	g_mutex_lock(&c.lock);
+	c.want_fullscreen = TRUE;
+	g_mutex_unlock(&c.lock);
+	pump(f, 100);
+	g_assert_false(client->isfullscreen);
+
+	/* Unembedded: back on the taskbar. */
+	gowl_client_set_embedded(client, FALSE);
+	g_assert_nonnull(client->foreign_toplevel);
+
+	/* An overlay (the scratchpad) is on no taskbar either, and comes
+	 * back when it is given back. */
+	g_assert_true(gowl_compositor_adopt_overlay(f->compositor, client, 1));
+	g_assert_null(client->foreign_toplevel);
+	g_assert_true(gowl_compositor_release_overlay(f->compositor, client,
+	                                              NULL));
+	g_assert_nonnull(client->foreign_toplevel);
+
+	g_mutex_lock(&c.lock);
+	c.stop = TRUE;
+	g_mutex_unlock(&c.lock);
+	g_thread_join(thread);
+	pump(f, 50);
+	g_mutex_clear(&c.lock);
+}
+
+/*
+ * The tags that exist are the configured `tag-count'.  The keybinds
+ * used a fixed nine-bit mask, so with twelve tags the bar drew 10-12
+ * and no keybind could reach them; and the socket, Lisp and MCP took
+ * any mask, so `view 1024' on nine tags showed an empty tag nothing
+ * led back from.
+ */
+static void
+test_tags_follow_tag_count(Fixture *f, gconstpointer data)
+{
+	GowlKeybindEntry kb;
+	guint32 before;
+	gchar *reply;
+	(void)data;
+
+	g_assert_cmpuint(gowl_compositor_get_tag_mask(f->compositor), ==,
+	                 0x1ffu);
+	before = f->monitor->tagset[f->monitor->seltags];
+
+	/* Nine tags: tag 11 is no tag, by every route. */
+	reply = gowl_compositor_ipc_command(f->compositor, "view 1024");
+	g_assert_true(g_str_has_prefix(reply, "ERROR"));
+	g_free(reply);
+	gowl_compositor_view_tags(f->compositor, f->monitor, 1u << 10);
+	gowl_monitor_set_tags(f->monitor, 1u << 12);
+	g_assert_cmpuint(f->monitor->tagset[f->monitor->seltags], ==, before);
+	/* A mask that names a real tag too keeps only that one. */
+	gowl_compositor_view_tags(f->compositor, f->monitor, (1u << 10) | 2u);
+	g_assert_cmpuint(f->monitor->tagset[f->monitor->seltags], ==, 2u);
+
+	/* Twelve tags: the keybind reaches tag 11 (the old mask made this
+	 * 0, a silent no-op). */
+	g_object_set(f->config, "tag-count", 12, NULL);
+	g_assert_cmpuint(gowl_compositor_get_tag_mask(f->compositor), ==,
+	                 0xfffu);
+	memset(&kb, 0, sizeof kb);
+	kb.action = GOWL_ACTION_TAG_VIEW;
+	kb.arg = (gchar *)"1024";
+	gowl_compositor_run_keybind_entry(f->compositor, &kb);
+	g_assert_cmpuint(f->monitor->tagset[f->monitor->seltags], ==, 1024u);
+	reply = gowl_compositor_ipc_command(f->compositor, "view 2048");
+	g_assert_cmpstr(reply, ==, "OK");
+	g_free(reply);
+	g_assert_cmpuint(f->monitor->tagset[f->monitor->seltags], ==, 2048u);
+	/* Tag 13 still is not one. */
+	reply = gowl_compositor_ipc_command(f->compositor, "view 4096");
+	g_assert_true(g_str_has_prefix(reply, "ERROR"));
+	g_free(reply);
+	g_assert_cmpuint(f->monitor->tagset[f->monitor->seltags], ==, 2048u);
+}
+
 /* --- HDR --- */
 
 /*
@@ -902,11 +1059,19 @@ main(int argc, char *argv[])
 	           test_explicit_off_survives_the_key_release, fixture_teardown);
 	g_test_add("/protocols/output-power/action", Fixture, NULL,
 	           fixture_setup, test_output_power_action, fixture_teardown);
+	g_test_add("/protocols/output-power/keeps-mode-and-flag", Fixture,
+	           NULL, fixture_setup, test_power_cycle_keeps_mode_and_flag,
+	           fixture_teardown);
 	g_test_add("/protocols/keyboard/layouts", Fixture, NULL,
 	           fixture_setup, test_keyboard_layouts, fixture_teardown);
 	g_test_add("/protocols/fullscreen/user-outranks-client", Fixture, NULL,
 	           fixture_setup, test_fullscreen_user_outranks_client,
 	           fixture_teardown);
+	g_test_add("/protocols/foreign-toplevel/embedding-relists", Fixture,
+	           NULL, fixture_setup, test_embedding_relists_the_taskbar,
+	           fixture_teardown);
+	g_test_add("/protocols/tags/follow-tag-count", Fixture, NULL,
+	           fixture_setup, test_tags_follow_tag_count, fixture_teardown);
 	g_test_add("/protocols/hdr/refused-without-support", Fixture, NULL,
 	           fixture_setup, test_hdr_refused_without_support,
 	           fixture_teardown);

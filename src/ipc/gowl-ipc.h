@@ -494,6 +494,23 @@ gowl_ipc_push_event(GowlIpc *self, const gchar *format, ...)
 	G_GNUC_PRINTF(2, 3);
 
 /**
+ * gowl_ipc_flatten_lines:
+ * @text: (inout): a string to put on one line, modified in place
+ *
+ * Replaces every carriage return and line feed in @text with a space.
+ * The text dialect is one line per reply and per event, so a string a
+ * client chose (a window title, a gowl.command line) must not carry a
+ * line break into it: a reader would take the rest for a line of its
+ * own -- a forged "EVENT lock unlocked", say.  gowl_ipc_push_event()
+ * applies it to every event; a text reply that interpolates such a
+ * string applies it to the string.
+ *
+ * Returns: (transfer none): @text, for chaining
+ */
+gchar *
+gowl_ipc_flatten_lines(gchar *text);
+
+/**
  * gowl_ipc_get_subscriber_count:
  * @self: the IPC server
  *

@@ -73,14 +73,24 @@ gowl_compositor_set_monitor_powered(
 		struct wlr_output_mode *mode;
 		gboolean ok;
 
-		/* Enabling needs a mode.  A real output has a preferred one;
-		 * a headless or nested output has none and keeps the size it
-		 * was running at, which is what it gets back. */
+		/* Enabling needs a mode: the one it ran at when it was
+		 * powered off.  Not the preferred mode -- that replaced a mode
+		 * the person chose (1080p on a 4K panel, from wlr-randr or
+		 * kanshi) on every DPMS wake, re-tiling everything.  With
+		 * nothing remembered (an output that was never on through
+		 * here), the preferred mode; a headless or nested output has
+		 * none and keeps the size it was running at. */
 		wlr_output_state_init(&state);
 		wlr_output_state_set_enabled(&state, true);
-		mode = wlr_output_preferred_mode(m->wlr_output);
+		mode = m->power_mode != NULL ? m->power_mode
+		       : m->power_width > 0 ? NULL
+		       : wlr_output_preferred_mode(m->wlr_output);
 		if (mode != NULL)
 			wlr_output_state_set_mode(&state, mode);
+		else if (m->power_width > 0 && m->power_height > 0)
+			wlr_output_state_set_custom_mode(&state,
+				m->power_width, m->power_height,
+				m->power_refresh);
 		else if (m->wlr_output->width > 0 && m->wlr_output->height > 0)
 			wlr_output_state_set_custom_mode(&state,
 				m->wlr_output->width, m->wlr_output->height,
@@ -93,6 +103,8 @@ gowl_compositor_set_monitor_powered(
 			return;
 		}
 		m->powered_off = FALSE;
+		m->power_mode = NULL;
+		m->power_width = m->power_height = m->power_refresh = 0;
 		/* Everything on it is stale: re-place, and ask for a frame
 		 * outright since nothing has been damaged. */
 		gowl_compositor_arrange(self, m);
@@ -101,6 +113,14 @@ gowl_compositor_set_monitor_powered(
 	} else {
 		struct wlr_output_state state;
 
+		/* What to come back to.  Only from a running output: one
+		 * powered off twice keeps what the first time saved. */
+		if (m->wlr_output->enabled) {
+			m->power_mode = m->wlr_output->current_mode;
+			m->power_width = m->wlr_output->width;
+			m->power_height = m->wlr_output->height;
+			m->power_refresh = m->wlr_output->refresh;
+		}
 		wlr_output_state_init(&state);
 		wlr_output_state_set_enabled(&state, false);
 		if (!wlr_output_commit_state(m->wlr_output, &state)) {

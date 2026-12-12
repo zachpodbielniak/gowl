@@ -83,10 +83,93 @@ test_commit_tracks_changes(void)
 	portal_eis_free(eis);
 }
 
+/* ── a sender's held keys and buttons, released for it ──────────── */
+
+typedef struct {
+	GString *log;    /* "k29-b272+f" style: what was forwarded */
+} Forwarded;
+
+static void
+fwd_key(gpointer data, uint32_t key, bool pressed)
+{
+	g_string_append_printf(((Forwarded *)data)->log, "k%u%c", key,
+	                       pressed ? '+' : '-');
+}
+
+static void
+fwd_button(gpointer data, uint32_t button, bool pressed)
+{
+	g_string_append_printf(((Forwarded *)data)->log, "b%u%c", button,
+	                       pressed ? '+' : '-');
+}
+
+static void
+fwd_frame(gpointer data)
+{
+	g_string_append(((Forwarded *)data)->log, "f");
+}
+
+/*
+ * The sender (deskflow driving this machine) goes away with Ctrl and a
+ * button down: the portal sends their releases on its behalf.  It used
+ * to send nothing, and the compositor kept them held -- every local key
+ * Ctrl+key, the pointer in an implicit grab -- until the same key or
+ * button was pressed again here.  The forwarding path is what
+ * handle_event() runs for KEYBOARD_KEY / BUTTON_BUTTON; the disconnect
+ * is drop_tx_device(), which CLIENT_DISCONNECT, DEVICE_CLOSED and (via
+ * release_tx_held) STOP_EMULATING reach.
+ */
+static void
+test_sender_holdings_released(void)
+{
+	static const PortalEisInjectOps ops = {
+		.button = fwd_button, .key = fwd_key, .frame = fwd_frame,
+	};
+	Forwarded fwd;
+	PortalEis *eis;
+
+	eis = portal_eis_new();
+	if (eis == NULL) {
+		g_test_skip("libeis could not set up a backend here");
+		return;
+	}
+	fwd.log = g_string_new(NULL);
+	portal_eis_set_inject_ops(eis, &ops, &fwd);
+
+	/* Ctrl down, a tap of C, the left button down: what is held is
+	   Ctrl and the button. */
+	tx_note(eis->tx_keys, &eis->tx_n_keys, G_N_ELEMENTS(eis->tx_keys),
+	        29, TRUE);
+	tx_note(eis->tx_keys, &eis->tx_n_keys, G_N_ELEMENTS(eis->tx_keys),
+	        46, TRUE);
+	tx_note(eis->tx_keys, &eis->tx_n_keys, G_N_ELEMENTS(eis->tx_keys),
+	        46, FALSE);
+	tx_note(eis->tx_buttons, &eis->tx_n_buttons,
+	        G_N_ELEMENTS(eis->tx_buttons), 272, TRUE);
+	/* A repeated press is held once, and released once. */
+	tx_note(eis->tx_buttons, &eis->tx_n_buttons,
+	        G_N_ELEMENTS(eis->tx_buttons), 272, TRUE);
+
+	drop_tx_device(eis);
+	g_assert_cmpstr(fwd.log->str, ==, "k29-b272-f");
+	g_assert_cmpuint(eis->tx_n_keys, ==, 0);
+	g_assert_cmpuint(eis->tx_n_buttons, ==, 0);
+
+	/* Nothing held: nothing sent, not even a frame. */
+	g_string_truncate(fwd.log, 0);
+	drop_tx_device(eis);
+	g_assert_cmpstr(fwd.log->str, ==, "");
+
+	g_string_free(fwd.log, TRUE);
+	portal_eis_free(eis);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/portal/eis/sender-holdings-released",
+	                test_sender_holdings_released);
 	g_test_add_func("/portal/eis/commit-tracks-zone-changes",
 	                test_commit_tracks_changes);
 	return g_test_run();

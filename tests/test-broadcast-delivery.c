@@ -558,6 +558,41 @@ test_strict_refuses(
 	g_assert_cmpint(count_key(b, 1, KEY_1, 1), ==, 0);
 }
 
+/*
+ * A staggered rule (delay-ms) switched off in the middle of its stagger:
+ * the presses not yet sent are dropped, with their releases, and only
+ * the windows that got a press get a release.  release_all used to make
+ * every queued press due at once, so stopping TYPED the rest.
+ */
+static void
+test_off_drops_queued_presses(
+	Bench         *b,
+	gconstpointer  data
+){
+	(void)data;
+	BENCH_UP(b);
+	command_ok(b, "broadcast-add-rule {name: cast, team: eq, keys: ['1'], "
+	              "delay-ms: 300}");
+	command_ok(b, "broadcast-on");
+	focus_window(&b->r, 0);
+	reset_keys(&b->r);
+
+	tap(b, KEY_1);
+	/* the first target goes at once, the second 300 ms later */
+	pump(&b->r, 80);
+	command_ok(b, "broadcast-off");
+	pump(&b->r, 700);
+	/* whichever target got its press also got the release; no target
+	 * got a release without a press, and the one still waiting got
+	 * nothing at all */
+	g_assert_cmpint(count_key(b, 1, KEY_1, 1) + count_key(b, 2, KEY_1, 1),
+	                ==, 1);
+	g_assert_cmpint(count_key(b, 1, KEY_1, 0), ==,
+	                count_key(b, 1, KEY_1, 1));
+	g_assert_cmpint(count_key(b, 2, KEY_1, 0), ==,
+	                count_key(b, 2, KEY_1, 1));
+}
+
 int
 main(
 	int    argc,
@@ -577,6 +612,7 @@ main(
 	ADD("focus-key-and-assign", test_focus_key_and_assign);
 	ADD("scaled-click", test_scaled_click);
 	ADD("strict-refuses", test_strict_refuses);
+	ADD("off-drops-queued-presses", test_off_drops_queued_presses);
 #undef ADD
 
 	return g_test_run();

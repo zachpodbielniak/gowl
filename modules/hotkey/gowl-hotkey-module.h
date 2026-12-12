@@ -58,6 +58,22 @@ G_DECLARE_FINAL_TYPE(GowlModuleHotkey, gowl_module_hotkey,
                      GOWL, MODULE_HOTKEY, GowlModule)
 
 typedef struct _HkRunner HkRunner;
+
+/*
+ * Where a worker thread hands work to the compositor thread: an eventfd
+ * and a queue under one lock.  Refcounted on its own, apart from the
+ * module, because a C build may still be compiling when the module is
+ * finalized -- the worker then posts into a box that says "closed" and
+ * frees its data, instead of locking the mutex of a freed module.  The
+ * eventfd is written with the lock held, so it cannot be closed (and its
+ * number reused) between the check and the write.
+ */
+typedef struct {
+	gint    refs;      /* atomic */
+	GMutex  lock;
+	gint    fd;        /* -1: closed, nothing is accepted */
+	GQueue *queue;     /* Posted* */
+} HkPostBox;
 typedef struct _HkPlay   HkPlay;
 typedef struct _HkDbus   HkDbus;
 
@@ -185,6 +201,7 @@ struct _GowlModuleHotkey {
 	gint                    restore_num;
 	struct wl_event_source *restore_idle;
 	gdouble                 wheel_accum[2];
+	gint                    wheel_v120[2];  /* part notches of a hi-res wheel */
 	GHashTable             *ev_fields;      /* the focused window's, per event */
 	gpointer                ev_focused;
 	/* A remap onto a modifier holds it in the keyboard group's state; a
@@ -209,6 +226,14 @@ struct _GowlModuleHotkey {
 	GQueue                 *plays;          /* HkPlay* */
 	struct wl_event_source *play_timer;
 	gboolean                playing;
+	/* What our own typing and mouse actions hold down right now -- a
+	 * `{Ctrl down}' or `mouse down' waiting for its up.  keycode /
+	 * button -> GINT_TO_POINTER(level + 1).  hotkey-cancel, the module
+	 * going away and the lock release them, or they stay down in the
+	 * seat (every later key a Ctrl+key) */
+	GHashTable             *sent_keys;
+	GHashTable             *sent_buttons;
+	gint                    tracking;       /* >0: injections are recorded */
 	GHashTable             *elisp_funcs;    /* name -> form (hotkey-func-define) */
 	guint                   macro_listener;
 	HkInputHook             input;
@@ -220,9 +245,7 @@ struct _GowlModuleHotkey {
 	GHashTable             *c_faulted;      /* key -> reason */
 	GHashTable             *scripts;        /* path -> HkScript* */
 	gchar                  *cache_dir;
-	GMutex                  post_lock;
-	gint                    post_fd;
-	GQueue                 *posted;
+	HkPostBox              *post;           /* ref */
 	struct wl_event_source *post_source;
 	gint                    watch_fd;
 	struct wl_event_source *watch_source;
@@ -296,6 +319,10 @@ gchar    *hk_call_function_now (GowlModuleHotkey *self,
                              const gchar      *trigger,
                              GError          **error);
 void      hk_cancel_all     (GowlModuleHotkey *self);
+void      hk_plays_drop     (GowlModuleHotkey *self,
+                             const gchar      *why);
+void      hk_sent_release   (GowlModuleHotkey *self);
+void      hk_sent_forget    (GowlModuleHotkey *self);
 gboolean  hk_send           (GowlModuleHotkey *self,
                              const gchar      *keys,
                              gboolean          text,
@@ -337,6 +364,8 @@ void      hk_post           (GowlModuleHotkey *self,
                                                       gpointer          data),
                              gpointer          data,
                              GDestroyNotify    destroy);
+HkPostBox *hk_post_box_new  (void);
+void      hk_post_box_unref (HkPostBox        *box);
 void      hk_post_open      (GowlModuleHotkey *self);
 void      hk_post_close     (GowlModuleHotkey *self);
 void      hk_scripts_sync   (GowlModuleHotkey *self);

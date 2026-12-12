@@ -102,6 +102,17 @@ on_toplevel_capture_request(struct wl_listener *listener, void *data)
 	self = wl_container_of(listener, self, toplevel_capture_request);
 	request = data;
 
+	/* Not while the session is locked: a window source renders the
+	 * window's own scene tree, past the lock screen, so a capture
+	 * started now would show what the lock hides.  Left unaccepted,
+	 * the client gets a stopped source.  (A stream started before the
+	 * lock is wlroots' to end -- it offers no way to stop a scene-node
+	 * source short of destroying the window's tree.) */
+	if (self->compositor != NULL && self->compositor->locked) {
+		g_debug("capture: window capture refused while locked");
+		return;
+	}
+
 	/* Reverse-map the requested handle back to its GowlClient. */
 	g_hash_table_iter_init(&iter, self->handles);
 	while (g_hash_table_iter_next(&iter, &key, &value)) {

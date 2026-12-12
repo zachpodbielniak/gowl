@@ -867,7 +867,8 @@ gowl_module_manager_gesture_handlers(GowlModuleManager *self)
  * @self: a #GowlModuleManager
  * @axis: 0 for vertical, 1 for horizontal
  * @delta: scroll distance in surface units
- * @discrete: scroll distance in wheel clicks, 0 for a smooth device
+ * @discrete: scroll distance in v120 (120 per wheel click), 0 for a
+ *   smooth device
  * @modifiers: the modifier mask held at the time
  *
  * Offers a scroll to the mouse handlers before the focused client.

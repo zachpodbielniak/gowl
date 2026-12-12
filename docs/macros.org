@@ -171,7 +171,7 @@ Anything that is /input/, or that should happen /in order over time/, is a step:
 - =NULL= --- the focused window, *through the compositor's keybinds*: a macro's =Super+9= views tag 9 exactly as pressing it would.
 - a =GowlClient= --- *that window only*, while the focused window keeps focus. The keyboard is lent to the target for the key and given back with the real keyboard's held keys and modifiers. This is what automating one app while you work in another needs. It is refused while the session is locked and while a launcher or an X11 popup holds the keyboard.
 
-A step whose target window has closed by the time it plays is skipped. While the session is locked only waits play; every other step is dropped.
+A step whose target window has closed by the time it plays is skipped. While the session is locked only waits play; every other step is dropped --- except a button-up (=gowl_macro_button_state(ctx, b, FALSE)=): its press came before the lock, and dropping it would leave the button held.
 
 *** Helpers
 :PROPERTIES:
@@ -275,7 +275,7 @@ modules:
 - =gowl-msg macro-stop NAME=, =macro-stop ID=, =macro-stop= (all).
 - *Super+Escape* stops every running macro. It is only consumed while something is running, so it still reaches everything else the rest of the time. Module key handlers run /after/ the configured keybinds, so a config that binds the same combo wins; the =stop-key= setting moves it (=stop-key: "Super+Alt+Escape"=, or =none=). cmacs binds Super+Escape to its menu and moves the stop key to Super+Alt+Escape.
 
-A timeline run stops at once: its queued steps are dropped. A threaded run is told, and ends at its next step, sleep or =gowl_macro_is_cancelled()= check.
+A timeline run stops at once: its queued steps are dropped. A threaded run is told, and ends at its next step, sleep or =gowl_macro_is_cancelled()= check.  However a run ends --- stopped, faulted, the module switched off --- a button it pressed with =gowl_macro_button_state()= and never released is released then: a recorded drag stopped between its down and its up does not leave the button held (and the window under it grabbing the pointer).
 
 ** Recording a macro
 :PROPERTIES:
@@ -420,7 +420,7 @@ keybinds:
 | =macro-info NAME=                                | JSON: path, compiled path, description, threaded, budget  |
 | =macro-compile NAME=                             | compile without running; the error on one line            |
 | =macro-dirs=                                     | JSON: the search path                                     |
-| =macro-reload=                                   | forget compiled macros; re-read the triggers              |
+| =macro-reload=                                   | forget compiled macros; re-read the triggers (safe from a macro a timer trigger runs) |
 | =macro-clear [NAME]=                             | lift a hold (all when no name)                            |
 | =macro-define NAME command\vert{}custom\vert{}action ...= | define a macro without a file                    |
 | =macro-undefine NAME=                            | remove one                                                |
@@ -451,6 +451,8 @@ modules:
 =EVENT= is any compositor signal (=client-added=, =client-removed=, =focus-changed=, =workspace-switched=, =layout-changed=, =monitor-added=, =lock-changed=, ...); a name the compositor does not have is reported and skipped. An event macro runs from an idle callback *after* the emission, never inside it, so a macro that moves windows during =client-added= is not rearranging a list the compositor is in the middle of changing. When the signal's first argument is a window, the detail says which: =client-added app-id=foot title=~=. Intervals are at least 100 ms. A timer is re-armed after its macro runs, so =every 100= means 100 ms between the end of one run and the start of the next, and a loop that runs late delays it rather than bunching ticks up.
 
 *The first run compiles.* A macro file is compiled on its first run, on the compositor's thread, and gcc takes a few hundred milliseconds on an idle machine and well over a second on a loaded one; until then the timer's first tick, or the event's first run, is that late. =macro-compile NAME= compiles into the same cache ahead of time. =tests/test-macro-runner.c= does exactly that before timing a trigger, and then checks the ticks against the timer's own schedule (never before the interval, never closer together than it) rather than counting them in a fixed window -- the window version counted the compiler, failed under load, and could not tell a slow machine from a broken timer.
+
+Switching the module off (=gowl-disable-module macro=) removes the triggers; switching it on again installs them again.
 
 *Several macros on one event* is several lines with the same =EVENT=: each is its own trigger, judged and queued on its own, in the order written. They share =max-running=, and one macro named by several triggers that fire together is refused while it is still running (a macro that queued steps is running until they have played) --- set =reentrant: true= if that is what you want.
 
@@ -902,7 +904,7 @@ Ideas, by kind; most are twenty lines.
 |--------------------------------+-------------------------------------------------------------------------|
 | =test-fault-guard=             | each signal on the main thread and on workers, stack overflow, the watchdog and =extend=, holds deferring the watchdog, nesting, the bar wrapper, unarmed faults still reaching the previous handler |
 | =test-macro-loader=            | search order, name resolution, a path skipping lookup, recompiling on edit, the =#define=s, compile errors, a missing run function, the wrong ABI, a crashing constructor, the registry |
-| =test-macro-runner=            | results and failures, timeline order and timing, stop and Super+Escape, crash/abort/loop held back and cleared, a self-raised budget, threaded runs (steps, crash, cancel, a watchdog mid-sleep), limits, journal recovery, toasts and fault hooks, the log file, triggers, filtered triggers (several on one event, and/or/not, timers, refused lines, =macro-triggers=, =macro-filter-test=), registered and defined macros, the remapper target, D-Bus |
+| =test-macro-runner=            | results and failures, timeline order and timing, stop and Super+Escape, crash/abort/loop held back and cleared, a self-raised budget, threaded runs (steps, crash, cancel, a watchdog mid-sleep), limits, journal recovery, toasts and fault hooks, the log file, triggers, filtered triggers (several on one event, and/or/not, timers, refused lines, =macro-triggers=, =macro-filter-test=), registered and defined macros, the remapper target, D-Bus; a drag released when stopped and when the session locks mid-drag, triggers back after the module is switched off and on, a timer trigger whose macro reloads the macros |
 | =test-macro-targeted-key=      | a real Wayland client: a targeted key reaches only its window and focus comes back; text with shifted and unmappable characters; refused while locked; the step API; reordering |
 | =test-macro-examples=          | every example compiled with =-std=gnu89 -Wall -Wextra -Werror=, opened, and run against three real windows; filtered =focus-changed= triggers each keeping their own subset of real windows |
 | =test-macro-filter=            | the filter language alone: every operator, and/or/not and precedence, quoting, numeric vs text comparison, absent fields, errors with their column, splitting a trigger line around its filter |

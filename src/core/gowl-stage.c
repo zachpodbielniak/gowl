@@ -607,9 +607,23 @@ gowl_stage_claim_on_map(GowlCompositor *self, GowlClient *c, GowlClient *parent)
 
 	slot = stage_free_slot(self);
 	if (slot < 0) {
-		g_warning("gowl: every stage is taken (%u); %s maps on screen",
+		/* Asked for, and not to be had.  It must not map on screen
+		 * either: nothing but the person presents a window an agent
+		 * opened, and an ordinary map would take the keyboard.  So
+		 * it maps minimized -- on no tag, never focused -- and
+		 * gowl_stage_place_claimed() tells whoever listens.  setmon()
+		 * keeps a minimized window on no tag and remembers the tags
+		 * it would have had, for the restore. */
+		g_message("gowl: every stage is taken (%u); %s maps minimized",
 		          self->stage_max,
 		          c->app_id != NULL ? c->app_id : "a window");
+		c->isminimized = TRUE;
+		c->stage_refused = TRUE;
+		/* And the bottom of the focus stack, as a no-focus rule
+		 * does: a new window is pushed on top, and the top is what
+		 * "the focused window" means to everything that asks. */
+		self->fstack = g_list_remove(self->fstack, c);
+		self->fstack = g_list_append(self->fstack, c);
 		return FALSE;
 	}
 
@@ -627,13 +641,32 @@ gowl_stage_claim_on_map(GowlCompositor *self, GowlClient *c, GowlClient *parent)
 	return TRUE;
 }
 
+/*
+ * @c was to map staged and could not, and maps minimized instead (see
+ * gowl_stage_claim_on_map()).  Tell the IPC socket and the signal's
+ * listeners (cmacs raises a toast), so the person learns there is a
+ * window to restore, and the minimize listeners, as a minimize would.
+ */
+static void
+stage_refused(GowlCompositor *self, GowlClient *c)
+{
+	c->stage_refused = FALSE;
+	g_signal_emit_by_name(self, "client-minimized", c, TRUE);
+	if (self->ipc != NULL)
+		gowl_ipc_push_event(self->ipc, "EVENT client-minimized %u", c->id);
+	stage_event(self, c, "refused");
+	gowl_compositor_emit_stage_changed(self, c, "refused",
+		"no stage was free; it is minimized, restore it to see it");
+}
+
 /**
  * gowl_stage_place_claimed:
  * @self: the compositor
  * @c: a window gowl_stage_claim_on_map() claimed, now through setmon()
  *
- * Gives @c its output and puts it on it.  A failure here puts the
- * window on screen rather than leave it nowhere.
+ * Gives @c its output and puts it on it.  A window that could not be
+ * staged (no free stage, or no output for it) is left minimized --
+ * never on screen, never focused -- and reported as "refused".
  */
 void
 gowl_stage_place_claimed(GowlCompositor *self, GowlClient *c)
@@ -641,19 +674,68 @@ gowl_stage_place_claimed(GowlCompositor *self, GowlClient *c)
 	GowlStage *st = stage_of(c);
 	g_autoptr(GError) error = NULL;
 
+	/* Refused at claim time (no free stage): it stays minimized, and
+	 * gowl_stage_announce_refused() reports it once it is listed. */
+	if (c->stage_refused)
+		return;
 	if (!c->isstaged || st == NULL || st->output != NULL)
 		return;
 	if (!stage_output_create(st, &error)) {
-		g_warning("gowl: could not stage %s: %s",
+		g_warning("gowl: could not stage %s: %s; it maps minimized",
 		          c->app_id != NULL ? c->app_id : "a window",
 		          error->message);
-		gowl_compositor_present_client(self, c, NULL);
+		/* Not presented: that would put an agent's window on the
+		 * person's screen with the keyboard.  Undo the claim and
+		 * hold it minimized, as for a full stage.  setmon() already
+		 * put it on no tag (it was staged then), so the tags it
+		 * restores to are the selected output's view. */
+		/* The pid's every-window entry stays, as for a full stage:
+		 * dropping it made the program's NEXT window (its main window
+		 * after a splash, a dialog) map on screen with the keyboard. */
+		self->stages = g_list_remove(self->stages, st);
+		c->stage = NULL;
+		c->isstaged = FALSE;
+		c->isembedded = FALSE;
+		c->bw = st->saved_bw;
+		c->isfloating = st->saved_floating;
+		stage_free(st);
+		c->isminimized = TRUE;
+		c->minimized_tags = c->mon != NULL
+			? c->mon->tagset[c->mon->seltags] : 1;
+		c->tags = 0;
+		self->fstack = g_list_remove(self->fstack, c);
+		self->fstack = g_list_append(self->fstack, c);
+		if (c->mon != NULL)
+			gowl_compositor_arrange(self, c->mon);
+		/* Reported by gowl_stage_announce_refused(), after the map
+		 * has announced the window. */
+		c->stage_refused = TRUE;
 		return;
 	}
 	c->tags = 0;
 	stage_place(self, c, st);
 	stage_event(self, c, "staged");
 	gowl_compositor_emit_stage_changed(self, c, "staged", NULL);
+}
+
+/**
+ * gowl_stage_announce_refused:
+ * @self: the compositor
+ * @c: a window at the end of its map
+ *
+ * Reports a window that was to be staged and maps minimized instead
+ * (see gowl_stage_place_claimed()).  on_client_map() calls it last,
+ * after "client-added", the taskbar listing and the IPC client-added
+ * event: reported from gowl_stage_place_claimed() itself, listeners
+ * heard "client-minimized" and "stage refused" for an id they had
+ * never seen.  A no-op for every other window.
+ */
+void
+gowl_stage_announce_refused(GowlCompositor *self, GowlClient *c)
+{
+	if (!c->stage_refused)
+		return;
+	stage_refused(self, c);
 }
 
 /**

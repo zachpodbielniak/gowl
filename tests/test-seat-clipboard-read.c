@@ -29,6 +29,7 @@
  * being switched off.
  */
 
+#include <glib-unix.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
@@ -42,7 +43,9 @@
 
 typedef enum {
 	SEND_TEXT,      /* write the payload, close */
-	SEND_NOTHING    /* keep the pipe open, write nothing */
+	SEND_NOTHING,   /* keep the pipe open, write nothing */
+	SEND_STREAM,    /* from a thread: `size' bytes, as fast as read */
+	SEND_DRIP       /* from a thread: a byte every 100 ms, for 8 s */
 } SendMode;
 
 typedef struct {
@@ -50,7 +53,44 @@ typedef struct {
 	SendMode               mode;
 	gsize                  size;    /* SEND_TEXT: bytes of 'x', or 0 */
 	gint                   held_fd; /* SEND_NOTHING: kept here */
+	GThread               *writer;  /* SEND_STREAM, SEND_DRIP */
+	gint                   writer_fd;
+	gint                   stop;
 } TestSource;
+
+/* The writing end of a source that writes on its own time: a client
+   that streams a lot, or one that never quite finishes.  Stops at
+   EPIPE -- the reader gave up -- or when told to. */
+static gpointer
+source_writer(gpointer data)
+{
+	TestSource *src = data;
+	gchar chunk[65536];
+	gsize sent = 0;
+	gint64 end = g_get_monotonic_time() + 8 * G_USEC_PER_SEC;
+
+	memset(chunk, 'x', sizeof chunk);
+	while (!g_atomic_int_get(&src->stop)) {
+		gssize n;
+
+		if (src->mode == SEND_STREAM) {
+			if (sent >= src->size)
+				break;
+			n = write(src->writer_fd, chunk,
+			          MIN(sizeof chunk, src->size - sent));
+		} else {
+			if (g_get_monotonic_time() >= end)
+				break;
+			n = write(src->writer_fd, chunk, 1);
+			g_usleep(100 * 1000);
+		}
+		if (n < 0)
+			break;
+		sent += (gsize)n;
+	}
+	close(src->writer_fd);
+	return NULL;
+}
 
 typedef struct {
 	struct wl_display *display;
@@ -69,6 +109,11 @@ source_send(struct wlr_data_source *base, const char *mime, int fd)
 	(void)mime;
 	if (src->mode == SEND_NOTHING) {
 		src->held_fd = fd;
+		return;
+	}
+	if (src->mode == SEND_STREAM || src->mode == SEND_DRIP) {
+		src->writer_fd = fd;
+		src->writer = g_thread_new("source-writer", source_writer, src);
 		return;
 	}
 	if (src->size == 0) {
@@ -90,6 +135,10 @@ source_destroy(struct wlr_data_source *base)
 
 	if (src->held_fd >= 0)
 		close(src->held_fd);
+	if (src->writer != NULL) {
+		g_atomic_int_set(&src->stop, 1);
+		g_thread_join(src->writer);
+	}
 	g_free(src);
 }
 
@@ -386,6 +435,141 @@ test_own_text_async_read(void)
 	bench_down(&b);
 }
 
+/* ── the synchronous read: bounded too ───────────────────────────── */
+
+/*
+ * gowl_seat_read_selection_fd() -- what gowl-clipboard-get does on
+ * Emacs's thread behind every yank -- refuses a source that offers more
+ * than GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES.  It used to grow its buffer
+ * for as long as the source wrote.
+ */
+static void
+test_sync_size_cap(void)
+{
+	Bench  b;
+	gchar *text;
+
+	bench_up(&b, SEND_STREAM, GOWL_SEAT_CLIPBOARD_READ_MAX_BYTES + 65536);
+	text = gowl_seat_read_selection_fd(gowl_seat_open_clipboard(b.seat));
+	g_assert_null(text);
+	bench_down(&b);
+
+	/* Under the limit it is all there. */
+	bench_up(&b, SEND_STREAM, 300000);
+	text = gowl_seat_read_selection_fd(gowl_seat_open_clipboard(b.seat));
+	g_assert_nonnull(text);
+	g_assert_cmpuint(strlen(text), ==, 300000);
+	g_free(text);
+	bench_down(&b);
+}
+
+/*
+ * A source that keeps writing a little at a time is cut off at
+ * GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS from the START of the read.  The
+ * deadline used to move on after every chunk, so this one -- a byte
+ * every 100 ms for eight seconds -- held the reader all eight.
+ */
+static void
+test_sync_deadline_is_overall(void)
+{
+	Bench  b;
+	gchar *text;
+	gint64 t0;
+	gint64 took;
+
+	bench_up(&b, SEND_DRIP, 0);
+	t0 = g_get_monotonic_time();
+	text = gowl_seat_read_selection_fd(gowl_seat_open_clipboard(b.seat));
+	took = g_get_monotonic_time() - t0;
+	g_assert_null(text);
+	g_assert_cmpint(took, >=,
+	                (gint64)(GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS - 500) * 1000);
+	g_assert_cmpint(took, <,
+	                (gint64)(GOWL_SEAT_CLIPBOARD_READ_TIMEOUT_MS + 1500) * 1000);
+	bench_down(&b);
+}
+
+/* ── the primary selection is announced, as the clipboard is ──────── */
+
+static void
+count_signal(GowlSeat *seat, gpointer data)
+{
+	(void)seat;
+	(*(gint *)data)++;
+}
+
+static void
+test_primary_set_is_announced(void)
+{
+	Bench b;
+	gint  primary = 0;
+	gint  clipboard = 0;
+
+	bench_up_bare(&b);
+	g_signal_connect(b.seat, "primary-selection-changed",
+	                 G_CALLBACK(count_signal), &primary);
+	g_signal_connect(b.seat, "clipboard-changed",
+	                 G_CALLBACK(count_signal), &clipboard);
+	gowl_seat_set_primary_selection(b.seat, "selected");
+	g_assert_cmpint(primary, ==, 1);
+	g_assert_cmpint(clipboard, ==, 0);
+	gowl_seat_set_clipboard(b.seat, "copied");
+	g_assert_cmpint(clipboard, ==, 1);
+	g_assert_cmpint(primary, ==, 1);
+	bench_down(&b);
+}
+
+/* ── a reader that never reads does not pin the writer ─────────────── */
+
+/*
+ * gowl's own long text, asked for and never read: the writer used to
+ * keep its fd watch, its end of the pipe and a reference on the payload
+ * for as long as the reader lived.  Now the pipe is closed at the
+ * writer's overall limit, and the reader sees EOF after what fitted.
+ */
+static void
+test_writer_gives_up_on_a_silent_reader(void)
+{
+	struct wl_event_loop *loop;
+	Bench   b;
+	gchar  *text = long_text();
+	gchar   buf[65536];
+	gssize  n;
+	gsize   got = 0;
+	guint   was;
+	gint    fd;
+	gint64  end;
+
+	bench_up_bare(&b);
+	loop = wl_display_get_event_loop(b.display);
+	was = gowl_seat_set_clipboard_write_timeout_ms(200);
+	gowl_seat_set_clipboard(b.seat, text);
+	fd = gowl_seat_open_clipboard(b.seat);
+	g_assert_cmpint(fd, >=, 0);
+
+	/* The writer filled the pipe and waits on the loop for room. */
+	end = g_get_monotonic_time() + 600 * 1000;
+	while (g_get_monotonic_time() < end)
+		wl_event_loop_dispatch(loop, 10);
+
+	g_assert_true(g_unix_set_fd_nonblocking(fd, TRUE, NULL));
+	for (;;) {
+		n = read(fd, buf, sizeof buf);
+		if (n <= 0)
+			break;
+		got += (gsize)n;
+	}
+	/* EOF, not EAGAIN: nobody holds the writing end any more */
+	g_assert_cmpint(n, ==, 0);
+	g_assert_cmpuint(got, >, 0);
+	g_assert_cmpuint(got, <, LONG_TEXT_LEN);
+	close(fd);
+
+	gowl_seat_set_clipboard_write_timeout_ms(was);
+	g_free(text);
+	bench_down(&b);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -403,6 +587,14 @@ main(int argc, char **argv)
 	                test_own_primary_whole);
 	g_test_add_func("/seat/clipboard-read/own-text-async-read",
 	                test_own_text_async_read);
+	g_test_add_func("/seat/clipboard-read/sync-size-cap",
+	                test_sync_size_cap);
+	g_test_add_func("/seat/clipboard-read/sync-deadline-is-overall",
+	                test_sync_deadline_is_overall);
+	g_test_add_func("/seat/clipboard-read/primary-set-is-announced",
+	                test_primary_set_is_announced);
+	g_test_add_func("/seat/clipboard-read/writer-gives-up-on-a-silent-reader",
+	                test_writer_gives_up_on_a_silent_reader);
 
 	return g_test_run();
 }

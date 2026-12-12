@@ -32,7 +32,9 @@ G_DECLARE_INTERFACE(GowlMouseHandler, gowl_mouse_handler, GOWL, MOUSE_HANDLER, G
  * @handle_button: a pointer button changed state
  * @handle_motion: the pointer moved to a layout position
  * @handle_axis: the pointer scrolled; @axis is 0 for vertical and 1 for
- *   horizontal, @delta is in surface units and @discrete in wheel clicks
+ *   horizontal, @delta is in surface units and @discrete is v120 (120
+ *   is one wheel click; a high-resolution wheel sends parts of one, so
+ *   a handler that counts clicks adds them up), 0 for a smooth device
  *
  * All three are consumable, first claimant wins: returning %TRUE stops
  * other handlers AND keeps the event from reaching the focused client.

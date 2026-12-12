@@ -169,6 +169,33 @@ mods_to_mask(
 	return mask;
 }
 
+/*
+ * The modifiers an injected key is sent with: exactly @mods depressed,
+ * nothing latched, and Caps Lock off.  The rest of the real keyboard's
+ * state (the layout, Num Lock) stays.
+ *
+ * Only `depressed' used to be replaced, so a Caps Lock locked on the
+ * physical keyboard applied to every injected key: "abc" typed into
+ * another window arrived as "ABC", and a character sent with Shift came
+ * out lower case.  What is typed is what was asked for.
+ */
+static struct wlr_keyboard_modifiers
+injected_modifiers(
+	struct wlr_keyboard *kb,
+	guint32              mods
+){
+	struct wlr_keyboard_modifiers m;
+	xkb_mod_index_t caps;
+
+	m = kb->modifiers;
+	m.depressed = mods_to_mask(kb->keymap, mods);
+	m.latched = 0;
+	caps = xkb_keymap_mod_get_index(kb->keymap, XKB_MOD_NAME_CAPS);
+	if (caps != XKB_MOD_INVALID)
+		m.locked &= ~((xkb_mod_mask_t)1 << caps);
+	return m;
+}
+
 /* The surface keyboard focus is taken from, and must be given back to. */
 typedef struct {
 	struct wlr_surface *previous;
@@ -234,8 +261,7 @@ target_tap(
 	struct wlr_keyboard_modifiers m;
 	guint32 t;
 
-	m = tf->kb->modifiers;
-	m.depressed = mods_to_mask(tf->kb->keymap, mods);
+	m = injected_modifiers(tf->kb, mods);
 	wlr_seat_keyboard_notify_modifiers(self->wlr_seat, &m);
 	t = now_msec();
 	wlr_seat_keyboard_notify_key(self->wlr_seat, t, keycode,
@@ -471,9 +497,7 @@ target_key(
 	if (mods >= 0) {
 		struct wlr_keyboard_modifiers m;
 
-		m = tf->kb->modifiers;
-		m.depressed = mods_to_mask(tf->kb->keymap, (guint32)mods);
-		m.latched = 0;
+		m = injected_modifiers(tf->kb, (guint32)mods);
 		wlr_seat_keyboard_notify_modifiers(self->wlr_seat, &m);
 	}
 	wlr_seat_keyboard_notify_key(self->wlr_seat, now_msec(), keycode,
@@ -1060,4 +1084,118 @@ gowl_compositor_get_delivery_timeout(GowlCompositor *self)
 {
 	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), 0);
 	return self->delivery_timeout_ms;
+}
+
+/* ── What an injecting source holds down ──────────────────────────── */
+
+struct _GowlInjectHeld {
+	GArray *keys;      /* guint32 evdev keycodes, in press order */
+	GArray *buttons;   /* guint32 evdev button codes */
+};
+
+GowlInjectHeld *
+gowl_inject_held_new(void)
+{
+	GowlInjectHeld *held;
+
+	held = g_new0(GowlInjectHeld, 1);
+	held->keys = g_array_new(FALSE, FALSE, sizeof(guint32));
+	held->buttons = g_array_new(FALSE, FALSE, sizeof(guint32));
+	return held;
+}
+
+void
+gowl_inject_held_free(GowlInjectHeld *held)
+{
+	if (held == NULL)
+		return;
+	g_array_unref(held->keys);
+	g_array_unref(held->buttons);
+	g_free(held);
+}
+
+guint
+gowl_inject_held_count(GowlInjectHeld *held)
+{
+	g_return_val_if_fail(held != NULL, 0);
+	return held->keys->len + held->buttons->len;
+}
+
+/* Adds @code to @set on a press, takes it out on a release; once. */
+static void
+held_note(
+	GArray   *set,
+	guint32   code,
+	gboolean  pressed
+){
+	guint i;
+
+	for (i = 0; i < set->len; i++) {
+		if (g_array_index(set, guint32, i) != code)
+			continue;
+		if (!pressed)
+			g_array_remove_index(set, i);
+		return;
+	}
+	if (pressed)
+		g_array_append_val(set, code);
+}
+
+void
+gowl_compositor_inject_key_held(
+	GowlCompositor *self,
+	GowlInjectHeld *held,
+	guint32         keycode,
+	gboolean        pressed
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	g_return_if_fail(held != NULL);
+
+	held_note(held->keys, keycode, pressed);
+	gowl_compositor_inject_key(self, keycode, pressed);
+}
+
+void
+gowl_compositor_inject_button_held(
+	GowlCompositor *self,
+	GowlInjectHeld *held,
+	guint32         button,
+	gboolean        pressed
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	g_return_if_fail(held != NULL);
+
+	held_note(held->buttons, button, pressed);
+	gowl_compositor_inject_button(self, button, pressed);
+}
+
+/*
+ * Keys last-pressed first, so a chord comes apart the way a hand lets
+ * go of it (Ctrl+Shift+T: T, Shift, Ctrl); then the buttons, each
+ * through gowl_compositor_inject_button(), which frames itself and
+ * takes the button out of the compositor's held set -- ending the
+ * implicit grab or the Super+drag it was holding.
+ */
+void
+gowl_compositor_inject_release_held(
+	GowlCompositor *self,
+	GowlInjectHeld *held
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	g_return_if_fail(held != NULL);
+
+	while (held->keys->len > 0) {
+		guint32 kc;
+
+		kc = g_array_index(held->keys, guint32, held->keys->len - 1);
+		g_array_remove_index(held->keys, held->keys->len - 1);
+		gowl_compositor_inject_key(self, kc, FALSE);
+	}
+	while (held->buttons->len > 0) {
+		guint32 b;
+
+		b = g_array_index(held->buttons, guint32, held->buttons->len - 1);
+		g_array_remove_index(held->buttons, held->buttons->len - 1);
+		gowl_compositor_inject_button(self, b, FALSE);
+	}
 }

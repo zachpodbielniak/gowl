@@ -173,15 +173,33 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   an unplug and is ordinary after a remap, a destroyed window with a
   reference held elsewhere loses its mirrors and wlroots pointers, a
   geometry near G_MAXINT cannot overflow, and stopping a locked
-  compositor does not start the lock program.  The use-after-frees were
-  found under ASan; the cases assert the cleared pointer, and pass clean
-  under valgrind
+  compositor does not start the lock program; also a layer surface's
+  popup is shown, an unplugged selected output skips a switched-off one,
+  a position given while an output is off waits for it, and a focus
+  token / embed renderer holds its client weakly (`is_destroyed`).  The
+  use-after-frees were found under ASan; the cases assert the cleared
+  pointer, and pass clean under valgrind
+- `test-pointer-grab` -- the implicit grab and move/resize grabs with two
+  real xdg clients; also a KVM barrier crossed mid-drag, the modules
+  hearing a drag's buttons, a press dragged into a grabbing popup (the
+  release reaches the popup), a pen moving a tablet-aware window, and
+  `gowl_seat_get_clipboard_owner_pid()`
+- `test-floatdesk-drag` -- the real floatdesk.so and a real client: a
+  window dropped at an edge snaps, at the top maximizes, mid-screen
+  stays; an abandoned drag is `::interactive-ended` cancelled
+- `test-security-context` -- a sandboxed client (Flatpak-style
+  security context) sees no privileged global, binding one by name
+  fails, and `security-context: allow:` hands named ones back to one
+  app_id
+- `test-mcp-grab` -- needs an `MCP=1` build (`MCP_GLIB_DIR` pointing at
+  mcp-glib), else it skips; includes `refused-while-locked`
 - `test-recording-window` -- a WINDOW recording (real recording.so, the
   macro rig's client, a stand-in ffmpeg) whose window closes: the
   recording ends with `recording-error`, frames go on rendering with
   nothing captured, ffmpeg is reaped, and a new recording works.
   `test-recording-module` covers the rest, including the non-blocking
-  `gowl_recording_provider_finalize_later()` the bar's recorder uses
+  `gowl_recording_provider_finalize_later()` the bar's recorder uses and
+  a stop that lets a slow ffmpeg drain its queue before any signal
 - `test-x11-windows` also holds `/x11/a-menu-cannot-be-dragged`: an
   override-redirect window can start no move grab, by request or by
   `_NET_WM_MOVERESIZE`, and a managed window destroyed mid-move takes

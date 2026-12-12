@@ -342,7 +342,13 @@ struct _GowlSwallowHandlerInterface {
 };
 #+end_src
 
-*Not wired.* Nothing in the compositor dispatches this interface: no map or unmap path asks a swallow handler anything, and there is no hide/restore primitive a module could drive instead. The shipped =swallow= module therefore decides but is never asked. Its =should_swallow= is real --- the parent's app_id is in its =terminals= setting (a YAML list or a comma-separated string; default =st-256color=, =kitty=, =foot=, =Alacritty=, =gst=) and the child's process descends from the parent's, walked up through =/proc/PID/stat= --- while =swallow= and =unswallow= keep nothing and log once that swallowing is not wired, as does startup. It used to read its settings table as a string array, which crashed the compositor the moment =swallow: {enabled: true}= was applied, and kept raw window pointers nothing ever cleared. =tests/test-swallow-module.c= holds the settings, the decision (with a real child process) and the inert calls. Making it work needs the core to call the handler when a window maps and unmaps.
+*Dispatched by the compositor* (=swallow_on_map()= / =swallow_restore()= in =gowl-compositor.c=, "Swallowing").  When a window maps, the first ACTIVE module implementing this interface (=gowl_module_manager_get_swallow_handler()=) is asked =should_swallow(terminal, window)= for each visible window in focus-stack order; the first yes is carried out by the compositor, and the module is told through =swallow(terminal, window)=.  When the window unmaps, the terminal comes back and the module is told through =unswallow(terminal)=.  The decision is the module's; the hiding and restoring are the compositor's, because only it can move windows between tags and tiling slots.
+
+*What a swallow does* (dwl's swallow patch): the window takes the terminal's output, tags, slot in the tiling order, floating state and, floating, its box, and the keyboard if either had it.  The terminal stays a client -- in the client list, keeping its slot, with its foreign-toplevel handle (a taskbar still lists it) -- but on no tag, like a minimized window, so no view shows it; it is marked swallowed and points weakly at the window in its place (=gowl_compositor_get_swallowed_by()=), which points weakly back.  When the window goes, the terminal takes the window's place (so a program moved to another tag or output brings its terminal there) and the focus if the window had it.  IPC subscribers see =EVENT swallow T C= and =EVENT unswallow T=.
+
+*Never*: a window or terminal that is embedded (cmacs owns it), staged, an overlay (scratchpad, dropdown), minimized, already in a swallow, or carries the =no-swallow= rule flag; a dialog (a window with a parent); a terminal that is fullscreen (skipped, not taken out of fullscreen) or not visible.  *Survives*: the terminal exiting while swallowed (the window stays, the link is dropped), its output being unplugged (it stays on no tag wherever it is moved), the module being switched off (=gowl_compositor_release_swallowed()= brings every terminal back beside its window), and the compositor being torn down.
+
+The shipped =swallow= module is *opt-in*: =enabled: false= in the default config, and cmacs does not load it.  Its =should_swallow= is the parent's app_id in its =terminals= setting (a YAML list or a comma-separated string; default =st-256color=, =kitty=, =foot=, =Alacritty=, =gst=) and the child's process descending from the parent's, walked up through =/proc/PID/stat=.  It keeps no window pointers.  =tests/test-swallow.c= runs it end to end with a real terminal window and a real child process (=hop-test-client=); =tests/test-swallow-module.c= holds the settings and the decision.
 
 *** GowlStickyHandler
 :PROPERTIES:
@@ -743,7 +749,7 @@ another.
 | =vanitygaps=     | Adds configurable inner/outer gaps to layouts         |
 | =pertag=         | Per-view mfact and nmaster, swapped on pre-arrange (the core keeps each view's layout) |
 | =scratchpad=     | Slide-up panel of windows, the dropdown's twin        |
-| =swallow=        | Terminal window swallowing (not wired yet: inert)     |
+| =swallow=        | Terminal window swallowing (opt-in)                   |
 | =movestack=      | Move clients within the stack                         |
 | =fibonacci=      | Fibonacci spiral layout                               |
 | =centeredmaster= | Centered master layout                                |

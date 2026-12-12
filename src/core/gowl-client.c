@@ -127,6 +127,8 @@ gowl_client_finalize(GObject *object)
 
 	g_free(self->title);
 	g_free(self->app_id);
+	g_weak_ref_clear(&self->swallowed_by);
+	g_weak_ref_clear(&self->swallowing);
 
 	G_OBJECT_CLASS(gowl_client_parent_class)->finalize(object);
 }
@@ -353,6 +355,8 @@ gowl_client_init(GowlClient *self)
 	self->pending_rule_geom_set = FALSE;
 	self->mirrors               = NULL;
 	self->next_mirror_id        = 1;
+	g_weak_ref_init(&self->swallowed_by, NULL);
+	g_weak_ref_init(&self->swallowing, NULL);
 }
 
 /* --- Public API --- */

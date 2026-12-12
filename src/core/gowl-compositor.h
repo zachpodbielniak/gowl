@@ -475,6 +475,26 @@ GList *gowl_compositor_get_monitors (GowlCompositor *self);
 GowlClient *gowl_compositor_get_focused_client (GowlCompositor *self);
 
 /**
+ * gowl_compositor_release_swallowed:
+ * @self: a #GowlCompositor
+ *
+ * Brings back every terminal a window swallowed, beside that window --
+ * what switching the swallow module off does.
+ */
+void        gowl_compositor_release_swallowed (GowlCompositor *self);
+
+/**
+ * gowl_compositor_get_swallowed_by:
+ * @self: a #GowlCompositor
+ * @terminal: a window
+ *
+ * Returns: (transfer full) (nullable): the window in @terminal's place
+ *   while @terminal is swallowed, or %NULL
+ */
+GowlClient *gowl_compositor_get_swallowed_by  (GowlCompositor *self,
+                                               GowlClient     *terminal);
+
+/**
  * gowl_compositor_get_client_count:
  * @self: a #GowlCompositor
  *

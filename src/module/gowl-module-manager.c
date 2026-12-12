@@ -34,6 +34,7 @@
 #include "interfaces/gowl-client-decorator.h"
 #include "interfaces/gowl-screenshot-provider.h"
 #include "interfaces/gowl-recording-provider.h"
+#include "interfaces/gowl-swallow-handler.h"
 #include "interfaces/gowl-input-remapper.h"
 #include "interfaces/gowl-input-observer.h"
 #include "interfaces/gowl-scene-effect.h"
@@ -1701,6 +1702,33 @@ gowl_module_manager_get_recording_provider(GowlModuleManager *self)
 	    || self->recording_providers->len == 0)
 		return NULL;
 	return g_ptr_array_index(self->recording_providers, 0);
+}
+
+/**
+ * gowl_module_manager_get_swallow_handler:
+ * @self: a #GowlModuleManager
+ *
+ * The first ACTIVE module implementing #GowlSwallowHandler, in load
+ * order.  Active only: swallowing is opt-in, and a loaded but disabled
+ * swallow module must decide nothing.
+ *
+ * Returns: (transfer none) (nullable): the handler, or %NULL
+ */
+gpointer
+gowl_module_manager_get_swallow_handler(GowlModuleManager *self)
+{
+	guint i;
+
+	g_return_val_if_fail(GOWL_IS_MODULE_MANAGER(self), NULL);
+
+	for (i = 0; i < self->modules->len; i++) {
+		GowlModule *mod = g_ptr_array_index(self->modules, i);
+
+		if (GOWL_IS_SWALLOW_HANDLER(mod)
+		    && gowl_module_get_is_active(mod))
+			return mod;
+	}
+	return NULL;
 }
 
 gpointer

@@ -183,7 +183,14 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   real xdg clients; also a KVM barrier crossed mid-drag, the modules
   hearing a drag's buttons, a press dragged into a grabbing popup (the
   release reaches the popup), a pen moving a tablet-aware window, and
-  `gowl_seat_get_clipboard_owner_pid()`
+  the selection owners (`gowl_seat_get_clipboard_owner()` /
+  `_primary_owner()`: none, a client, gowl, a data-control client)
+- `test-swallow` -- window swallowing end to end: the real swallow.so,
+  a "terminal" window of the test process and hop-test-client spawned
+  from it; the program takes the terminal's tags, tiling slot and
+  focus, the terminal comes back in place, the exclusions
+  (fullscreen, `no-swallow`, module off), the terminal dying first,
+  switching the module off, an unplug, and teardown mid-swallow
 - `test-floatdesk-drag` -- the real floatdesk.so and a real client: a
   window dropped at an edge snaps, at the top maximizes, mid-screen
   stays; an abandoned drag is `::interactive-ended` cancelled
@@ -199,7 +206,8 @@ Test binaries are in `build/release/` (or `build/debug/` with DEBUG=1):
   nothing captured, ffmpeg is reaped, and a new recording works.
   `test-recording-module` covers the rest, including the non-blocking
   `gowl_recording_provider_finalize_later()` the bar's recorder uses and
-  a stop that lets a slow ffmpeg drain its queue before any signal
+  a stop that lets a slow ffmpeg drain its queue before any signal, and
+  `::recording-finished` (after finalize_later, and after escalation)
 - `test-x11-windows` also holds `/x11/a-menu-cannot-be-dragged`: an
   override-redirect window can start no move grab, by request or by
   `_NET_WM_MOVERESIZE`, and a managed window destroyed mid-move takes

@@ -3308,6 +3308,7 @@ Rules match clients by =app_id= and/or =title= and apply settings.
 | =width-pct= | float | unset   | Width as a fraction of the output's usable area (=0.6= or ="60%"=), so one rule fits every screen.  An explicit =width= overrides it |
 | =height-pct= | float | unset  | Height as a fraction of the usable area                     |
 | =confine-pointer= | bool | =false= | Keep the pointer inside the window whenever it has the keyboard (see [[#pointer-confine][Keeping the pointer in a window]]).  Read on every focus change, so a rule that matches a later title still takes effect |
+| =no-swallow= | bool | =false= | The window neither swallows the terminal it was started from nor is swallowed by a program started from it (the opt-in =swallow= module) |
 
 Matchers (=app_id=, =title=, =initial-title=, =xwayland=, =pid=, =is-floating=, =is-fullscreen=, =on-tag=) must all match for a rule to apply; the first matching rule wins. =title= rules are re-evaluated when a window renames itself; =initial-title= ones are not, and the state matchers are read again each time a rule is re-applied.
 
@@ -4013,6 +4014,21 @@ keybinds:
 #+end_src
 
 A list setting such as =triggers= reaches the module as one line per element.  The bracketed filter is optional; conditions combine with =and=, =or=, =not= and parentheses --- see [[file:macros.org::#macros-filters][Filters]].  Every setting, the lookup order, the macro API and the shipped examples are in [[file:macros.org][Macros]].
+
+The =swallow= module (opt-in, off by default) lets a program started
+from a terminal take the terminal's place --- its tags, its slot in the
+tiling order, the keyboard --- and brings the terminal back where the
+program was when it exits.  The terminals are the app_ids (or X11
+classes) listed; the program must be a descendant of the terminal's
+process.  A window rule with =no-swallow: true= keeps a window out of it
+either way.  See /GowlSwallowHandler/ in =modules.org=.
+
+#+begin_src yaml
+modules:
+  swallow:
+    enabled: true
+    terminals: [foot, kitty, Alacritty, st-256color, gst]
+#+end_src
 
 *** Checking a config
 :PROPERTIES:

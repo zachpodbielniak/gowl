@@ -254,14 +254,14 @@ static const GowlBuiltinModule builtin_modules[] = {
 	},
 	{
 		"swallow",
-		"Window swallowing for terminal-spawned applications (inert: the core does not call it yet)",
+		"Window swallowing: a program started from a terminal takes its place (opt-in)",
 		"  swallow:\n"
 		"    enabled: true\n"
 		"    terminals:\n"
 		"      - \"st-256color\"\n"
 		"      - \"kitty\"\n"
 		"      - \"foot\"\n",
-		" *   - swallow: terminal window swallowing (inert, not wired)\n"
+		" *   - swallow: a terminal's program takes its place\n"
 	},
 	{
 		"vanitygaps",

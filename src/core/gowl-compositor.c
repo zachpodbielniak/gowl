@@ -21,6 +21,7 @@
 #include "module/gowl-module-manager.h"
 #include "interfaces/gowl-client-decorator.h"
 #include "interfaces/gowl-capture-provider.h"
+#include "interfaces/gowl-swallow-handler.h"
 #include "core/gowl-lid-policy.h"
 #include "core/gowl-capture-wlroots.h"
 #include "core/gowl-frame-sink.h"
@@ -6482,6 +6483,9 @@ setmon(
 				c->minimized_tags = newtags;
 			c->tags = 0;
 		}
+		/* A swallowed terminal stays hidden wherever it goes. */
+		if (c->isswallowed)
+			c->tags = 0;
 		setfullscreen(self, c, c->isfullscreen);
 		setfloating(self, c, c->isfloating);
 	}
@@ -16178,6 +16182,270 @@ on_client_commit(struct wl_listener *listener, void *data)
 		gowl_client_set_alpha(c, c->alpha);
 }
 
+/* -----------------------------------------------------------
+ * Swallowing
+ *
+ * A GUI program started from a terminal takes the terminal's place --
+ * same output, tags, place in the tiling order, floating state and
+ * floating box, and the keyboard -- and the terminal comes back where
+ * the program was when it goes (dwl's swallow patch).  The decision is a
+ * module's (the first ACTIVE #GowlSwallowHandler: the swallow module's
+ * terminal list and process ancestry), so the feature is off unless a
+ * config enables that module; the hiding and the restoring are the
+ * compositor's, here, because a module cannot move windows between tags
+ * and tiling slots.
+ *
+ * The terminal stays a client the whole time: in the client list (so
+ * its slot in the tiling order is kept), with its foreign-toplevel
+ * handle, but on no tag (isswallowed, like a minimized window), so no
+ * view shows it and no layout counts it.  The two point at each other
+ * weakly (swallowed_by / swallowing), so either may die first.
+ * ----------------------------------------------------------- */
+
+/* Whether @c may take part in a swallow at all, either side. */
+static gboolean
+swallow_eligible(GowlClient *c)
+{
+	return c != NULL && c->mon != NULL && c->scene != NULL
+	       && !c->isembedded && !c->isstaged && !c->isoverlay
+	       && !c->isminimized && !c->isswallowed && !c->destroyed
+	       && !client_is_unmanaged(c)
+	       && (c->rule_flags & GOWL_CLIENT_RULE_NO_SWALLOW) == 0;
+}
+
+/* Moves @c to sit just before @before in @list (the tiling order). */
+static GList *
+list_move_before(GList *list, gpointer c, gpointer before)
+{
+	GList *at;
+
+	list = g_list_remove(list, c);
+	at = g_list_find(list, before);
+	return g_list_insert_before(list, at, c);
+}
+
+/*
+ * swallow_on_map:
+ * @self: the compositor
+ * @c: a window that has just been placed by on_client_map()
+ * @parent: its transient parent, if any (a dialog swallows nothing)
+ *
+ * Asks the swallow handler, terminal by terminal (most recently focused
+ * first), whether @c swallows one; the first yes is carried out.
+ * Never: an embedded, staged, overlay, minimized or rule-excluded
+ * window on either side, a fullscreen terminal (skipped rather than
+ * taken out of fullscreen: that is the user's), a terminal that is not
+ * visible, or one that is itself in a swallow.
+ */
+static void
+swallow_on_map(
+	GowlCompositor *self,
+	GowlClient     *c,
+	GowlClient     *parent
+){
+	GowlSwallowHandler *handler;
+	GowlClient *t = NULL;
+	GowlClient *busy;
+	gboolean t_had_focus;
+	GList *l;
+
+	if (self->module_mgr == NULL || parent != NULL || !swallow_eligible(c))
+		return;
+	handler = gowl_module_manager_get_swallow_handler(self->module_mgr);
+	if (handler == NULL)
+		return;
+
+	for (l = self->fstack; l != NULL; l = l->next) {
+		GowlClient *cand = l->data;
+
+		if (cand == c || !swallow_eligible(cand) || cand->isfullscreen
+		    || !VISIBLEON(cand, cand->mon))
+			continue;
+		busy = g_weak_ref_get(&cand->swallowing);
+		if (busy != NULL) {
+			g_object_unref(busy);
+			continue;
+		}
+		if (gowl_swallow_handler_should_swallow(handler, cand, c)) {
+			t = cand;
+			break;
+		}
+	}
+	if (t == NULL)
+		return;
+
+	t_had_focus = gowl_compositor_get_focused_client(self) == t
+	              || self->fstack == NULL || self->fstack->data == c;
+
+	/* The window takes the terminal's output and tags ... */
+	if (c->mon != t->mon)
+		setmon(self, c, t->mon, t->tags);
+	else
+		c->tags = t->tags;
+	/* ... its floating state and, floating, its box ... */
+	if (c->isfloating != t->isfloating)
+		setfloating(self, c, t->isfloating);
+	if (t->isfloating)
+		resize_client(self, c, t->geom, FALSE);
+	/* ... and its slot in the tiling order. */
+	self->clients = list_move_before(self->clients, c, t);
+
+	/* The terminal goes to no tag, as a minimized window does. */
+	t->swallow_tags = t->tags;
+	t->tags = 0;
+	t->isswallowed = TRUE;
+	g_weak_ref_set(&t->swallowed_by, c);
+	g_weak_ref_set(&c->swallowing, t);
+
+	gowl_swallow_handler_swallow(handler, t, c);
+	gowl_compositor_arrange(self, c->mon);
+	if (t_had_focus)
+		gowl_compositor_focus_client(self, c, TRUE);
+	if (self->ipc != NULL)
+		gowl_ipc_push_event(self->ipc, "EVENT swallow %u %u", t->id, c->id);
+}
+
+/*
+ * swallow_restore:
+ * @self: the compositor
+ * @c: a window that may be in a terminal's place, and is going (unmap,
+ *   destroy) -- or is being let go of while it stays (release_all)
+ * @in_place: put the terminal in @c's place (output, tags, tiling slot,
+ *   floating state and box); otherwise back on the tags it had
+ *
+ * Brings back the terminal @c swallowed.  It takes @c's place, so a
+ * program that was moved to another tag or output brings its terminal
+ * there.  The focus follows if @c had it.  A no-op when @c swallowed
+ * nothing, or the terminal is gone.
+ */
+static void
+swallow_restore(
+	GowlCompositor *self,
+	GowlClient     *c,
+	gboolean        in_place
+){
+	GowlClient *t;
+	GowlSwallowHandler *handler;
+	gboolean c_had_focus;
+
+	t = g_weak_ref_get(&c->swallowing);
+	g_weak_ref_set(&c->swallowing, NULL);
+	if (t == NULL)
+		return;
+	g_weak_ref_set(&t->swallowed_by, NULL);
+	if (!t->isswallowed || t->destroyed
+	    || g_list_find(self->clients, t) == NULL) {
+		t->isswallowed = FALSE;
+		g_object_unref(t);
+		return;
+	}
+
+	c_had_focus = gowl_compositor_get_focused_client(self) == c;
+	t->isswallowed = FALSE;
+	if (in_place && c->mon != NULL && c->tags != 0) {
+		if (t->mon != c->mon)
+			setmon(self, t, c->mon, c->tags);
+		t->tags = c->tags;
+		if (t->isfloating != c->isfloating)
+			setfloating(self, t, c->isfloating);
+		if (c->isfloating)
+			resize_client(self, t, c->geom, FALSE);
+		self->clients = list_move_before(self->clients, t, c);
+	} else {
+		t->tags = t->swallow_tags != 0 ? t->swallow_tags
+		          : (t->mon != NULL ? t->mon->tagset[t->mon->seltags]
+		                            : 0);
+	}
+	t->swallow_tags = 0;
+	if (c_had_focus) {
+		/* Next in the focus stack after @c, so the refocus that
+		 * follows the unmap lands on the terminal. */
+		self->fstack = g_list_remove(self->fstack, t);
+		self->fstack = g_list_prepend(self->fstack, t);
+		self->fstack = g_list_remove(self->fstack, c);
+		self->fstack = g_list_prepend(self->fstack, c);
+	}
+
+	handler = self->module_mgr != NULL
+		? gowl_module_manager_get_swallow_handler(self->module_mgr)
+		: NULL;
+	if (handler != NULL)
+		gowl_swallow_handler_unswallow(handler, t);
+	if (t->mon != NULL)
+		gowl_compositor_arrange(self, t->mon);
+	if (self->ipc != NULL)
+		gowl_ipc_push_event(self->ipc, "EVENT unswallow %u", t->id);
+	g_object_unref(t);
+}
+
+/*
+ * swallow_forget_terminal:
+ *
+ * A swallowed terminal is going (it exited while hidden).  The window
+ * in its place stays as it is and no longer points at it.
+ */
+static void
+swallow_forget_terminal(GowlClient *t)
+{
+	GowlClient *c = g_weak_ref_get(&t->swallowed_by);
+
+	g_weak_ref_set(&t->swallowed_by, NULL);
+	t->isswallowed = FALSE;
+	t->swallow_tags = 0;
+	if (c != NULL) {
+		g_weak_ref_set(&c->swallowing, NULL);
+		g_object_unref(c);
+	}
+}
+
+/**
+ * gowl_compositor_release_swallowed:
+ * @self: a #GowlCompositor
+ *
+ * Brings back every swallowed terminal, beside the window that
+ * swallowed it (which stays): what switching the swallow module off
+ * does, so no terminal is left on no tag with nothing to bring it back.
+ */
+void
+gowl_compositor_release_swallowed(GowlCompositor *self)
+{
+	GList *l, *snapshot;
+
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	snapshot = g_list_copy(self->clients);
+	for (l = snapshot; l != NULL; l = l->next) {
+		GowlClient *c = l->data;
+		GowlClient *t = g_weak_ref_get(&c->swallowing);
+
+		if (t == NULL)
+			continue;
+		g_object_unref(t);
+		swallow_restore(self, c, TRUE);
+	}
+	g_list_free(snapshot);
+}
+
+/**
+ * gowl_compositor_get_swallowed_by:
+ * @self: a #GowlCompositor
+ * @terminal: a window
+ *
+ * Returns: (transfer full) (nullable): the window in @terminal's
+ *   place while it is swallowed, or %NULL
+ */
+GowlClient *
+gowl_compositor_get_swallowed_by(
+	GowlCompositor *self,
+	GowlClient     *terminal
+){
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), NULL);
+	g_return_val_if_fail(GOWL_IS_CLIENT(terminal), NULL);
+
+	return terminal->isswallowed ? g_weak_ref_get(&terminal->swallowed_by)
+	                             : NULL;
+}
+
 /**
  * on_client_map:
  *
@@ -16565,6 +16833,10 @@ on_client_map(struct wl_listener *listener, void *data)
 	if (self->client_map_func != NULL)
 		self->client_map_func(self, c, self->client_map_data);
 
+	/* After the embedder, which may have made it a window that takes
+	 * part in nothing. */
+	swallow_on_map(self, c, parent);
+
 	g_signal_emit(self, compositor_signals[SIGNAL_CLIENT_ADDED], 0, c);
 
 	/* List it for taskbars.  After the rules, the hints and the
@@ -16740,6 +17012,13 @@ on_client_unmap(struct wl_listener *listener, void *data)
 			(GowlCaptureProvider *)self->capture_provider, c);
 	gowl_foreign_toplevel_client_unmap(c);
 
+	/* A terminal hidden under this window comes back in its place,
+	 * before the window leaves the lists whose order it inherits; a
+	 * hidden terminal that is itself going just lets go. */
+	swallow_restore(self, c, TRUE);
+	if (c->isswallowed)
+		swallow_forget_terminal(c);
+
 	/* Remove from compositor lists */
 	self->clients = g_list_remove(self->clients, c);
 	setmon(self, c, NULL, 0);
@@ -16877,6 +17156,14 @@ on_client_destroy(struct wl_listener *listener, void *data)
 	 *    to close it) gets the "not mapped" answer every getter already
 	 *    has for a NULL, rather than reading freed memory.
 	 */
+	/* A destroy with no unmap: the swallow links still go (the
+	 * terminal back on its own tags, this window's place being gone). */
+	if (c->compositor != NULL) {
+		swallow_restore(c->compositor, c, FALSE);
+		if (c->isswallowed)
+			swallow_forget_terminal(c);
+	}
+
 	gowl_client_detach_mirrors(c);
 	c->destroyed = TRUE;
 	c->xdg_toplevel = NULL;

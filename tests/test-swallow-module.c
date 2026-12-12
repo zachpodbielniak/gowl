@@ -19,13 +19,11 @@
 /*
  * The swallow module, against the real .so.
  *
- * Nothing in the compositor dispatches GowlSwallowHandler yet, so the
- * module is inert by design (docs/modules.org, *GowlSwallowHandler*).
- * What is left to hold is that it is SAFE: its settings arrive as the
- * same string table every module gets -- it used to read them as a
+ * The module on its own, without a compositor: its settings arrive as
+ * the same string table every module gets -- it used to read them as a
  * string array and crashed the compositor on `swallow: {enabled: true}'
- * -- and its decision, which is real, gets the terminal list and the
- * process ancestry right.
+ * -- and its decision gets the terminal list and the process ancestry
+ * right.  The swallow itself is the compositor's: tests/test-swallow.c.
  */
 
 #include <gmodule.h>
@@ -218,8 +216,8 @@ test_should_swallow(void)
 		configure(module, "terminals", "kitty");
 		g_assert_false(gowl_swallow_handler_should_swallow(h, term, child));
 
-		/* Swallowing itself is not wired: it keeps nothing and must
-		 * not crash on windows that then go away. */
+		/* The notifications keep nothing and must not crash on
+		 * windows that then go away. */
 		gowl_swallow_handler_swallow(h, term, child);
 		gowl_swallow_handler_unswallow(h, term);
 
@@ -234,7 +232,8 @@ test_should_swallow(void)
 	g_object_unref(module);
 }
 
-/* Started on a compositor, it says once that it does nothing. */
+/* Started on a compositor (twice), then switched off: it lets go of
+ * whatever is swallowed, here nothing. */
 static void
 test_startup(void)
 {

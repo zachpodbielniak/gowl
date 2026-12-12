@@ -541,6 +541,8 @@ wr_apply_rules_to_client(
 			 * still takes the pointer the moment it is set. */
 			if (rule->confine_pointer)
 				flags |= GOWL_CLIENT_RULE_CONFINE_POINTER;
+			if (rule->no_swallow)
+				flags |= GOWL_CLIENT_RULE_NO_SWALLOW;
 			if (rule->no_focus && initial)
 				flags |= GOWL_CLIENT_RULE_NO_FOCUS;
 			/* The opposite of no-focus, and it wins: a rule that

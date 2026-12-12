@@ -47,19 +47,17 @@
  * Window swallowing: a GUI program started from a terminal takes the
  * terminal's place, and the terminal comes back when it exits.
  *
- * NOT WIRED.  Nothing in the compositor dispatches #GowlSwallowHandler
- * -- no map or unmap path asks a swallow handler anything -- so this
- * module can decide (swallow_should_swallow() is real: the terminal
- * list, then the process ancestry) but is never asked to, and
- * swallow()/unswallow() do nothing beyond saying so once.  It used to
- * look further along than that: it recorded "pairs" of raw client
- * pointers that nothing ever cleared, and its configure() read the
- * settings table as a string array, which crashed the compositor the
- * moment `swallow: {enabled: true}' was applied.  Doing the hiding
- * here for real needs the core to call the handler on map and unmap
- * (or a hide/restore primitive a module can drive from client-added
- * and client-removed); until then the module is safe to load and does
- * nothing.  docs/modules.org, *GowlSwallowHandler*.
+ * The module DECIDES; the compositor does the rest.  When a window
+ * maps, the compositor asks the first active #GowlSwallowHandler,
+ * terminal by terminal, whether the window swallows it
+ * (swallow_should_swallow(): the terminal list, then the process
+ * ancestry), hides the first terminal it says yes to and puts the
+ * window in its place, then tells the handler (swallow()); when the
+ * window goes, the terminal comes back in its place and the handler is
+ * told again (unswallow()).  The module keeps no pointer to either
+ * window.  Switching it off brings every swallowed terminal back
+ * (gowl_compositor_release_swallowed()).  Off unless a config enables
+ * it.  docs/modules.org, *GowlSwallowHandler*.
  *
  * Settings (`modules: swallow:'):
  *   - "terminals": the terminal app_ids (or X11 classes) whose
@@ -72,9 +70,11 @@ G_DECLARE_FINAL_TYPE(GowlModuleSwallow, gowl_module_swallow,
                      GOWL, MODULE_SWALLOW, GowlModule)
 
 struct _GowlModuleSwallow {
-	GowlModule   parent_instance;
-	gchar      **terminals;      /* NULL-terminated, never NULL */
-	gboolean     said_unwired;   /* the "not wired" line is logged once */
+	GowlModule      parent_instance;
+	gchar         **terminals;   /* NULL-terminated, never NULL */
+	/* Weak (g_object_add_weak_pointer): the module outlives the
+	 * compositor, and switching it off must reach a live one only. */
+	GowlCompositor *compositor;
 };
 
 enum {
@@ -99,15 +99,14 @@ G_DEFINE_TYPE_WITH_CODE(GowlModuleSwallow, gowl_module_swallow,
 	G_IMPLEMENT_INTERFACE(GOWL_TYPE_STARTUP_HANDLER,
 		swallow_startup_init))
 
-/* Says, once per module, that nothing will act on what it decides. */
+/* Lets go of the compositor's weak pointer. */
 static void
-swallow_say_unwired(GowlModuleSwallow *self)
+swallow_detach(GowlModuleSwallow *self)
 {
-	if (self->said_unwired)
-		return;
-	self->said_unwired = TRUE;
-	g_message("swallow: window swallowing is not wired into the "
-	          "compositor yet; this module is loaded but does nothing");
+	if (self->compositor != NULL)
+		g_object_remove_weak_pointer(G_OBJECT(self->compositor),
+		                             (gpointer *)&self->compositor);
+	self->compositor = NULL;
 }
 
 /* --- GowlModule virtual methods --- */
@@ -117,6 +116,17 @@ swallow_activate(GowlModule *mod)
 {
 	(void)mod;
 	return TRUE;
+}
+
+/* Switched off: no terminal may be left hidden with nothing to bring
+ * it back. */
+static void
+swallow_deactivate(GowlModule *mod)
+{
+	GowlModuleSwallow *self = GOWL_MODULE_SWALLOW(mod);
+
+	if (self->compositor != NULL)
+		gowl_compositor_release_swallowed(self->compositor);
 }
 
 static const gchar *
@@ -130,15 +140,14 @@ static const gchar *
 swallow_get_description(GowlModule *mod)
 {
 	(void)mod;
-	return "Window swallowing for terminal-spawned applications "
-	       "(not wired yet)";
+	return "Window swallowing for terminal-spawned applications";
 }
 
 static const gchar *
 swallow_get_version(GowlModule *mod)
 {
 	(void)mod;
-	return "0.2.0";
+	return "0.3.0";
 }
 
 /*
@@ -200,8 +209,14 @@ swallow_configure(GowlModule *mod, gpointer config)
 static void
 swallow_on_startup(GowlStartupHandler *handler, gpointer compositor)
 {
-	(void)compositor;
-	swallow_say_unwired(GOWL_MODULE_SWALLOW(handler));
+	GowlModuleSwallow *self = GOWL_MODULE_SWALLOW(handler);
+
+	if (self->compositor == compositor || !GOWL_IS_COMPOSITOR(compositor))
+		return;
+	swallow_detach(self);
+	self->compositor = GOWL_COMPOSITOR(compositor);
+	g_object_add_weak_pointer(G_OBJECT(compositor),
+	                          (gpointer *)&self->compositor);
 }
 
 static void
@@ -269,8 +284,10 @@ swallow_descends_from(pid_t pid, pid_t ancestor)
  *
  * Determines whether @parent should be swallowed by @child: @parent's
  * app_id is one of the configured terminals, and @child's process
- * descends from @parent's (walked up through /proc).  Nothing calls
- * this yet: see #GowlModuleSwallow.
+ * descends from @parent's (walked up through /proc).  The compositor
+ * asks this for each visible terminal when a window maps, and has
+ * already left out what may never swallow or be swallowed (embedded,
+ * staged, overlay, minimized, fullscreen, `no-swallow').
  *
  * Returns: %TRUE if @parent should be swallowed
  */
@@ -306,10 +323,9 @@ swallow_should_swallow(
  * @parent: the terminal client to hide
  * @child: the child client taking the terminal's place
  *
- * Would hide @parent and put @child in its place.  There is no
- * compositor path that calls this, and no hiding primitive for it to
- * drive, so it keeps nothing -- in particular no pointer to either
- * window, which nothing would ever clear -- and says so once.
+ * Told that the compositor has hidden @parent and put @child in its
+ * place.  Keeps no pointer to either: the compositor holds the pair
+ * (weakly).  Logs it.
  */
 static void
 swallow_swallow(
@@ -317,9 +333,10 @@ swallow_swallow(
 	gpointer             parent,
 	gpointer             child
 ){
-	(void)parent;
-	(void)child;
-	swallow_say_unwired(GOWL_MODULE_SWALLOW(handler));
+	(void)handler;
+	g_debug("swallow: %s swallowed %s",
+	        gowl_client_get_app_id(GOWL_CLIENT(child)),
+	        gowl_client_get_app_id(GOWL_CLIENT(parent)));
 }
 
 /**
@@ -327,15 +344,16 @@ swallow_swallow(
  * @handler: the swallow handler
  * @parent: the terminal client to restore
  *
- * The inverse of swallow_swallow(), and as inert.
+ * Told that @parent is back in place.
  */
 static void
 swallow_unswallow(
 	GowlSwallowHandler *handler,
 	gpointer             parent
 ){
-	(void)parent;
-	swallow_say_unwired(GOWL_MODULE_SWALLOW(handler));
+	(void)handler;
+	g_debug("swallow: %s is back",
+	        gowl_client_get_app_id(GOWL_CLIENT(parent)));
 }
 
 static void
@@ -373,6 +391,7 @@ swallow_finalize(GObject *obj)
 	GowlModuleSwallow *self;
 
 	self = GOWL_MODULE_SWALLOW(obj);
+	swallow_detach(self);
 	g_strfreev(self->terminals);
 
 	G_OBJECT_CLASS(gowl_module_swallow_parent_class)->finalize(obj);
@@ -391,6 +410,7 @@ gowl_module_swallow_class_init(GowlModuleSwallowClass *klass)
 	obj_class->get_property = swallow_get_property;
 
 	mod_class->activate        = swallow_activate;
+	mod_class->deactivate      = swallow_deactivate;
 	mod_class->get_name        = swallow_get_name;
 	mod_class->get_description = swallow_get_description;
 	mod_class->get_version     = swallow_get_version;
@@ -414,7 +434,7 @@ static void
 gowl_module_swallow_init(GowlModuleSwallow *self)
 {
 	self->terminals = g_strdupv((gchar **)swallow_default_terminals);
-	self->said_unwired = FALSE;
+	self->compositor = NULL;
 }
 
 /* --- Shared-object entry point --- */

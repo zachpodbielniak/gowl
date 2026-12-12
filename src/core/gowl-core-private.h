@@ -1037,6 +1037,15 @@ struct _GowlClient {
 
 	guint   id;             /* unique monotonic client ID */
 	gboolean destroyed;     /* the window is gone; see gowl_client_is_destroyed() */
+	/* Window swallowing (gowl-compositor.c, "Swallowing").  A swallowed
+	 * terminal is on no tag (isswallowed, its tags kept in
+	 * swallow_tags) and points weakly at the window that took its
+	 * place; that window points weakly back.  Weak both ways: either
+	 * may go first. */
+	gboolean isswallowed;
+	guint32  swallow_tags;
+	GWeakRef swallowed_by;  /* on the terminal: the window in its place */
+	GWeakRef swallowing;    /* on that window: the terminal it hides */
 	struct wlr_xdg_toplevel *xdg_toplevel;
 #ifdef GOWL_HAVE_XWAYLAND
 	struct wlr_xwayland_surface *xwayland_surface; /* non-NULL => X11 client */

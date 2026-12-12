@@ -984,6 +984,12 @@ security-context-v1-protocol.c:
 $(OBJDIR)/tests/security-context-v1-protocol.o: security-context-v1-protocol.c security-context-v1-client-protocol.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+# test-swallow: the real swallow.so, the macro rig's client as the
+# terminal and hop-test-client, spawned by the test, as its child.
+$(OUTDIR)/test-swallow: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/swallow.so $(OUTDIR)/hop-test-client
+$(OBJDIR)/tests/test-swallow.o: xdg-shell-client-protocol.h tests/macro-test-client.h
+$(OUTDIR)/test-swallow: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-swallow.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client) -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"' -DGOWL_TEST_BIN_DIR='"$(abspath $(OUTDIR))"'
 # test-floatdesk-drag: a real client dragged on a floating desktop with
 # the real floatdesk.so.
 $(OUTDIR)/test-floatdesk-drag: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/floatdesk.so

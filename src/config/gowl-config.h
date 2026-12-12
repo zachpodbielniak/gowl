@@ -205,6 +205,8 @@ typedef struct {
  * @confine_pointer: confine the pointer to the window whenever it has
  *   the keyboard (compositor-initiated; see
  *   gowl_compositor_confine_pointer())
+ * @no_swallow: the window neither swallows a terminal nor is swallowed
+ *   (swallow module)
  *
  * A window rule entry stored in the config.
  */
@@ -236,6 +238,7 @@ typedef struct {
 	gdouble   width_pct;         /* width as a fraction of the usable area */
 	gdouble   height_pct;        /* height as a fraction of the usable area */
 	gboolean  confine_pointer;   /* keep the pointer in it while focused */
+	gboolean  no_swallow;        /* never swallow, never be swallowed */
 } GowlRuleEntry;
 
 /* --- GowlMonitorConfig --- */

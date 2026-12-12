@@ -66,6 +66,9 @@ void           gowl_client_set_urgent         (GowlClient  *self,
  * @GOWL_CLIENT_RULE_CONFINE_POINTER: the pointer is confined to the
  *   window whenever it has the keyboard -- the rule's `confine-pointer'
  *   property.  The compositor acts on it, not a module.
+ * @GOWL_CLIENT_RULE_NO_SWALLOW: the window neither swallows the
+ *   terminal it was started from nor is swallowed -- the rule's
+ *   `no-swallow' property
  *
  * What a window rule asked of the modules.  A module that draws or
  * animates a window checks these; the rule sets them at map time.
@@ -78,7 +81,8 @@ typedef enum {
 	GOWL_CLIENT_RULE_IDLE_INHIBIT = 1 << 3,
 	GOWL_CLIENT_RULE_NO_FOCUS     = 1 << 4,
 	GOWL_CLIENT_RULE_FOCUS        = 1 << 5,
-	GOWL_CLIENT_RULE_CONFINE_POINTER = 1 << 6
+	GOWL_CLIENT_RULE_CONFINE_POINTER = 1 << 6,
+	GOWL_CLIENT_RULE_NO_SWALLOW   = 1 << 7
 } GowlClientRuleFlags;
 
 /**

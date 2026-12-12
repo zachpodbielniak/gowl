@@ -217,6 +217,7 @@ gpointer            gowl_module_manager_get_decorator (GowlModuleManager *self);
  * Returns: (transfer none) (nullable): the active recording provider
  */
 gpointer            gowl_module_manager_get_recording_provider (GowlModuleManager *self);
+gpointer            gowl_module_manager_get_swallow_handler    (GowlModuleManager *self);
 
 /**
  * gowl_module_manager_get_input_remapper:

@@ -3018,7 +3018,8 @@ static const gchar *const rule_keys[] = {
 	"height", "center", "regex", "sticky", "initial-title", "xwayland",
 	"pid", "no-focus", "fullscreen", "opacity", "no-blur", "no-shadow",
 	"no-anim", "idle-inhibit", "is-floating", "is-fullscreen", "on-tag",
-	"focus", "width-pct", "height-pct", "confine-pointer", NULL
+	"focus", "width-pct", "height-pct", "confine-pointer", "no-swallow",
+	NULL
 };
 
 static const gchar *const bind_keys[] = {
@@ -6005,6 +6006,10 @@ gowl_config_apply_mapping(
 						added->confine_pointer =
 							yaml_mapping_get_boolean_member(
 								rule_map, "confine-pointer");
+					if (yaml_mapping_has_member(rule_map, "no-swallow"))
+						added->no_swallow =
+							yaml_mapping_get_boolean_member(
+								rule_map, "no-swallow");
 					/* State matchers.  `floating:' and `fullscreen:'
 					 * are what the rule DOES; `is-floating:' and
 					 * `is-fullscreen:' are what the window must
@@ -6824,6 +6829,8 @@ gowl_config_generate_yaml(GowlConfig *self)
 				g_string_append(yaml, "    idle-inhibit: true\n");
 			if (rule->confine_pointer)
 				g_string_append(yaml, "    confine-pointer: true\n");
+			if (rule->no_swallow)
+				g_string_append(yaml, "    no-swallow: true\n");
 			if (rule->match_floating >= 0)
 				g_string_append_printf(yaml, "    is-floating: %s\n",
 				                       rule->match_floating ? "true" : "false");

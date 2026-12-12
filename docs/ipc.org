@@ -116,6 +116,8 @@ A subscriber receives one line per event, =EVENT <name> <args>=:
 |------------------------------------+------------------------------------------------|
 | =client-added ID APP_ID=           | a window mapped and was placed                 |
 | =client-removed ID=                | a window unmapped                              |
+| =swallow TERMINAL PROGRAM=         | a program took its terminal's place (the =swallow= module) |
+| =unswallow TERMINAL=               | the terminal came back                         |
 | =focus ID=                         | keyboard focus moved (=0= = nothing focused)   |
 | =title TEXT=                       | the focused window's title (also on focus)     |
 | =tags OUTPUT ACTIVE OCCUPIED 0 ACTIVE= | the tags an output views changed           |

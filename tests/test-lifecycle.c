@@ -717,8 +717,6 @@ test_position_while_off(void)
 	rig_down(&r);
 }
 
-/* ── Windows ────────────────────────────────────────────────────── */
-
 static void on_popup_configure(void *d, struct xdg_popup *p, int32_t x,
                                int32_t y, int32_t w, int32_t h)
 { (void)d; (void)p; (void)x; (void)y; (void)w; (void)h; }
@@ -729,6 +727,94 @@ static void on_popup_repositioned(void *d, struct xdg_popup *p, uint32_t t)
 static const struct xdg_popup_listener popup_listener = {
 	on_popup_configure, on_popup_done, on_popup_repositioned
 };
+
+/*
+ * A popup of a layer surface -- a bar's menu, a launcher's completion
+ * list -- is shown.  Nothing set the layer surface's data, which is
+ * where on_popup_commit() looks for the tree to build a popup in, so
+ * the popup mapped and was never put in the scene.
+ */
+static void
+test_layer_popup_is_shown(void)
+{
+	Rig r;
+	Cl *c;
+	struct zwlr_layer_surface_v1 *layer;
+	struct wl_surface *ps;
+	struct xdg_surface *pxs;
+	struct xdg_positioner *pos;
+	struct xdg_popup *popup;
+	struct wlr_scene_node *n;
+	struct wlr_scene_buffer *buf;
+	struct wlr_scene_surface *ss;
+	gdouble sx, sy;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	g_assert_nonnull(c->layer_shell);
+	c->surface = wl_compositor_create_surface(c->compositor);
+	layer = zwlr_layer_shell_v1_get_layer_surface(c->layer_shell,
+		c->surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "bar");
+	zwlr_layer_surface_v1_add_listener(layer, &layer_listener, c);
+	zwlr_layer_surface_v1_set_size(layer, 0, 30);
+	zwlr_layer_surface_v1_set_anchor(layer,
+		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+		| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+		| ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+	c->configured = FALSE;
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	g_assert_true(c->configured);
+	zwlr_layer_surface_v1_ack_configure(layer, c->serial);
+	wl_surface_attach(c->surface, make_buffer(c, c->cw, 30), 0, 0);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+
+	ps = wl_compositor_create_surface(c->compositor);
+	pxs = xdg_wm_base_get_xdg_surface(c->wm_base, ps);
+	xdg_surface_add_listener(pxs, &xdg_surface_listener, c);
+	pos = xdg_wm_base_create_positioner(c->wm_base);
+	xdg_positioner_set_size(pos, 100, 100);
+	xdg_positioner_set_anchor_rect(pos, 0, 0, 10, 10);
+	xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+	xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	popup = xdg_surface_get_popup(pxs, NULL, pos);
+	xdg_popup_add_listener(popup, &popup_listener, c);
+	zwlr_layer_surface_v1_get_popup(layer, popup);
+	c->configured = FALSE;
+	wl_surface_commit(ps);
+	pump(&r, 50);
+	g_assert_true(c->configured);
+	xdg_surface_ack_configure(pxs, c->serial);
+	wl_surface_attach(ps, make_buffer(c, 100, 100), 0, 0);
+	wl_surface_commit(ps);
+	pump(&r, 50);
+
+	/* Under the popup is the popup's own surface. */
+	n = wlr_scene_node_at(&r.comp->scene->tree.node, 50, 60, &sx, &sy);
+	g_assert_nonnull(n);
+	g_assert_cmpint(n->type, ==, WLR_SCENE_NODE_BUFFER);
+	buf = wlr_scene_buffer_from_node(n);
+	ss = wlr_scene_surface_try_from_buffer(buf);
+	g_assert_nonnull(ss);
+	g_assert_cmpint(wl_resource_get_id(ss->surface->resource), ==,
+	                wl_proxy_get_id((struct wl_proxy *)ps));
+
+	xdg_popup_destroy(popup);
+	xdg_surface_destroy(pxs);
+	wl_surface_destroy(ps);
+	zwlr_layer_surface_v1_destroy(layer);
+	wl_surface_destroy(c->surface);
+	pump(&r, 50);
+	g_assert_cmpint(wl_display_get_error(c->display), ==, 0);
+	rig_down(&r);
+}
+
+/* ── Windows ────────────────────────────────────────────────────── */
+
 
 /*
  * A popup made on a toplevel that has unmapped.  The unmap destroyed
@@ -997,6 +1083,8 @@ main(int argc, char *argv[])
 	                test_window_mapped_without_output);
 	g_test_add_func("/lifecycle/output-switched-off",
 	                test_output_switched_off);
+	g_test_add_func("/lifecycle/layer-popup-is-shown",
+	                test_layer_popup_is_shown);
 	g_test_add_func("/lifecycle/unplug-skips-dark-output",
 	                test_unplug_skips_dark_output);
 	g_test_add_func("/lifecycle/position-while-off",

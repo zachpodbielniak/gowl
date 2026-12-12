@@ -1365,6 +1365,11 @@ struct _GowlLayerSurface {
 	struct wlr_layer_surface_v1          *wlr_layer_surface;
 	struct wlr_scene_layer_surface_v1    *scene_layer_surface;
 	struct wlr_scene_tree                *scene;
+	/* Where this surface's xdg popups are built (the surface's data
+	 * points here, for on_popup_commit()): above the windows even for
+	 * a background or bottom surface, and kept at the surface's
+	 * position by arrangelayers. */
+	struct wlr_scene_tree                *popups;
 	gint      layer;
 	gboolean  mapped;
 

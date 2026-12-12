@@ -2984,6 +2984,15 @@ closes each:
   closes it with =wlr_layer_surface_v1_destroy()= -- and every layer
   handler takes a =NULL= monitor as "on no output".  The client is told
   =closed= and makes a new surface on an output that exists.
+- *A layer surface's popups.*  =on_popup_commit()= builds a popup into
+  its parent surface's =data=, which for a layer surface nothing set, so
+  a bar's menu or a launcher's completion list mapped and was never put
+  in the scene.  =on_new_layer_surface()= now makes the surface a
+  popups tree (=ls->popups=, at least in the TOP layer so a background
+  surface's menu is above the windows, kept at the surface's position
+  by =gowl_compositor_arrangelayers()=) and points the surface's =data=
+  at it, as dwl does; =on_layer_destroy()= clears both, and a layer
+  popup is unconstrained to its output.
 - *Windows with no output.*  The last output going leaves every window
   on none (=mon == NULL=), and a window that maps with no output starts
   that way.  =clients_rehome_orphans()= puts them on the selected output

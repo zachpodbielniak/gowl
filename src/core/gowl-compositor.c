@@ -17441,6 +17441,19 @@ on_popup_commit(struct wl_listener *listener, void *data)
 		box.x -= c->geom.x;
 		box.y -= c->geom.y;
 		wlr_xdg_popup_unconstrain_from_box(popup, &box);
+	} else if (c == NULL) {
+		/* A layer surface's popup: within its output, measured
+		 * from where the surface is (dwl does the same). */
+		struct wlr_layer_surface_v1 *lsurf =
+			wlr_layer_surface_v1_try_from_wlr_surface(popup->parent);
+		GowlLayerSurface *ls = lsurf != NULL ? lsurf->data : NULL;
+
+		if (ls != NULL && ls->mon != NULL && ls->scene != NULL) {
+			box = ls->mon->m;
+			box.x -= ls->scene->node.x;
+			box.y -= ls->scene->node.y;
+			wlr_xdg_popup_unconstrain_from_box(popup, &box);
+		}
 	}
 
 done:
@@ -17503,6 +17516,10 @@ gowl_compositor_arrangelayers(
 
 			wlr_scene_layer_surface_v1_configure(
 				ls->scene_layer_surface, &m->m, &usable_area);
+			/* Popups go where the surface went. */
+			if (ls->popups != NULL)
+				wlr_scene_node_set_position(&ls->popups->node,
+					ls->scene->node.x, ls->scene->node.y);
 		}
 	}
 
@@ -17646,6 +17663,16 @@ on_new_layer_surface(struct wl_listener *listener, void *data)
 	ls->scene_layer_surface = wlr_scene_layer_surface_v1_create(
 		scene_layer, wlr_layer_surface);
 	ls->scene = ls->scene_layer_surface->tree;
+	/* Its popups' tree, which on_popup_commit() finds through the
+	 * surface's data (dwl's createlayersurface() does the same).
+	 * Nothing set it, so a layer surface's popup -- a bar's menu, a
+	 * launcher's completion list -- was never put in the scene: it
+	 * mapped and was never seen.  At least the TOP layer, so a
+	 * background or bottom surface's menu is not under the windows. */
+	ls->popups = wlr_scene_tree_create(
+		wlr_layer_surface->pending.layer < ZWLR_LAYER_SHELL_V1_LAYER_TOP
+		? self->layers[GOWL_SCENE_LAYER_TOP] : scene_layer);
+	wlr_layer_surface->surface->data = ls->popups;
 	/* NOTE: do NOT set ls->scene->node.data here.  The xytonode()
 	 * tree walk casts all non-NULL node.data as GowlClient*, so
 	 * storing a GowlLayerSurface* would cause a type confusion
@@ -17783,6 +17810,17 @@ on_layer_destroy(struct wl_listener *listener, void *data)
 	wl_list_remove(&ls->commit.link);
 	wl_list_remove(&ls->unmap.link);
 	wl_list_remove(&ls->destroy_surface.link);
+
+	/* The popups' tree, and the surface's link to it: a popup created
+	 * after this must find no parent tree, not a freed one. */
+	if (ls->wlr_layer_surface != NULL
+	    && ls->wlr_layer_surface->surface != NULL
+	    && ls->wlr_layer_surface->surface->data == (void *)ls->popups)
+		ls->wlr_layer_surface->surface->data = NULL;
+	if (ls->popups != NULL) {
+		wlr_scene_node_destroy(&ls->popups->node);
+		ls->popups = NULL;
+	}
 
 	/* Remove from monitor's layer surface list */
 	if (ls->mon != NULL)

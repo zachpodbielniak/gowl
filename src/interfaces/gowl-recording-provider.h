@@ -142,7 +142,8 @@ void     gowl_recording_provider_finalize     (GowlRecordingProvider *self);
  * is reaped on the event loop as it exits, and escalated to SIGTERM
  * and SIGKILL if it does not, so the caller never waits and the
  * process never stays a zombie.  The output file may still be being
- * written when this returns.
+ * written when this returns; #GowlRecordingProvider::recording-finished
+ * says when it is done, and whether it went well.
  *
  * A provider that does not implement it is finalized in place.
  */

@@ -355,6 +355,102 @@ test_stop_lets_ffmpeg_drain(void)
 	rig_down(&r);
 }
 
+typedef struct {
+	gint     count;
+	gchar   *path;
+	gboolean success;
+	gint     status;
+	guint64  dropped;
+} Finished;
+
+static void
+on_finished(GObject *provider, const gchar *path, gboolean success,
+            gint status, guint64 dropped, gpointer data)
+{
+	Finished *f = data;
+
+	(void)provider;
+	f->count++;
+	g_free(f->path);
+	f->path = g_strdup(path);
+	f->success = success;
+	f->status = status;
+	f->dropped = dropped;
+}
+
+/*
+ * ::recording-finished: stop, then the non-blocking finalize returns at
+ * once, and the signal says -- on the compositor's loop -- when the
+ * file is done, where, and that it went well.  cmacs's gowl-record-stop
+ * waits for it instead of blocking Emacs in finalize().
+ */
+static void
+test_finished_signal(void)
+{
+	g_autofree gchar *ffmpeg = stub("eater2", "exec cat >/dev/null");
+	g_autofree gchar *out = g_build_filename(scratch, "out.mp4", NULL);
+	Finished fin = { 0, NULL, FALSE, 0, 0 };
+	Rig r;
+	gint64 t0;
+	gint i;
+
+	if (!rig_up(&r, ffmpeg)) {
+		rig_down(&r);
+		return;
+	}
+	g_signal_connect(r.recording, "recording-finished",
+	                 G_CALLBACK(on_finished), &fin);
+	start_desktop(&r);
+	pump(&r, 200);
+	g_assert_true(gowl_recording_provider_stop(provider(&r), NULL, NULL));
+	t0 = g_get_monotonic_time();
+	gowl_recording_provider_finalize_later(provider(&r));
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 50 * 1000);
+	g_assert_cmpint(fin.count, ==, 0);
+	for (i = 0; i < 300 && fin.count == 0; i++)
+		pump(&r, 10);
+	g_assert_cmpint(fin.count, ==, 1);
+	g_assert_cmpstr(fin.path, ==, out);
+	g_assert_true(fin.success);
+	g_assert_cmpint(fin.status, ==, 0);
+	g_signal_handlers_disconnect_by_data(r.recording, &fin);
+	g_free(fin.path);
+	rig_down(&r);
+}
+
+/* An encoder that ignores the end of its input and every polite signal:
+ * the signal comes after the escalation, and says it failed. */
+static void
+test_finished_signal_stalled(void)
+{
+	g_autofree gchar *ffmpeg = stub("stalled",
+		"trap '' INT TERM\nexec sleep 60");
+	Finished fin = { 0, NULL, FALSE, 0, 0 };
+	Rig r;
+	gint i;
+
+	if (!rig_up(&r, ffmpeg)) {
+		rig_down(&r);
+		return;
+	}
+	g_signal_connect(r.recording, "recording-finished",
+	                 G_CALLBACK(on_finished), &fin);
+	start_desktop(&r);
+	pump(&r, 100);
+	g_assert_true(gowl_recording_provider_stop(provider(&r), NULL, NULL));
+	gowl_recording_provider_finalize_later(provider(&r));
+	pump(&r, 2000);
+	g_assert_cmpint(fin.count, ==, 0);   /* still in its grace */
+	for (i = 0; i < 1600 && fin.count == 0; i++)
+		pump(&r, 10);
+	g_assert_cmpint(fin.count, ==, 1);
+	g_assert_false(fin.success);
+	g_assert_cmpint(fin.status, ==, -SIGKILL);
+	g_signal_handlers_disconnect_by_data(r.recording, &fin);
+	g_free(fin.path);
+	rig_down(&r);
+}
+
 /* Waits for @path to hold @needle. */
 static gboolean
 file_says(const gchar *path, const gchar *needle, Rig *r)
@@ -457,6 +553,10 @@ main(int argc, char **argv)
 	                test_finalize_later_reaps);
 	g_test_add_func("/recording-module/stop-lets-ffmpeg-drain",
 	                test_stop_lets_ffmpeg_drain);
+	g_test_add_func("/recording-module/finished-signal",
+	                test_finished_signal);
+	g_test_add_func("/recording-module/finished-signal-stalled",
+	                test_finished_signal_stalled);
 
 	status = g_test_run();
 

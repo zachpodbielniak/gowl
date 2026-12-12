@@ -25,7 +25,27 @@ static void
 gowl_recording_provider_default_init(
 	GowlRecordingProviderInterface *iface
 ){
-	(void)iface;
+	/**
+	 * GowlRecordingProvider::recording-finished:
+	 * @provider: the recording provider
+	 * @path: the file the recording was written to
+	 * @success: %TRUE when the encoder ended on its own, on the end of
+	 *   its input, and exited 0 -- the file is complete
+	 * @status: the encoder's exit code, or minus the signal that ended
+	 *   it, or -1 when it could not be read (another process reaped it)
+	 * @frames_dropped: frames the encoder did not keep up with
+	 *
+	 * A stopped recording's file is finished: the encoder has been
+	 * reaped.  Emitted ON THE COMPOSITOR THREAD, from its event loop, for
+	 * a recording finalized with gowl_recording_provider_finalize_later()
+	 * and for one that ended by itself (its window closed, its encoder
+	 * died); an embedder on another thread marshals it.  Not emitted by
+	 * the blocking gowl_recording_provider_finalize(), whose caller is
+	 * there when it returns.
+	 */
+	g_signal_new("recording-finished", G_TYPE_FROM_INTERFACE(iface),
+	             G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 4,
+	             G_TYPE_STRING, G_TYPE_BOOLEAN, G_TYPE_INT, G_TYPE_UINT64);
 }
 
 gboolean

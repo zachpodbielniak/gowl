@@ -471,6 +471,11 @@ typedef struct {
 	gint64                  started_us;
 	guint                   stage;    /* 0 none, 1 INT, 2 TERM, 3 KILL */
 	struct wl_event_source *timer;
+	/* For ::recording-finished: who to tell (weak: the module may go
+	 * first) and what. */
+	GWeakRef                module;
+	gchar                  *path;
+	guint64                 dropped;
 } RecReaper;
 
 static int
@@ -483,10 +488,30 @@ rec_reaper_tick(void *data)
 
 	got = waitpid(r->pid, &status, WNOHANG);
 	if (got == r->pid || (got < 0 && errno != EINTR)) {
+		GObject *module;
+		gboolean success;
+		gint code;
+
 		/* Reaped -- or not ours to reap (ECHILD: an embedder's SIGCHLD
-		 * handler took it). */
+		 * handler took it, and only the schedule says how it went). */
+		if (got == r->pid && WIFEXITED(status))
+			code = WEXITSTATUS(status);
+		else if (got == r->pid && WIFSIGNALED(status))
+			code = -WTERMSIG(status);
+		else
+			code = -1;
+		success = r->stage == 0
+		          && (got != r->pid || (WIFEXITED(status) && code == 0));
 		wl_event_source_remove(r->timer);
 		g_spawn_close_pid(r->pid);
+		module = g_weak_ref_get(&r->module);
+		if (module != NULL) {
+			g_signal_emit_by_name(module, "recording-finished",
+			                      r->path, success, code, r->dropped);
+			g_object_unref(module);
+		}
+		g_weak_ref_clear(&r->module);
+		g_free(r->path);
 		g_free(r);
 		return 0;
 	}
@@ -517,6 +542,9 @@ rec_reap_later(GowlModuleRecording *self)
 	if (loop == NULL)
 		return;
 	r = g_new0(RecReaper, 1);
+	g_weak_ref_init(&r->module, self);
+	r->path = g_strdup(self->output_path);
+	r->dropped = self->frames_dropped;
 	r->pid = self->ffmpeg_pid_to_reap;
 	/* From the stop, not from now: a finalize_later some time after
 	 * the stop does not extend the grace. */
@@ -524,6 +552,8 @@ rec_reap_later(GowlModuleRecording *self)
 	                                     : g_get_monotonic_time();
 	r->timer = wl_event_loop_add_timer(loop, rec_reaper_tick, r);
 	if (r->timer == NULL) {
+		g_weak_ref_clear(&r->module);
+		g_free(r->path);
 		g_free(r);
 		return;
 	}

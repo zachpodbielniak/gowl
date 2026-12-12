@@ -1579,6 +1579,16 @@ the process to the same reaper (=finalize()= is the blocking one, for a
 caller off the compositor's lock, as cmacs is).  The bar's recorder
 widget called =stop()= and nothing after it, so every recording it
 stopped left ffmpeg a zombie for the life of the compositor.
+When the reaper has reaped ffmpeg -- after =finalize_later()=, or after a
+recording that ended by itself -- the provider emits
+=recording-finished= (path, success, status, frames dropped), on the
+compositor thread: the file is complete, and =success= says ffmpeg ended
+on its own at the end of its input and exited 0 (=status= is its exit
+code, minus the signal that ended it, or -1 if another process reaped
+it).  An embedder that cannot block its own thread in =finalize()=
+(cmacs's =gowl-record-stop=) stops, calls =finalize_later()= and waits
+for the signal, marshalling it to its own thread.  The blocking
+=finalize()= emits nothing.
 =tests/test-recording-module.c= holds the queue, the broken pipe, the
 log and the non-blocking finalize against a headless compositor and a
 stand-in ffmpeg; =tests/test-recording-window.c= records a real

@@ -239,6 +239,153 @@ test_cancel(void)
 	bench_down(&b);
 }
 
+/* ── gowl's own text, longer than a pipe holds ──────────────────── */
+
+/* Longer than a pipe takes at once (64 KiB), and not one repeated
+   byte, so a dropped or duplicated chunk shows. */
+#define LONG_TEXT_LEN ((gsize)200000)
+
+static gchar *
+long_text(void)
+{
+	gchar *t = g_malloc(LONG_TEXT_LEN + 1);
+	gsize  i;
+
+	for (i = 0; i < LONG_TEXT_LEN; i++)
+		t[i] = (gchar)('a' + (i * 7 + i / 977) % 26);
+	t[LONG_TEXT_LEN] = '\0';
+	return t;
+}
+
+/* A seat with no selection; the cases put gowl's own text on it. */
+static void
+bench_up_bare(Bench *b)
+{
+	memset(b, 0, sizeof *b);
+	b->display = wl_display_create();
+	b->wlr_seat = wlr_seat_create(b->display, "seat0");
+	b->seat = gowl_seat_new();
+	b->seat->wlr_seat = b->wlr_seat;
+}
+
+typedef struct {
+	gint   fd;
+	gchar *text;
+	gint   done;
+} PipeReader;
+
+static gpointer
+pipe_reader(gpointer data)
+{
+	PipeReader *r = data;
+
+	r->text = gowl_seat_read_selection_fd(r->fd);
+	g_atomic_int_set(&r->done, 1);
+	return NULL;
+}
+
+/*
+ * Reads @fd on another thread -- as cmacs does, from Emacs's thread --
+ * while this one runs the compositor's loop, which is where the rest
+ * of a long payload is written from.
+ */
+static gchar *
+read_across_threads(Bench *b, gint fd)
+{
+	struct wl_event_loop *loop = wl_display_get_event_loop(b->display);
+	PipeReader r = { fd, NULL, 0 };
+	GThread   *t;
+	gint64     end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	g_assert_cmpint(fd, >=, 0);
+	t = g_thread_new("reader", pipe_reader, &r);
+	while (!g_atomic_int_get(&r.done) && g_get_monotonic_time() < end)
+		wl_event_loop_dispatch(loop, 10);
+	g_thread_join(t);
+	return r.text;
+}
+
+/*
+ * gowl_seat_set_clipboard() of a long string reads back whole.  The
+ * text source wrote it in the send callback and gave up at the first
+ * short write: a 100,000-character gowl-clipboard-set came back as
+ * 8192 characters (or, on a blocking pipe, held the thread until the
+ * reader caught up).
+ */
+static void
+test_own_text_whole(void)
+{
+	Bench  b;
+	gchar *text = long_text();
+	gchar *got;
+
+	bench_up_bare(&b);
+	gowl_seat_set_clipboard(b.seat, text);
+
+	got = read_across_threads(&b, gowl_seat_open_clipboard(b.seat));
+	g_assert_nonnull(got);
+	g_assert_cmpuint(strlen(got), ==, LONG_TEXT_LEN);
+	g_assert_cmpstr(got, ==, text);
+	g_free(got);
+
+	/* In process: the getter hands the text over with no pipe. */
+	got = gowl_seat_get_clipboard(b.seat);
+	g_assert_cmpstr(got, ==, text);
+	g_free(got);
+
+	g_free(text);
+	bench_down(&b);
+}
+
+/* The same for the primary selection, whose text source wrote the same way. */
+static void
+test_own_primary_whole(void)
+{
+	Bench  b;
+	gchar *text = long_text();
+	gchar *got;
+
+	bench_up_bare(&b);
+	gowl_seat_set_primary_selection(b.seat, text);
+
+	got = read_across_threads(&b,
+		gowl_seat_open_primary_selection(b.seat));
+	g_assert_nonnull(got);
+	g_assert_cmpuint(strlen(got), ==, LONG_TEXT_LEN);
+	g_assert_cmpstr(got, ==, text);
+	g_free(got);
+
+	got = gowl_seat_get_primary_selection(b.seat);
+	g_assert_cmpstr(got, ==, text);
+	g_free(got);
+
+	g_free(text);
+	bench_down(&b);
+}
+
+/*
+ * The asynchronous read on the compositor's own loop -- what gabbrev
+ * and the clipboard history use -- gets a long text whole too: the
+ * writer and the reader both run from that loop now.
+ */
+static void
+test_own_text_async_read(void)
+{
+	Bench  b;
+	gchar *text = long_text();
+
+	bench_up_bare(&b);
+	gowl_seat_set_clipboard(b.seat, text);
+	g_assert_nonnull(start(&b, 1024 * 1024, 5000));
+	pump(&b, 5000);
+	g_assert_cmpint(b.calls, ==, 1);
+	g_assert_nonnull(b.text);
+	g_assert_cmpuint(strlen(b.text), ==, LONG_TEXT_LEN);
+	g_assert_cmpstr(b.text, ==, text);
+	g_free(text);
+	bench_down(&b);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -250,6 +397,12 @@ main(int argc, char **argv)
 	g_test_add_func("/seat/clipboard-read/size-cap", test_size_cap);
 	g_test_add_func("/seat/clipboard-read/timeout", test_timeout);
 	g_test_add_func("/seat/clipboard-read/cancel", test_cancel);
+	g_test_add_func("/seat/clipboard-read/own-text-whole",
+	                test_own_text_whole);
+	g_test_add_func("/seat/clipboard-read/own-primary-whole",
+	                test_own_primary_whole);
+	g_test_add_func("/seat/clipboard-read/own-text-async-read",
+	                test_own_text_async_read);
 
 	return g_test_run();
 }

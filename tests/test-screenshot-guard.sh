@@ -68,22 +68,40 @@ fi
 # behind every yank -- so with a gowl-owned source on the clipboard (a
 # screenshot, an entry put back from the history) the writer could
 # never run and Emacs hung.  The blocking read has a deadline too.
+#
+# Both of gowl's own sources -- the bytes source and, since a long
+# gowl-clipboard-set came back cut at 8192 characters, the text source
+# (clipboard and primary) -- write through one starter,
+# gowl_clipboard_write_start(), which is where those properties live.
 seat="src/core/gowl-seat.c"
-send_body=$(awk '
-	/^gowl_bytes_source_send\(/ { inside = 1 }
-	inside { print }
-	inside && /^}/ { exit }' "$seat")
-if [ -z "$send_body" ]; then
-	fail "$seat has no gowl_bytes_source_send; a guard naming a function that does not exist checks nothing"
+fn_body () {
+	awk -v f="$1" '
+		$0 ~ "^" f "\\(" { inside = 1 }
+		inside { print }
+		inside && /^}/ { exit }' "$seat"
+}
+writer_body=$(fn_body gowl_clipboard_write_start)
+if [ -z "$writer_body" ]; then
+	fail "$seat has no gowl_clipboard_write_start; a guard naming a function that does not exist checks nothing"
 else
-	echo "$send_body" | grep -q "wl_event_loop_add_fd" ||
-		fail "gowl_bytes_source_send does not hand the fd to the compositor's event loop; a slow reader now blocks the compositor"
-	if echo "$send_body" | grep -q "g_unix_fd_add"; then
-		fail "gowl_bytes_source_send writes from GLib's default context, which under cmacs is Emacs's thread -- a yank then hangs Emacs"
+	echo "$writer_body" | grep -q "wl_event_loop_add_fd" ||
+		fail "gowl_clipboard_write_start does not hand the fd to the compositor's event loop; a slow reader now blocks the compositor"
+	if echo "$writer_body" | grep -q "g_unix_fd_add"; then
+		fail "gowl_clipboard_write_start writes from GLib's default context, which under cmacs is Emacs's thread -- a yank then hangs Emacs"
 	fi
-	echo "$send_body" | grep -q "g_unix_set_fd_nonblocking" ||
-		fail "gowl_bytes_source_send does not set the fd non-blocking; the first write of a large payload blocks"
+	echo "$writer_body" | grep -q "g_unix_set_fd_nonblocking" ||
+		fail "gowl_clipboard_write_start does not set the fd non-blocking; the first write of a large payload blocks"
 fi
+for sender in gowl_bytes_source_send gowl_text_source_write; do
+	body=$(fn_body "$sender")
+	if [ -z "$body" ]; then
+		fail "$seat has no $sender; a guard naming a function that does not exist checks nothing"
+	elif ! echo "$body" | grep -q "gowl_clipboard_write_start"; then
+		fail "$sender does not write through gowl_clipboard_write_start; a long paste is cut off or blocks the compositor"
+	elif echo "$body" | grep -qE "(^|[^_a-z])write[[:space:]]*\\("; then
+		fail "$sender writes into the reader's pipe itself; only gowl_clipboard_write_start may"
+	fi
+done
 
 read_body=$(awk '
 	/^read_text_from_source_pipe\(/ { inside = 1 }

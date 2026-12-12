@@ -501,6 +501,11 @@ gowl_seat_offer_transient_hint(struct wlr_data_source *source)
 	*slot = g_strdup(GOWL_SEAT_TRANSIENT_MIME);
 }
 
+static void gowl_text_source_write (struct wl_event_loop *loop,
+                                    const gchar          *text,
+                                    int32_t               fd);
+static void gowl_seat_ignore_sigpipe (void);
+
 /*
  * Custom wlr_data_source that serves a text string.
  * Used by gowl_seat_set_clipboard().
@@ -508,6 +513,9 @@ gowl_seat_offer_transient_hint(struct wlr_data_source *source)
 struct gowl_text_source {
 	struct wlr_data_source base;
 	gchar *text;
+	/* the compositor's event loop, where whatever the pipe will not
+	   take at once is written from (gowl_text_source_write) */
+	struct wl_event_loop *loop;
 };
 
 static void
@@ -521,20 +529,7 @@ gowl_text_source_send(
 	ts = wl_container_of(source, ts, base);
 	if (gowl_seat_send_transient_hint(mime_type, fd))
 		return;
-
-	if (ts->text != NULL) {
-		size_t len = strlen(ts->text);
-		ssize_t written = 0;
-
-		while ((size_t)written < len) {
-			ssize_t n = write(fd, ts->text + written,
-			                  len - (size_t)written);
-			if (n <= 0)
-				break;
-			written += n;
-		}
-	}
-	close(fd);
+	gowl_text_source_write(ts->loop, ts->text, fd);
 }
 
 static void
@@ -641,6 +636,121 @@ gowl_clipboard_write_cb(gint fd, guint32 mask, gpointer user_data)
 	return 0;
 }
 
+/*
+ * gowl_clipboard_write_start:
+ * @loop: (nullable): the compositor's event loop
+ * @data: the payload (a reference is taken)
+ * @fd: the pipe to write it into; owned from here on
+ *
+ * Writes as much of @data as the pipe takes now, and leaves the rest to
+ * the event loop (gowl_clipboard_write_cb).  The first pass is here,
+ * not deferred, so a payload that fits the pipe -- nearly every paste
+ * of text -- is complete before this returns, which is what a caller
+ * reading back on the compositor's own thread relies on.
+ *
+ * Without @loop, whatever does not fit is dropped: there is nobody to
+ * write it later, and blocking here would freeze the compositor.
+ */
+static void
+gowl_clipboard_write_start(
+	struct wl_event_loop *loop,
+	GBytes               *data,
+	int32_t               fd
+){
+	GowlClipboardWrite *w;
+	const guchar       *bytes;
+	gsize               len;
+
+	if (!g_unix_set_fd_nonblocking(fd, TRUE, NULL)) {
+		close(fd);
+		return;
+	}
+	w = g_new0(GowlClipboardWrite, 1);
+	w->data = g_bytes_ref(data);
+	w->fd = fd;
+
+	bytes = g_bytes_get_data(w->data, &len);
+	while (w->offset < len) {
+		ssize_t written;
+
+		written = write(fd, bytes + w->offset,
+		                MIN(len - w->offset, (gsize)65536));
+		if (written > 0) {
+			w->offset += (gsize)written;
+			continue;
+		}
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)
+		    && loop != NULL) {
+			/* The pipe is full: the loop writes the rest as the
+			   reader drains it. */
+			w->source = wl_event_loop_add_fd(loop, fd,
+			                                 WL_EVENT_WRITABLE,
+			                                 gowl_clipboard_write_cb, w);
+			if (w->source != NULL)
+				return;
+		}
+		break;
+	}
+	gowl_clipboard_write_free(w);
+}
+
+/*
+ * gowl_seat_ignore_sigpipe:
+ *
+ * A compositor must not die because a client stopped reading a paste
+ * half way through.  Inside cmacs this is already the case (Emacs
+ * ignores SIGPIPE outside batch mode), but standalone gowl would take
+ * the default action and disappear, killing every window on the
+ * desktop over an abandoned clipboard read.  Every source that writes
+ * into a reader's pipe -- bytes and, now that they write as the pipe
+ * drains, text -- asks for this first.
+ */
+static void
+gowl_seat_ignore_sigpipe(void)
+{
+	static gsize sigpipe_once = 0;
+
+	if (g_once_init_enter(&sigpipe_once)) {
+		signal(SIGPIPE, SIG_IGN);
+		g_once_init_leave(&sigpipe_once, 1);
+	}
+}
+
+/*
+ * gowl_text_source_write:
+ * @loop: (nullable): the compositor's event loop
+ * @text: (nullable): the text to send
+ * @fd: the requesting reader's pipe; owned from here on
+ *
+ * The send of gowl's own text sources (clipboard and primary).  It used
+ * to write the whole string in a blocking loop inside the send callback
+ * and stop at the first short write, so anything longer than the pipe
+ * took was cut off -- 8192 characters of a 100,000-character
+ * gowl-clipboard-set came back -- or, on a blocking pipe, held the
+ * compositor thread until the reader caught up.  Now the bytes go out
+ * exactly as the bytes source's do.
+ */
+static void
+gowl_text_source_write(
+	struct wl_event_loop *loop,
+	const gchar          *text,
+	int32_t               fd
+){
+	GBytes *data;
+
+	if (text == NULL) {
+		close(fd);
+		return;
+	}
+	/* A copy: the source may be replaced (and freed) before a slow
+	   reader has taken everything. */
+	data = g_bytes_new(text, strlen(text));
+	gowl_clipboard_write_start(loop, data, fd);
+	g_bytes_unref(data);
+}
+
 static void
 gowl_bytes_source_send(
 	struct wlr_data_source *source,
@@ -648,7 +758,6 @@ gowl_bytes_source_send(
 	int32_t                 fd
 ){
 	struct gowl_bytes_source *bs;
-	GowlClipboardWrite       *w;
 
 	bs = wl_container_of(source, bs, base);
 	if (gowl_seat_send_transient_hint(mime_type, fd))
@@ -667,17 +776,7 @@ gowl_bytes_source_send(
 		}
 		/* Write this form, not necessarily the first. */
 		if (offer != bs->data) {
-			if (!g_unix_set_fd_nonblocking(fd, TRUE, NULL)) {
-				close(fd);
-				return;
-			}
-			w = g_new0(GowlClipboardWrite, 1);
-			w->data = g_bytes_ref(offer);
-			w->fd = fd;
-			w->source = wl_event_loop_add_fd(bs->loop, fd, WL_EVENT_WRITABLE,
-			                                 gowl_clipboard_write_cb, w);
-			if (w->source == NULL)
-				gowl_clipboard_write_free(w);
+			gowl_clipboard_write_start(bs->loop, offer, fd);
 			return;
 		}
 	}
@@ -685,18 +784,7 @@ gowl_bytes_source_send(
 	/* Non-blocking, or the very first write of a large payload fills
 	   the pipe and blocks here -- which is the thing this source
 	   exists to avoid. */
-	if (!g_unix_set_fd_nonblocking(fd, TRUE, NULL)) {
-		close(fd);
-		return;
-	}
-
-	w = g_new0(GowlClipboardWrite, 1);
-	w->data = g_bytes_ref(bs->data);
-	w->fd = fd;
-	w->source = wl_event_loop_add_fd(bs->loop, fd, WL_EVENT_WRITABLE,
-	                                 gowl_clipboard_write_cb, w);
-	if (w->source == NULL)
-		gowl_clipboard_write_free(w);
+	gowl_clipboard_write_start(bs->loop, bs->data, fd);
 }
 
 static void
@@ -722,6 +810,8 @@ static const struct wlr_data_source_impl gowl_bytes_source_impl = {
 struct gowl_primary_text_source {
 	struct wlr_primary_selection_source base;
 	gchar *text;
+	/* as in struct gowl_text_source */
+	struct wl_event_loop *loop;
 };
 
 static void
@@ -735,20 +825,7 @@ gowl_primary_text_source_send(
 	ts = wl_container_of(source, ts, base);
 	if (gowl_seat_send_transient_hint(mime_type, fd))
 		return;
-
-	if (ts->text != NULL) {
-		size_t len = strlen(ts->text);
-		ssize_t written = 0;
-
-		while ((size_t)written < len) {
-			ssize_t n = write(fd, ts->text + written,
-			                  len - (size_t)written);
-			if (n <= 0)
-				break;
-			written += n;
-		}
-	}
-	close(fd);
+	gowl_text_source_write(ts->loop, ts->text, fd);
 }
 
 static void
@@ -907,6 +984,25 @@ gowl_seat_read_selection_fd(gint fd)
 gchar *
 gowl_seat_get_clipboard(GowlSeat *self)
 {
+	struct wlr_seat *seat;
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), NULL);
+
+	/*
+	 * gowl's own text: handed over as it is, with no pipe.  Its send
+	 * writes what the pipe takes and leaves the rest to the event
+	 * loop, so a caller on the compositor's own thread -- a module, a
+	 * test -- reading a long string back through a pipe would wait on
+	 * a writer only its own loop can run, and get the first 64 KiB.
+	 */
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat != NULL && seat->selection_source != NULL
+	    && seat->selection_source->impl == &gowl_text_source_impl) {
+		struct gowl_text_source *ts;
+
+		ts = wl_container_of(seat->selection_source, ts, base);
+		return g_strdup(ts->text);
+	}
 	return gowl_seat_read_selection_fd(gowl_seat_open_clipboard(self));
 }
 
@@ -925,8 +1021,10 @@ gowl_seat_set_text_selection(
 	if (seat == NULL)
 		return;
 
+	gowl_seat_ignore_sigpipe();
 	ts = g_new0(struct gowl_text_source, 1);
 	ts->text = g_strdup(text);
+	ts->loop = wl_display_get_event_loop(seat->display);
 	wlr_data_source_init(&ts->base, &gowl_text_source_impl);
 
 	/* Offer MIME types. wl_array entries are char* pointers. */
@@ -1039,7 +1137,6 @@ gowl_seat_set_offers_selection(
 	guint                n,
 	gboolean             transient
 ){
-	static gsize sigpipe_once = 0;
 	struct wlr_seat *seat;
 	struct gowl_bytes_source *bs;
 	guint i;
@@ -1048,17 +1145,7 @@ gowl_seat_set_offers_selection(
 	if (seat == NULL || n == 0)
 		return;
 
-	/*
-	 * A compositor must not die because a client stopped reading a
-	 * paste half way through.  Inside cmacs this is already the case
-	 * (Emacs ignores SIGPIPE outside batch mode), but standalone gowl
-	 * would take the default action and disappear, killing every
-	 * window on the desktop over an abandoned clipboard read.
-	 */
-	if (g_once_init_enter(&sigpipe_once)) {
-		signal(SIGPIPE, SIG_IGN);
-		g_once_init_leave(&sigpipe_once, 1);
-	}
+	gowl_seat_ignore_sigpipe();
 
 	bs = g_new0(struct gowl_bytes_source, 1);
 	bs->data = g_bytes_ref(data[0]);
@@ -1237,6 +1324,20 @@ gowl_seat_open_primary_selection(GowlSeat *self)
 gchar *
 gowl_seat_get_primary_selection(GowlSeat *self)
 {
+	struct wlr_seat *seat;
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), NULL);
+
+	/* gowl's own text, without a pipe: see gowl_seat_get_clipboard(). */
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat != NULL && seat->primary_selection_source != NULL
+	    && seat->primary_selection_source->impl
+	       == &gowl_primary_text_source_impl) {
+		struct gowl_primary_text_source *ts;
+
+		ts = wl_container_of(seat->primary_selection_source, ts, base);
+		return g_strdup(ts->text);
+	}
 	return gowl_seat_read_selection_fd(
 		gowl_seat_open_primary_selection(self));
 }
@@ -1264,8 +1365,10 @@ gowl_seat_set_primary_selection(
 	if (seat == NULL)
 		return;
 
+	gowl_seat_ignore_sigpipe();
 	ts = g_new0(struct gowl_primary_text_source, 1);
 	ts->text = g_strdup(text);
+	ts->loop = wl_display_get_event_loop(seat->display);
 	wlr_primary_selection_source_init(&ts->base,
 	                                  &gowl_primary_text_source_impl);
 

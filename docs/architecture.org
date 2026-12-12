@@ -3058,6 +3058,22 @@ closes each:
   toolkit.  =tests/test-pointer-grab.c= (=selection-owners=) owns the
   clipboard and the primary selection each way.
 
+  gowl's own text sources (=gowl_seat_set_clipboard()=,
+  =gowl_seat_set_primary_selection()=) write the way the bytes source
+  always has: the reader's pipe goes non-blocking, the send writes what
+  the pipe takes at once, and the compositor's event loop writes the rest
+  as the reader drains it (=gowl_clipboard_write_start()=).  They used to
+  write the whole string inside the send callback and stop at the first
+  short write, so a long text came back cut (8192 of 100,000 characters
+  of a cmacs =gowl-clipboard-set=) or, on a blocking pipe, the send held
+  the compositor thread until the reader caught up -- forever, when the
+  reader was waiting on that same thread.  A caller on the compositor's
+  own thread gets gowl's own text with no pipe at all:
+  =gowl_seat_get_clipboard()= and =gowl_seat_get_primary_selection()=
+  hand it over directly.  =tests/test-seat-clipboard-read.c=
+  (=own-text-whole=, =own-primary-whole=, =own-text-async-read=) reads
+  200,000 characters back each way; on the old code all three hang.
+
 =tests/test-lifecycle.c= holds each of these with a real client on the
 test's own thread; the use-after-frees were found under ASan, which the
 suite does not build with, so the cases assert the cleared pointer or

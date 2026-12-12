@@ -16878,6 +16878,7 @@ on_client_destroy(struct wl_listener *listener, void *data)
 	 *    has for a NULL, rather than reading freed memory.
 	 */
 	gowl_client_detach_mirrors(c);
+	c->destroyed = TRUE;
 	c->xdg_toplevel = NULL;
 #ifdef GOWL_HAVE_XWAYLAND
 	c->xwayland_surface = NULL;

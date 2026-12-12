@@ -192,6 +192,8 @@ typedef struct {
 	gboolean want_drag;      /* start a drag with press_serial */
 	gboolean want_popup;     /* open a grabbing popup on press_serial */
 	guint32  tool_down_serial;  /* serial of the newest pen tool down */
+	guint32  enter_serial;   /* serial of the newest pointer enter */
+	gboolean want_selection; /* set the clipboard with enter_serial */
 	gint     tool_downs;
 	gint     popup_enters;   /* pointer events on the popup */
 	gint     popup_motions;
@@ -302,8 +304,9 @@ p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf,
 {
 	Client *c = d;
 
-	(void)p; (void)s; (void)x; (void)y;
+	(void)p; (void)x; (void)y;
 	g_mutex_lock(&c->lock);
+	c->enter_serial = s;
 	c->pointer_on = sf;
 	if (sf != NULL && sf == c->psurf)
 		c->popup_enters++;
@@ -611,14 +614,17 @@ client_thread(gpointer data)
 	wl_surface_commit(c->surface);
 
 	while (!g_atomic_int_get(&c->stop)) {
-		gboolean move, drag, popup;
-		guint32  move_serial, press_serial;
+		gboolean move, drag, popup, selection;
+		guint32  move_serial, press_serial, enter_serial;
 
 		g_mutex_lock(&c->lock);
 		move = c->want_move;
 		move_serial = c->move_serial;
 		drag = c->want_drag;
 		popup = c->want_popup;
+		selection = c->want_selection;
+		enter_serial = c->enter_serial;
+		c->want_selection = FALSE;
 		press_serial = c->press_serial;
 		c->want_move = FALSE;
 		c->want_drag = FALSE;
@@ -627,6 +633,16 @@ client_thread(gpointer data)
 
 		if (popup)
 			open_popup(c, press_serial);
+		if (selection) {
+			struct wl_data_source *src =
+				wl_data_device_manager_create_data_source(
+					c->ddm);
+
+			wl_data_source_add_listener(src, &source_listener, c);
+			wl_data_source_offer(src, "text/plain");
+			wl_data_device_set_selection(c->data_device, src,
+			                             enter_serial);
+		}
 
 		if (move)
 			xdg_toplevel_move(c->toplevel, c->seat, move_serial);
@@ -1462,6 +1478,41 @@ test_pen_moves_a_tablet_window(void)
 	rig_down(&r);
 }
 
+/*
+ * Whose is the clipboard: gowl_seat_get_clipboard_owner_pid() names
+ * the process of the client whose wl_data_source holds the selection
+ * (here, this test process: the client runs in a thread of it), and -1
+ * once gowl itself owns it.  cmacs asks this to tell its own selection
+ * from another application's without going through GDK.
+ */
+static void
+test_clipboard_owner_pid(void)
+{
+	Rig r;
+	GowlSeat *seat;
+	gint i;
+
+	RIG_OR_SKIP(&r, FALSE);
+	seat = gowl_compositor_get_seat(r.compositor);
+	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, -1);
+
+	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
+	pump(&r, 30);
+	g_mutex_lock(&r.ca.lock);
+	r.ca.want_selection = TRUE;
+	g_mutex_unlock(&r.ca.lock);
+	for (i = 0; i < 100 && gowl_seat_get_clipboard_owner_pid(seat) == -1;
+	     i++)
+		pump(&r, 10);
+	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, getpid());
+	g_assert_cmpint(gowl_seat_get_primary_owner_pid(seat), ==, -1);
+
+	gowl_seat_set_clipboard(seat, "gowl's own");
+	pump(&r, 30);
+	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, -1);
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1494,6 +1545,8 @@ main(int argc, char *argv[])
 	                test_pen_release_follows_its_press);
 	g_test_add_func("/pointer-grab/pen-moves-a-tablet-window",
 	                test_pen_moves_a_tablet_window);
+	g_test_add_func("/pointer-grab/clipboard-owner-pid",
+	                test_clipboard_owner_pid);
 	g_test_add_func("/pointer-grab/pen-ink-stays-ink",
 	                test_pen_ink_stays_ink);
 

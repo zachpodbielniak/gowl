@@ -20,6 +20,7 @@
 #define GOWL_SEAT_H
 
 #include <glib-object.h>
+#include <sys/types.h>
 
 #include "../gowl-enums.h"
 #include "../boxed/gowl-focus-token.h"
@@ -50,6 +51,32 @@ GowlSeat *gowl_seat_new                (void);
  * Returns: (transfer none) (nullable): the focused #GowlClient, or %NULL
  */
 gpointer  gowl_seat_get_focused_client (GowlSeat *self);
+
+/**
+ * gowl_seat_get_clipboard_owner_pid:
+ * @self: a #GowlSeat
+ *
+ * The process of the Wayland client whose wl_data_device source is the
+ * clipboard selection now -- for "is the clipboard our own?" without
+ * asking a toolkit.  -1 when there is no selection, when gowl set it
+ * itself (gowl_seat_set_clipboard()), when a clipboard manager set it
+ * through data-control (its source is not one a client owns as a
+ * wl_data_source), or when the owner's credentials cannot be read.
+ *
+ * Returns: the owning client's pid, or -1
+ */
+pid_t     gowl_seat_get_clipboard_owner_pid (GowlSeat *self);
+
+/**
+ * gowl_seat_get_primary_owner_pid:
+ * @self: a #GowlSeat
+ *
+ * gowl_seat_get_clipboard_owner_pid() for the primary selection
+ * (zwp_primary_selection_source_v1).
+ *
+ * Returns: the owning client's pid, or -1
+ */
+pid_t     gowl_seat_get_primary_owner_pid   (GowlSeat *self);
 
 /**
  * gowl_seat_set_focused_client:

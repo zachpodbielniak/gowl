@@ -76,6 +76,8 @@
 #include "gowl.h"
 #include "core/gowl-core-private.h"
 #include "ipc/gowl-ipc.h"
+#include "core/gowl-cairo-embed-renderer.h"
+#include "interfaces/gowl-embed-renderer.h"
 
 /* ── The client ─────────────────────────────────────────────────── */
 
@@ -962,6 +964,7 @@ test_mirror_outlives_surface(void)
 	Rig r;
 	Cl *c;
 	GowlClient *w;
+	GowlFocusToken *token;
 
 	if (!rig_up(&r, "1")) {
 		rig_down(&r);
@@ -973,6 +976,10 @@ test_mirror_outlives_surface(void)
 	g_assert_nonnull(w);
 	g_assert_nonnull(gowl_client_add_mirror(w, 0, 0, 100, 100));
 	g_object_ref(w);
+	g_assert_false(gowl_client_is_destroyed(w));
+	/* A focus token an embedder holds across the window's end. */
+	token = gowl_focus_token_new(w, GOWL_FOCUS_REASON_EXPLICIT);
+	g_assert_true(gowl_focus_token_get_saved_client(token) == w);
 
 	xdg_toplevel_destroy(c->toplevel);
 	xdg_surface_destroy(c->xdg_surface);
@@ -981,11 +988,17 @@ test_mirror_outlives_surface(void)
 
 	g_assert_null(w->mirrors);
 	g_assert_null(w->xdg_toplevel);
+	/* Destroyed, though alive: holders can tell, and the token no
+	 * longer hands it out. */
+	g_assert_true(gowl_client_is_destroyed(w));
+	g_assert_null(gowl_focus_token_get_saved_client(token));
+	g_assert_null(gowl_focus_token_dup_saved_client(token));
 	g_assert_null(gowl_client_get_wlr_surface(w));
 	g_assert_cmpint(gowl_client_get_pid(w), ==, -1);
 	g_assert_null(gowl_client_add_mirror(w, 0, 0, 10, 10));
 	gowl_client_close(w);   /* nothing left to close: a no-op */
 	g_object_unref(w);
+	gowl_focus_token_free(token);
 	rig_down(&r);
 }
 
@@ -1070,6 +1083,46 @@ test_teardown_while_locked(void)
 	rig_down(&r);
 }
 
+/*
+ * A focus token outliving its client reads NULL rather than a freed
+ * pointer: it held the client raw, and an embedder holding a token
+ * across an embedded application's exit focused freed memory.  And an
+ * embed renderer lets go of a client that goes the same way.
+ */
+static void
+test_token_and_renderer_hold_weakly(void)
+{
+	GowlClient *c = gowl_client_new();
+	GowlFocusToken *token, *copy;
+	GowlEmbedRenderer *renderer;
+	GowlClient *got;
+
+	token = gowl_focus_token_new(c, GOWL_FOCUS_REASON_EXPLICIT);
+	copy = gowl_focus_token_copy(token);
+	renderer = GOWL_EMBED_RENDERER(gowl_cairo_embed_renderer_new());
+	gowl_embed_renderer_attach(renderer, c);
+	got = gowl_embed_renderer_dup_client(renderer);
+	g_assert_true(got == c);
+	g_object_unref(got);
+
+	g_object_unref(c);
+	g_assert_null(gowl_focus_token_get_saved_client(token));
+	g_assert_null(gowl_focus_token_get_saved_client(copy));
+	g_assert_null(gowl_embed_renderer_dup_client(renderer));
+	gowl_embed_renderer_commit(renderer);   /* nothing to read */
+
+	/* A window destroyed while attached detaches the renderer. */
+	c = gowl_client_new();
+	gowl_embed_renderer_attach(renderer, c);
+	g_signal_emit_by_name(c, "destroy");
+	g_assert_null(gowl_embed_renderer_dup_client(renderer));
+	g_object_unref(c);
+
+	g_object_unref(renderer);
+	gowl_focus_token_free(copy);
+	gowl_focus_token_free(token);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1098,6 +1151,8 @@ main(int argc, char *argv[])
 	                test_mirror_outlives_surface);
 	g_test_add_func("/lifecycle/geometry-cannot-overflow",
 	                test_geometry_cannot_overflow);
+	g_test_add_func("/lifecycle/token-and-renderer-hold-weakly",
+	                test_token_and_renderer_hold_weakly);
 	g_test_add_func("/lifecycle/teardown-while-locked",
 	                test_teardown_while_locked);
 

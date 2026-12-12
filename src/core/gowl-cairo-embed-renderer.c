@@ -18,8 +18,9 @@
 
 #include "gowl-cairo-embed-renderer.h"
 
+/* The client is the base class's, held weakly
+ * (gowl_embed_renderer_dup_client()). */
 typedef struct {
-	gpointer client;      /* GowlClient pointer, unowned */
 	gint     target_w;
 	gint     target_h;
 } GowlCairoEmbedRendererPrivate;
@@ -35,10 +36,9 @@ G_DEFINE_TYPE_WITH_PRIVATE(GowlCairoEmbedRenderer,
 static void
 cairo_attach(GowlEmbedRenderer *base, gpointer client)
 {
-	GowlCairoEmbedRenderer        *self = GOWL_CAIRO_EMBED_RENDERER(base);
-	GowlCairoEmbedRendererPrivate *priv = GET_PRIV(self);
-
-	priv->client = client;
+	/* Nothing of its own to keep: the base class holds the client. */
+	(void)base;
+	(void)client;
 }
 
 static void
@@ -65,10 +65,7 @@ cairo_resize(GowlEmbedRenderer *base, gint width, gint height)
 static void
 cairo_detach(GowlEmbedRenderer *base)
 {
-	GowlCairoEmbedRenderer        *self = GOWL_CAIRO_EMBED_RENDERER(base);
-	GowlCairoEmbedRendererPrivate *priv = GET_PRIV(self);
-
-	priv->client = NULL;
+	(void)base;
 }
 
 static gboolean
@@ -97,7 +94,6 @@ gowl_cairo_embed_renderer_init(GowlCairoEmbedRenderer *self)
 {
 	GowlCairoEmbedRendererPrivate *priv = GET_PRIV(self);
 
-	priv->client   = NULL;
 	priv->target_w = 0;
 	priv->target_h = 0;
 }

@@ -17,20 +17,22 @@
  */
 
 #include "gowl-focus-token.h"
+#include "core/gowl-client.h"
 
 /**
  * struct _GowlFocusToken:
- * @saved_client: raw pointer to the previously focused #GowlClient
- *   (may be %NULL if there was no prior focus).  Not refcounted —
- *   tokens are expected to have a short lifetime bounded by the
- *   owning seat.
+ * @saved_client: the previously focused #GowlClient, held weakly: a
+ *   client finalized while the token lives reads as %NULL, and so does
+ *   one whose window was destroyed (gowl_client_is_destroyed()).  It
+ *   was a raw pointer, and an embedder holding a token across an
+ *   embedded application's exit focused freed memory on the pop.
  * @reason: why the redirect was initiated (recorded for signals and
  *   introspection)
  *
  * Private representation of a #GowlFocusToken.
  */
 struct _GowlFocusToken {
-	gpointer        saved_client;
+	GWeakRef        saved_client;
 	GowlFocusReason reason;
 };
 
@@ -43,9 +45,11 @@ gowl_focus_token_new(gpointer        saved_client,
 {
 	GowlFocusToken *self;
 
-	self = g_slice_new(GowlFocusToken);
-	self->saved_client = saved_client;
-	self->reason       = reason;
+	self = g_slice_new0(GowlFocusToken);
+	g_weak_ref_init(&self->saved_client,
+	                saved_client != NULL && G_IS_OBJECT(saved_client)
+	                ? saved_client : NULL);
+	self->reason = reason;
 
 	return self;
 }
@@ -53,10 +57,17 @@ gowl_focus_token_new(gpointer        saved_client,
 GowlFocusToken *
 gowl_focus_token_copy(const GowlFocusToken *self)
 {
+	GowlFocusToken *copy;
+	gpointer client;
+
 	if (self == NULL)
 		return NULL;
 
-	return gowl_focus_token_new(self->saved_client, self->reason);
+	client = g_weak_ref_get((GWeakRef *)&self->saved_client);
+	copy = gowl_focus_token_new(client, self->reason);
+	if (client != NULL)
+		g_object_unref(client);
+	return copy;
 }
 
 void
@@ -64,15 +75,36 @@ gowl_focus_token_free(GowlFocusToken *self)
 {
 	if (self == NULL)
 		return;
+	g_weak_ref_clear(&self->saved_client);
 	g_slice_free(GowlFocusToken, self);
+}
+
+gpointer
+gowl_focus_token_dup_saved_client(const GowlFocusToken *self)
+{
+	gpointer client;
+
+	if (self == NULL)
+		return NULL;
+	client = g_weak_ref_get((GWeakRef *)&self->saved_client);
+	if (client != NULL && GOWL_IS_CLIENT(client)
+	    && gowl_client_is_destroyed(client)) {
+		g_object_unref(client);
+		return NULL;
+	}
+	return client;
 }
 
 gpointer
 gowl_focus_token_get_saved_client(const GowlFocusToken *self)
 {
-	if (self == NULL)
-		return NULL;
-	return self->saved_client;
+	gpointer client = gowl_focus_token_dup_saved_client(self);
+
+	/* A peek: alive now (some holder keeps it), so the pointer stays
+	 * good for the caller's own use; never a freed one. */
+	if (client != NULL)
+		g_object_unref(client);
+	return client;
 }
 
 GowlFocusReason

@@ -123,6 +123,21 @@ gowl_embed_renderer_detach(GowlEmbedRenderer *self);
 gboolean
 gowl_embed_renderer_supports_dmabuf(GowlEmbedRenderer *self);
 
+/**
+ * gowl_embed_renderer_dup_client:
+ * @self: a #GowlEmbedRenderer
+ *
+ * The attached client, if it is still alive and has not been
+ * destroyed.  The renderer holds it weakly: a client that is finalized
+ * reads as %NULL here, and one whose window is destroyed (its
+ * ::destroy) detaches the renderer.  Implementations read their client
+ * through this, never through a pointer of their own.
+ *
+ * Returns: (transfer full) (nullable): the #GowlClient, or %NULL
+ */
+gpointer
+gowl_embed_renderer_dup_client(GowlEmbedRenderer *self);
+
 G_END_DECLS
 
 #endif /* GOWL_EMBED_RENDERER_H */

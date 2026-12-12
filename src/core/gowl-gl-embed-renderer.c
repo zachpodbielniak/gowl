@@ -30,7 +30,8 @@
 typedef struct {
 	gpointer       egl_display;      /* EGLDisplay */
 	gpointer       current_image;    /* EGLImageKHR; destroyed per commit */
-	gpointer       client;           /* GowlClient *, unowned */
+	/* The client is the base class's, held weakly
+	 * (gowl_embed_renderer_dup_client()). */
 	guint          texture;          /* GLuint; 0 until first import */
 	gboolean       supports_dmabuf;
 	gint           tex_w, tex_h;
@@ -169,10 +170,9 @@ import_dmabuf(GowlGlEmbedRendererPrivate *priv,
 static void
 gl_attach(GowlEmbedRenderer *base, gpointer client)
 {
-	GowlGlEmbedRenderer        *self = GOWL_GL_EMBED_RENDERER(base);
-	GowlGlEmbedRendererPrivate *priv = GET_PRIV(self);
-
-	priv->client = client;
+	/* Nothing of its own to keep: the base class holds the client. */
+	(void)base;
+	(void)client;
 }
 
 static void
@@ -180,7 +180,7 @@ gl_commit(GowlEmbedRenderer *base)
 {
 	GowlGlEmbedRenderer          *self = GOWL_GL_EMBED_RENDERER(base);
 	GowlGlEmbedRendererPrivate   *priv = GET_PRIV(self);
-	GowlClient                   *c;
+	g_autoptr(GowlClient)         c = NULL;
 	struct wlr_surface           *surface;
 	struct wlr_buffer            *buf;
 	struct wlr_dmabuf_attributes  attrs;
@@ -188,7 +188,8 @@ gl_commit(GowlEmbedRenderer *base)
 	if (!priv->supports_dmabuf)
 		return;
 
-	c = (GowlClient *)priv->client;
+	/* Held for the length of this call; gone or destroyed, nothing. */
+	c = gowl_embed_renderer_dup_client(base);
 	if (c == NULL || c->xdg_toplevel == NULL)
 		return;
 
@@ -224,8 +225,6 @@ gl_detach(GowlEmbedRenderer *base)
 		priv->egl_destroy_image(dpy, (EGLImageKHR)priv->current_image);
 		priv->current_image = NULL;
 	}
-
-	priv->client = NULL;
 }
 
 static gboolean
@@ -284,7 +283,6 @@ gowl_gl_embed_renderer_init(GowlGlEmbedRenderer *self)
 
 	priv->egl_display      = NULL;
 	priv->current_image    = NULL;
-	priv->client           = NULL;
 	priv->texture          = 0;
 	priv->supports_dmabuf  = FALSE;
 	priv->tex_w = priv->tex_h = 0;

@@ -1036,6 +1036,7 @@ struct _GowlClient {
 	GObject parent_instance;
 
 	guint   id;             /* unique monotonic client ID */
+	gboolean destroyed;     /* the window is gone; see gowl_client_is_destroyed() */
 	struct wlr_xdg_toplevel *xdg_toplevel;
 #ifdef GOWL_HAVE_XWAYLAND
 	struct wlr_xwayland_surface *xwayland_surface; /* non-NULL => X11 client */

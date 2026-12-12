@@ -18,8 +18,16 @@
 
 #include "gowl-embed-renderer.h"
 
+/*
+ * The attached client, weakly.  It used to be each subclass's raw,
+ * unowned pointer: a client destroyed or finalized while attached --
+ * an embedded application that exits on its own -- left the renderer
+ * reading freed memory on its next commit.  Now a finalized client
+ * reads as NULL, and the window's ::destroy detaches the renderer.
+ */
 typedef struct {
-	int _unused;
+	GWeakRef client;
+	gulong   destroy_handler;
 } GowlEmbedRendererPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE(GowlEmbedRenderer, gowl_embed_renderer,
@@ -32,9 +40,57 @@ default_supports_dmabuf(GowlEmbedRenderer *self)
 	return FALSE;
 }
 
+#define EMBED_PRIV(self) \
+	((GowlEmbedRendererPrivate *) \
+	 gowl_embed_renderer_get_instance_private(self))
+
+/* Lets go of the attached client: the weak reference and the handler
+ * on its ::destroy. */
+static void
+forget_client(GowlEmbedRenderer *self)
+{
+	GowlEmbedRendererPrivate *priv = EMBED_PRIV(self);
+	GObject *client = g_weak_ref_get(&priv->client);
+
+	if (client != NULL) {
+		if (priv->destroy_handler != 0)
+			g_signal_handler_disconnect(client,
+			                            priv->destroy_handler);
+		g_object_unref(client);
+	}
+	priv->destroy_handler = 0;
+	g_weak_ref_set(&priv->client, NULL);
+}
+
+/* The attached window was destroyed: nothing of it may be read again. */
+static void
+on_client_destroyed(GObject *client, gpointer data)
+{
+	(void)client;
+	gowl_embed_renderer_detach(GOWL_EMBED_RENDERER(data));
+}
+
+static void
+gowl_embed_renderer_dispose(GObject *object)
+{
+	forget_client(GOWL_EMBED_RENDERER(object));
+	G_OBJECT_CLASS(gowl_embed_renderer_parent_class)->dispose(object);
+}
+
+static void
+gowl_embed_renderer_finalize(GObject *object)
+{
+	g_weak_ref_clear(&EMBED_PRIV(GOWL_EMBED_RENDERER(object))->client);
+	G_OBJECT_CLASS(gowl_embed_renderer_parent_class)->finalize(object);
+}
+
 static void
 gowl_embed_renderer_class_init(GowlEmbedRendererClass *klass)
 {
+	GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+	object_class->dispose  = gowl_embed_renderer_dispose;
+	object_class->finalize = gowl_embed_renderer_finalize;
 	klass->attach          = NULL;
 	klass->commit          = NULL;
 	klass->resize          = NULL;
@@ -45,7 +101,15 @@ gowl_embed_renderer_class_init(GowlEmbedRendererClass *klass)
 static void
 gowl_embed_renderer_init(GowlEmbedRenderer *self)
 {
-	(void)self;
+	g_weak_ref_init(&EMBED_PRIV(self)->client, NULL);
+}
+
+gpointer
+gowl_embed_renderer_dup_client(GowlEmbedRenderer *self)
+{
+	g_return_val_if_fail(GOWL_IS_EMBED_RENDERER(self), NULL);
+
+	return g_weak_ref_get(&EMBED_PRIV(self)->client);
 }
 
 void
@@ -55,6 +119,16 @@ gowl_embed_renderer_attach(GowlEmbedRenderer *self, gpointer client)
 
 	g_return_if_fail(GOWL_IS_EMBED_RENDERER(self));
 
+	forget_client(self);
+	if (client != NULL && G_IS_OBJECT(client)) {
+		GowlEmbedRendererPrivate *priv = EMBED_PRIV(self);
+
+		g_weak_ref_set(&priv->client, client);
+		if (g_signal_lookup("destroy", G_OBJECT_TYPE(client)) != 0)
+			priv->destroy_handler = g_signal_connect_object(
+				client, "destroy",
+				G_CALLBACK(on_client_destroyed), self, 0);
+	}
 	klass = GOWL_EMBED_RENDERER_GET_CLASS(self);
 	if (klass->attach != NULL)
 		klass->attach(self, client);
@@ -96,6 +170,7 @@ gowl_embed_renderer_detach(GowlEmbedRenderer *self)
 	klass = GOWL_EMBED_RENDERER_GET_CLASS(self);
 	if (klass->detach != NULL)
 		klass->detach(self);
+	forget_client(self);
 }
 
 gboolean

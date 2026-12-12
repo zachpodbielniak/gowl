@@ -100,6 +100,21 @@ void           gowl_client_set_rule_flags     (GowlClient  *self,
                                                guint        flags);
 
 /**
+ * gowl_client_is_destroyed:
+ * @self: a #GowlClient
+ *
+ * Whether the window behind this object has been destroyed: its
+ * toplevel (or X11 window) is gone, and only references held elsewhere
+ * -- a module, an embedder's wrapper -- keep the object alive.  Such an
+ * object answers every query as an unmapped window; a holder should
+ * refuse it rather than act on it.  Set by the compositor's destroy
+ * handler, after #GowlClient::destroy has been emitted.
+ *
+ * Returns: %TRUE once the window is destroyed
+ */
+gboolean       gowl_client_is_destroyed       (GowlClient  *self);
+
+/**
  * gowl_client_get_xwayland:
  * @self: a #GowlClient
  *

@@ -42,11 +42,10 @@ GType gowl_focus_token_get_type(void) G_GNUC_CONST;
 
 /**
  * gowl_focus_token_new:
- * @saved_client: (nullable): the client that held focus before the
- *   redirect (or %NULL if none).  The token holds this as a raw
- *   pointer; callers must guarantee the client outlives the token
- *   (standard GowlSeat lifetime rule: tokens live only between
- *   push/pop within a single dispatch tick in typical cmacs use).
+ * @saved_client: (nullable): the #GowlClient that held focus before the
+ *   redirect (or %NULL if none).  Held weakly: if it is finalized, or
+ *   its window destroyed, while the token lives, the token reads
+ *   %NULL.
  * @reason: why the redirect was initiated
  *
  * Allocates a new token.  Most callers should go through
@@ -76,8 +75,8 @@ gowl_focus_token_copy(const GowlFocusToken *self);
  * gowl_focus_token_free:
  * @self: (nullable): a token to free
  *
- * Releases the token.  Safe with %NULL.  Does not touch the saved
- * client pointer.
+ * Releases the token.  Safe with %NULL.  Holds no reference on the
+ * saved client, so releases none.
  */
 void
 gowl_focus_token_free(GowlFocusToken *self);
@@ -86,11 +85,25 @@ gowl_focus_token_free(GowlFocusToken *self);
  * gowl_focus_token_get_saved_client:
  * @self: a #GowlFocusToken
  *
- * Returns: (transfer none) (nullable): the client pointer the token
- *          recorded, or %NULL
+ * Returns: (transfer none) (nullable): the client the token recorded,
+ *          or %NULL if it is gone or its window was destroyed
  */
 gpointer
 gowl_focus_token_get_saved_client(const GowlFocusToken *self);
+
+/**
+ * gowl_focus_token_dup_saved_client:
+ * @self: a #GowlFocusToken
+ *
+ * Like gowl_focus_token_get_saved_client(), with a reference the caller
+ * owns, for a holder that keeps the client past its next call into the
+ * compositor.
+ *
+ * Returns: (transfer full) (nullable): the client the token recorded,
+ *          or %NULL if it is gone or its window was destroyed
+ */
+gpointer
+gowl_focus_token_dup_saved_client(const GowlFocusToken *self);
 
 /**
  * gowl_focus_token_get_reason:

@@ -59,6 +59,14 @@ static guint client_signals[N_SIGNALS] = { 0, };
 /* Forward declaration from gowl-mirror.c. */
 extern void _gowl_mirror_detach_from_client(GowlMirror *self);
 
+gboolean
+gowl_client_is_destroyed(GowlClient *self)
+{
+	g_return_val_if_fail(GOWL_IS_CLIENT(self), TRUE);
+
+	return self->destroyed;
+}
+
 /*
  * gowl_client_detach_mirrors:
  * @self: a client whose surface is about to be freed

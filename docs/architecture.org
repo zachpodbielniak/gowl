@@ -3031,6 +3031,26 @@ closes each:
   rectangle.  It now works in 64 bits and clamps sizes and positions to
   =GOWL_GEOM_MAX_EXTENT= (2^20) for every caller, not only the IPC.
 
+- *Holders outside the compositor.*  An embedder (cmacs) keeps
+  #GowlClient references, focus tokens and embed renderers past the
+  window's end.  =gowl_client_is_destroyed()= says the window behind a
+  live object is gone (set in =on_client_destroy()=, after
+  =::destroy=), so a wrapper can refuse it.  A =GowlFocusToken= holds
+  its saved client weakly and hands out NULL once the client is
+  finalized or destroyed (=gowl_focus_token_get_saved_client()=,
+  =_dup_saved_client()=); it held a raw pointer, and a token kept across
+  an embedded application's exit focused freed memory on the pop.  An
+  embed renderer (=GowlEmbedRenderer=: the cairo and the GL one) holds
+  its client in the base class, weakly, detaches itself on the window's
+  =::destroy=, and its implementations read the client through
+  =gowl_embed_renderer_dup_client()= instead of a raw pointer of their
+  own.  And =gowl_seat_get_clipboard_owner_pid()= /
+  =_get_primary_owner_pid()= say which process owns the selection (the
+  client whose =wl_data_source= / =zwp_primary_selection_source_v1= it
+  is; -1 for none, gowl's own, or a data-control source), found by
+  matching the source against each client's resources' user data -- so
+  "is the clipboard our own?" needs no toolkit.
+
 =tests/test-lifecycle.c= holds each of these with a real client on the
 test's own thread; the use-after-frees were found under ASan, which the
 suite does not build with, so the cases assert the cleared pointer or

@@ -221,6 +221,85 @@ gowl_seat_get_focused_client(GowlSeat *self)
 	return self->focused_client;
 }
 
+/*
+ * The owner of a selection source.  wlroots keeps no link from a
+ * wlr_data_source to the client that offered it, but a client's source
+ * is the user data of the resource the client created for it: for
+ * wl_data_source and zwp_primary_selection_source_v1 the wlroots
+ * structure begins with the wlr source, so the user data IS the source
+ * pointer.  Walk every client's resources of that interface for it.
+ * On demand only: a few hundred resources at most, no state kept.
+ */
+typedef struct {
+	const gchar *iface;
+	gconstpointer source;
+	gboolean found;
+} OwnerSearch;
+
+static enum wl_iterator_result
+owner_resource(struct wl_resource *resource, void *data)
+{
+	OwnerSearch *os = data;
+
+	if (g_strcmp0(wl_resource_get_class(resource), os->iface) == 0
+	    && wl_resource_get_user_data(resource) == os->source) {
+		os->found = TRUE;
+		return WL_ITERATOR_STOP;
+	}
+	return WL_ITERATOR_CONTINUE;
+}
+
+static pid_t
+selection_owner_pid(
+	struct wlr_seat *seat,
+	gconstpointer    source,
+	const gchar     *iface
+){
+	struct wl_list *clients;
+	struct wl_client *client;
+
+	if (seat == NULL || source == NULL || seat->display == NULL)
+		return -1;
+	clients = wl_display_get_client_list(seat->display);
+	wl_client_for_each(client, clients) {
+		OwnerSearch os = { iface, source, FALSE };
+		pid_t pid = -1;
+
+		wl_client_for_each_resource(client, owner_resource, &os);
+		if (!os.found)
+			continue;
+		wl_client_get_credentials(client, &pid, NULL, NULL);
+		return pid > 0 ? pid : -1;
+	}
+	return -1;
+}
+
+pid_t
+gowl_seat_get_clipboard_owner_pid(GowlSeat *self)
+{
+	struct wlr_seat *seat;
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), -1);
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL)
+		return -1;
+	return selection_owner_pid(seat, seat->selection_source,
+	                           "wl_data_source");
+}
+
+pid_t
+gowl_seat_get_primary_owner_pid(GowlSeat *self)
+{
+	struct wlr_seat *seat;
+
+	g_return_val_if_fail(GOWL_IS_SEAT(self), -1);
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL)
+		return -1;
+	return selection_owner_pid(seat, seat->primary_selection_source,
+	                           "zwp_primary_selection_source_v1");
+}
+
 /**
  * gowl_seat_set_focused_client:
  * @self: a #GowlSeat

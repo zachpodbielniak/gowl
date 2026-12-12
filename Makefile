@@ -929,9 +929,36 @@ $(OBJDIR)/tests/test-interactive-resize.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) 
 # The pointer's grabs (implicit, move/resize, a window's own move
 # request, a drop) with real xdg clients that hold a wl_pointer.
 # It drives a pen too, and one of its windows binds tablet-v2.
-$(OUTDIR)/test-pointer-grab: $(OBJDIR)/tests/xdg-shell-protocol.o $(OBJDIR)/tests/tablet-unstable-v2-protocol.o
-$(OBJDIR)/tests/test-pointer-grab.o: xdg-shell-client-protocol.h tablet-unstable-v2-client-protocol.h
-$(OUTDIR)/test-pointer-grab: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(OBJDIR)/tests/tablet-unstable-v2-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
+# It also owns the clipboard three ways (wl_data_device, primary
+# selection, wlr data-control) for the selection-owner queries.
+POINTER_GRAB_PROTO := $(OBJDIR)/tests/xdg-shell-protocol.o \
+                      $(OBJDIR)/tests/tablet-unstable-v2-protocol.o \
+                      $(OBJDIR)/tests/primary-selection-unstable-v1-protocol.o \
+                      $(OBJDIR)/tests/wlr-data-control-unstable-v1-protocol.o
+$(OUTDIR)/test-pointer-grab: $(POINTER_GRAB_PROTO)
+$(OBJDIR)/tests/test-pointer-grab.o: xdg-shell-client-protocol.h tablet-unstable-v2-client-protocol.h \
+                                     primary-selection-unstable-v1-client-protocol.h \
+                                     wlr-data-control-unstable-v1-client-protocol.h
+$(OUTDIR)/test-pointer-grab: TEST_LDFLAGS += $(POINTER_GRAB_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client)
+primary-selection-unstable-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml $@
+primary-selection-unstable-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		$(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml $@
+$(OBJDIR)/tests/primary-selection-unstable-v1-protocol.o: primary-selection-unstable-v1-protocol.c primary-selection-unstable-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+# wlr-data-control is vendored in protocols/, as wlr-layer-shell is.
+wlr-data-control-unstable-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header \
+		protocols/wlr-data-control-unstable-v1.xml $@
+wlr-data-control-unstable-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code \
+		protocols/wlr-data-control-unstable-v1.xml $@
+$(OBJDIR)/tests/wlr-data-control-unstable-v1-protocol.o: wlr-data-control-unstable-v1-protocol.c wlr-data-control-unstable-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
 tablet-unstable-v2-client-protocol.h:
 	$(WAYLAND_SCANNER) client-header \
 		$(WAYLAND_PROTOCOLS_DIR)/unstable/tablet/tablet-unstable-v2.xml $@

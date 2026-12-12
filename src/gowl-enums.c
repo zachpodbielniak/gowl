@@ -541,6 +541,40 @@ gowl_focus_reason_get_type(void)
 }
 
 /**
+ * gowl_selection_owner_kind_get_type:
+ *
+ * Retrieves the #GType for #GowlSelectionOwnerKind.
+ *
+ * Returns: the #GType for #GowlSelectionOwnerKind
+ */
+GType
+gowl_selection_owner_kind_get_type(void)
+{
+	static volatile gsize g_type_id = 0;
+
+	if (g_once_init_enter(&g_type_id)) {
+		static const GEnumValue values[] = {
+			{ GOWL_SELECTION_OWNER_NONE,
+			  "GOWL_SELECTION_OWNER_NONE", "none" },
+			{ GOWL_SELECTION_OWNER_CLIENT,
+			  "GOWL_SELECTION_OWNER_CLIENT", "client" },
+			{ GOWL_SELECTION_OWNER_COMPOSITOR,
+			  "GOWL_SELECTION_OWNER_COMPOSITOR", "compositor" },
+			{ GOWL_SELECTION_OWNER_DATA_CONTROL,
+			  "GOWL_SELECTION_OWNER_DATA_CONTROL", "data-control" },
+			{ GOWL_SELECTION_OWNER_OTHER,
+			  "GOWL_SELECTION_OWNER_OTHER", "other" },
+			{ 0, NULL, NULL }
+		};
+		GType type_id = g_enum_register_static(
+			"GowlSelectionOwnerKind", values);
+		g_once_init_leave(&g_type_id, type_id);
+	}
+
+	return (GType)g_type_id;
+}
+
+/**
  * gowl_input_remap_device_type_get_type:
  *
  * Retrieves the #GType for #GowlInputRemapDeviceType.

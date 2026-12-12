@@ -68,6 +68,34 @@ gpointer  gowl_seat_get_focused_client (GowlSeat *self);
 pid_t     gowl_seat_get_clipboard_owner_pid (GowlSeat *self);
 
 /**
+ * gowl_seat_get_clipboard_owner:
+ * @self: a #GowlSeat
+ * @out_pid: (out) (optional): the owner's pid, or -1 when it is not a
+ *   client whose pid is known (anything but
+ *   %GOWL_SELECTION_OWNER_CLIENT)
+ *
+ * Who owns the clipboard: nobody, a client (and which), gowl itself, a
+ * data-control client (a clipboard manager), or something else.  See
+ * #GowlSelectionOwnerKind for how each is told.
+ *
+ * Returns: the #GowlSelectionOwnerKind
+ */
+GowlSelectionOwnerKind gowl_seat_get_clipboard_owner (GowlSeat *self,
+                                                      pid_t    *out_pid);
+
+/**
+ * gowl_seat_get_primary_owner:
+ * @self: a #GowlSeat
+ * @out_pid: (out) (optional): the owner's pid, or -1
+ *
+ * gowl_seat_get_clipboard_owner() for the primary selection.
+ *
+ * Returns: the #GowlSelectionOwnerKind
+ */
+GowlSelectionOwnerKind gowl_seat_get_primary_owner   (GowlSeat *self,
+                                                      pid_t    *out_pid);
+
+/**
  * gowl_seat_get_primary_owner_pid:
  * @self: a #GowlSeat
  *

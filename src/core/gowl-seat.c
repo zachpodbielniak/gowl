@@ -221,85 +221,6 @@ gowl_seat_get_focused_client(GowlSeat *self)
 	return self->focused_client;
 }
 
-/*
- * The owner of a selection source.  wlroots keeps no link from a
- * wlr_data_source to the client that offered it, but a client's source
- * is the user data of the resource the client created for it: for
- * wl_data_source and zwp_primary_selection_source_v1 the wlroots
- * structure begins with the wlr source, so the user data IS the source
- * pointer.  Walk every client's resources of that interface for it.
- * On demand only: a few hundred resources at most, no state kept.
- */
-typedef struct {
-	const gchar *iface;
-	gconstpointer source;
-	gboolean found;
-} OwnerSearch;
-
-static enum wl_iterator_result
-owner_resource(struct wl_resource *resource, void *data)
-{
-	OwnerSearch *os = data;
-
-	if (g_strcmp0(wl_resource_get_class(resource), os->iface) == 0
-	    && wl_resource_get_user_data(resource) == os->source) {
-		os->found = TRUE;
-		return WL_ITERATOR_STOP;
-	}
-	return WL_ITERATOR_CONTINUE;
-}
-
-static pid_t
-selection_owner_pid(
-	struct wlr_seat *seat,
-	gconstpointer    source,
-	const gchar     *iface
-){
-	struct wl_list *clients;
-	struct wl_client *client;
-
-	if (seat == NULL || source == NULL || seat->display == NULL)
-		return -1;
-	clients = wl_display_get_client_list(seat->display);
-	wl_client_for_each(client, clients) {
-		OwnerSearch os = { iface, source, FALSE };
-		pid_t pid = -1;
-
-		wl_client_for_each_resource(client, owner_resource, &os);
-		if (!os.found)
-			continue;
-		wl_client_get_credentials(client, &pid, NULL, NULL);
-		return pid > 0 ? pid : -1;
-	}
-	return -1;
-}
-
-pid_t
-gowl_seat_get_clipboard_owner_pid(GowlSeat *self)
-{
-	struct wlr_seat *seat;
-
-	g_return_val_if_fail(GOWL_IS_SEAT(self), -1);
-	seat = (struct wlr_seat *)self->wlr_seat;
-	if (seat == NULL)
-		return -1;
-	return selection_owner_pid(seat, seat->selection_source,
-	                           "wl_data_source");
-}
-
-pid_t
-gowl_seat_get_primary_owner_pid(GowlSeat *self)
-{
-	struct wlr_seat *seat;
-
-	g_return_val_if_fail(GOWL_IS_SEAT(self), -1);
-	seat = (struct wlr_seat *)self->wlr_seat;
-	if (seat == NULL)
-		return -1;
-	return selection_owner_pid(seat, seat->primary_selection_source,
-	                           "zwp_primary_selection_source_v1");
-}
-
 /**
  * gowl_seat_set_focused_client:
  * @self: a #GowlSeat
@@ -1762,3 +1683,192 @@ gowl_seat_pop_focus_redirect(GowlSeat        *self,
 
 	gowl_focus_token_free(token);
 }
+
+/* --- Selection owners --- */
+
+/*
+ * The owner of a selection source.  wlroots keeps no link from a
+ * wlr_data_source to the client that offered it, but a client's source
+ * is the user data of the resource the client created for it: for
+ * wl_data_source and zwp_primary_selection_source_v1 the wlroots
+ * structure begins with the wlr source, so the user data IS the source
+ * pointer.  Walk every client's resources of that interface for it.
+ * On demand only: a few hundred resources at most, no state kept.
+ */
+typedef struct {
+	const gchar *iface;
+	gconstpointer source;
+	gboolean found;
+} OwnerSearch;
+
+static enum wl_iterator_result
+owner_resource(struct wl_resource *resource, void *data)
+{
+	OwnerSearch *os = data;
+
+	if (g_strcmp0(wl_resource_get_class(resource), os->iface) == 0
+	    && wl_resource_get_user_data(resource) == os->source) {
+		os->found = TRUE;
+		return WL_ITERATOR_STOP;
+	}
+	return WL_ITERATOR_CONTINUE;
+}
+
+/* The client whose @iface resource has @source as its user data. */
+static struct wl_client *
+selection_owner_client(
+	struct wlr_seat *seat,
+	gconstpointer    source,
+	const gchar     *iface
+){
+	struct wl_list *clients;
+	struct wl_client *client;
+
+	if (seat == NULL || source == NULL || seat->display == NULL)
+		return NULL;
+	clients = wl_display_get_client_list(seat->display);
+	wl_client_for_each(client, clients) {
+		OwnerSearch os = { iface, source, FALSE };
+
+		wl_client_for_each_resource(client, owner_resource, &os);
+		if (os.found)
+			return client;
+	}
+	return NULL;
+}
+
+/* Any client holding a resource of one of @ifaces at all. */
+typedef struct {
+	const gchar * const *ifaces;
+	gboolean found;
+} AnySearch;
+
+static enum wl_iterator_result
+any_resource(struct wl_resource *resource, void *data)
+{
+	AnySearch *as = data;
+
+	if (g_strv_contains(as->ifaces, wl_resource_get_class(resource))) {
+		as->found = TRUE;
+		return WL_ITERATOR_STOP;
+	}
+	return WL_ITERATOR_CONTINUE;
+}
+
+static gboolean
+any_client_holds(struct wlr_seat *seat, const gchar * const *ifaces)
+{
+	struct wl_list *clients;
+	struct wl_client *client;
+
+	if (seat == NULL || seat->display == NULL)
+		return FALSE;
+	clients = wl_display_get_client_list(seat->display);
+	wl_client_for_each(client, clients) {
+		AnySearch as = { ifaces, FALSE };
+
+		wl_client_for_each_resource(client, any_resource, &as);
+		if (as.found)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static const gchar *const data_control_source_ifaces[] = {
+	"zwlr_data_control_source_v1", "ext_data_control_source_v1", NULL
+};
+
+/*
+ * selection_owner:
+ *
+ * The kind of owner of @source (and the pid of a client's own):
+ * nobody, a client (its resource of @iface carries the source), gowl
+ * (@own_impl tells its sources), a data-control client (some client
+ * holds a data-control source, and the source is neither of the
+ * former), or something else.  wlroots ties a data-control source to
+ * its client only in private structures, so that kind has no pid.
+ */
+static GowlSelectionOwnerKind
+selection_owner(
+	struct wlr_seat     *seat,
+	gconstpointer        source,
+	gboolean             own_impl,
+	const gchar         *iface,
+	pid_t               *out_pid
+){
+	struct wl_client *client;
+	pid_t pid = -1;
+
+	if (out_pid != NULL)
+		*out_pid = -1;
+	if (source == NULL)
+		return GOWL_SELECTION_OWNER_NONE;
+	if (own_impl)
+		return GOWL_SELECTION_OWNER_COMPOSITOR;
+	client = selection_owner_client(seat, source, iface);
+	if (client != NULL) {
+		wl_client_get_credentials(client, &pid, NULL, NULL);
+		if (out_pid != NULL)
+			*out_pid = pid > 0 ? pid : -1;
+		return GOWL_SELECTION_OWNER_CLIENT;
+	}
+	if (any_client_holds(seat, data_control_source_ifaces))
+		return GOWL_SELECTION_OWNER_DATA_CONTROL;
+	return GOWL_SELECTION_OWNER_OTHER;
+}
+
+GowlSelectionOwnerKind
+gowl_seat_get_clipboard_owner(GowlSeat *self, pid_t *out_pid)
+{
+	struct wlr_seat *seat;
+	struct wlr_data_source *src;
+
+	if (out_pid != NULL)
+		*out_pid = -1;
+	g_return_val_if_fail(GOWL_IS_SEAT(self), GOWL_SELECTION_OWNER_NONE);
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL)
+		return GOWL_SELECTION_OWNER_NONE;
+	src = seat->selection_source;
+	return selection_owner(seat, src,
+		src != NULL && (src->impl == &gowl_text_source_impl
+		                || src->impl == &gowl_bytes_source_impl),
+		"wl_data_source", out_pid);
+}
+
+GowlSelectionOwnerKind
+gowl_seat_get_primary_owner(GowlSeat *self, pid_t *out_pid)
+{
+	struct wlr_seat *seat;
+	struct wlr_primary_selection_source *src;
+
+	if (out_pid != NULL)
+		*out_pid = -1;
+	g_return_val_if_fail(GOWL_IS_SEAT(self), GOWL_SELECTION_OWNER_NONE);
+	seat = (struct wlr_seat *)self->wlr_seat;
+	if (seat == NULL)
+		return GOWL_SELECTION_OWNER_NONE;
+	src = seat->primary_selection_source;
+	return selection_owner(seat, src,
+		src != NULL && src->impl == &gowl_primary_text_source_impl,
+		"zwp_primary_selection_source_v1", out_pid);
+}
+
+pid_t
+gowl_seat_get_clipboard_owner_pid(GowlSeat *self)
+{
+	pid_t pid;
+
+	return gowl_seat_get_clipboard_owner(self, &pid)
+	       == GOWL_SELECTION_OWNER_CLIENT ? pid : -1;
+}
+
+pid_t
+gowl_seat_get_primary_owner_pid(GowlSeat *self)
+{
+	pid_t pid;
+
+	return gowl_seat_get_primary_owner(self, &pid)
+	       == GOWL_SELECTION_OWNER_CLIENT ? pid : -1;
+}
+

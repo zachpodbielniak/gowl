@@ -3044,12 +3044,19 @@ closes each:
   its client in the base class, weakly, detaches itself on the window's
   =::destroy=, and its implementations read the client through
   =gowl_embed_renderer_dup_client()= instead of a raw pointer of their
-  own.  And =gowl_seat_get_clipboard_owner_pid()= /
-  =_get_primary_owner_pid()= say which process owns the selection (the
-  client whose =wl_data_source= / =zwp_primary_selection_source_v1= it
-  is; -1 for none, gowl's own, or a data-control source), found by
-  matching the source against each client's resources' user data -- so
-  "is the clipboard our own?" needs no toolkit.
+  own.  And =gowl_seat_get_clipboard_owner()= /
+  =_get_primary_owner()= say who owns the selection, as a
+  =GowlSelectionOwnerKind=: nobody, a CLIENT (its own =wl_data_source=
+  / =zwp_primary_selection_source_v1=, found by matching the source
+  against each client's resources' user data, with its pid), the
+  COMPOSITOR (gowl's own text and bytes sources, by their impl), a
+  DATA_CONTROL client (a clipboard manager: the source is neither, and
+  a client holds a data-control source; wlroots ties such a source to
+  its client only in private structures, so no pid), or OTHER (the X11
+  selection bridge, a module's source).  =_owner_pid()= is the pid of a
+  CLIENT owner, -1 otherwise -- so "is the clipboard our own?" needs no
+  toolkit.  =tests/test-pointer-grab.c= (=selection-owners=) owns the
+  clipboard and the primary selection each way.
 
 =tests/test-lifecycle.c= holds each of these with a real client on the
 test's own thread; the use-after-frees were found under ASan, which the

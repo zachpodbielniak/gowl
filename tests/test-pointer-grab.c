@@ -46,6 +46,8 @@
 
 #include "xdg-shell-client-protocol.h"
 #include "tablet-unstable-v2-client-protocol.h"
+#include "primary-selection-unstable-v1-client-protocol.h"
+#include "wlr-data-control-unstable-v1-client-protocol.h"
 
 #include "gowl.h"
 #include "core/gowl-core-private.h"
@@ -175,6 +177,8 @@ typedef struct {
 	struct wl_data_source *source;
 	struct xdg_wm_base   *wm_base;
 	struct zwp_tablet_manager_v2 *tablet_mgr;
+	struct zwp_primary_selection_device_manager_v1 *psm;
+	struct zwlr_data_control_manager_v1 *dcm;
 	struct zwp_tablet_seat_v2    *tablet_seat;
 	gboolean              speaks_tablet;   /* bind tablet-v2 */
 	struct wl_surface    *surface;
@@ -194,6 +198,8 @@ typedef struct {
 	guint32  tool_down_serial;  /* serial of the newest pen tool down */
 	guint32  enter_serial;   /* serial of the newest pointer enter */
 	gboolean want_selection; /* set the clipboard with enter_serial */
+	gboolean want_primary;   /* set the primary selection, enter_serial */
+	gboolean want_dc;        /* set the clipboard through data-control */
 	gint     tool_downs;
 	gint     popup_enters;   /* pointer events on the popup */
 	gint     popup_motions;
@@ -395,6 +401,15 @@ on_global(void *data, struct wl_registry *reg, uint32_t name,
 	else if (g_strcmp0(iface, xdg_wm_base_interface.name) == 0)
 		c->wm_base = wl_registry_bind(reg, name,
 		                              &xdg_wm_base_interface, 1);
+	else if (g_strcmp0(iface,
+	                   zwp_primary_selection_device_manager_v1_interface.name)
+	         == 0)
+		c->psm = wl_registry_bind(reg, name,
+			&zwp_primary_selection_device_manager_v1_interface, 1);
+	else if (g_strcmp0(iface, zwlr_data_control_manager_v1_interface.name)
+	         == 0)
+		c->dcm = wl_registry_bind(reg, name,
+			&zwlr_data_control_manager_v1_interface, 1);
 	else if (c->speaks_tablet
 	         && g_strcmp0(iface, zwp_tablet_manager_v2_interface.name) == 0)
 		c->tablet_mgr = wl_registry_bind(reg, name,
@@ -614,7 +629,7 @@ client_thread(gpointer data)
 	wl_surface_commit(c->surface);
 
 	while (!g_atomic_int_get(&c->stop)) {
-		gboolean move, drag, popup, selection;
+		gboolean move, drag, popup, selection, primary, dc;
 		guint32  move_serial, press_serial, enter_serial;
 
 		g_mutex_lock(&c->lock);
@@ -623,8 +638,12 @@ client_thread(gpointer data)
 		drag = c->want_drag;
 		popup = c->want_popup;
 		selection = c->want_selection;
+		primary = c->want_primary;
+		dc = c->want_dc;
 		enter_serial = c->enter_serial;
 		c->want_selection = FALSE;
+		c->want_primary = FALSE;
+		c->want_dc = FALSE;
 		press_serial = c->press_serial;
 		c->want_move = FALSE;
 		c->want_drag = FALSE;
@@ -642,6 +661,29 @@ client_thread(gpointer data)
 			wl_data_source_offer(src, "text/plain");
 			wl_data_device_set_selection(c->data_device, src,
 			                             enter_serial);
+		}
+		if (primary && c->psm != NULL) {
+			struct zwp_primary_selection_source_v1 *psrc =
+				zwp_primary_selection_device_manager_v1_create_source(
+					c->psm);
+			struct zwp_primary_selection_device_v1 *pdev =
+				zwp_primary_selection_device_manager_v1_get_device(
+					c->psm, c->seat);
+
+			zwp_primary_selection_source_v1_offer(psrc, "text/plain");
+			zwp_primary_selection_device_v1_set_selection(pdev, psrc,
+			                                              enter_serial);
+		}
+		if (dc && c->dcm != NULL) {
+			struct zwlr_data_control_source_v1 *dsrc =
+				zwlr_data_control_manager_v1_create_data_source(
+					c->dcm);
+			struct zwlr_data_control_device_v1 *ddev =
+				zwlr_data_control_manager_v1_get_data_device(
+					c->dcm, c->seat);
+
+			zwlr_data_control_source_v1_offer(dsrc, "text/plain");
+			zwlr_data_control_device_v1_set_selection(ddev, dsrc);
 		}
 
 		if (move)
@@ -1478,38 +1520,89 @@ test_pen_moves_a_tablet_window(void)
 	rig_down(&r);
 }
 
+/* Waits for @kind to own the clipboard (or primary). */
+static GowlSelectionOwnerKind
+await_owner(Rig *r, gboolean primary, GowlSelectionOwnerKind kind,
+            pid_t *pid)
+{
+	GowlSeat *seat = gowl_compositor_get_seat(r->compositor);
+	GowlSelectionOwnerKind got = GOWL_SELECTION_OWNER_NONE;
+	gint i;
+
+	for (i = 0; i < 100; i++) {
+		got = primary ? gowl_seat_get_primary_owner(seat, pid)
+		              : gowl_seat_get_clipboard_owner(seat, pid);
+		if (got == kind)
+			break;
+		pump(r, 10);
+	}
+	return got;
+}
+
 /*
- * Whose is the clipboard: gowl_seat_get_clipboard_owner_pid() names
- * the process of the client whose wl_data_source holds the selection
- * (here, this test process: the client runs in a thread of it), and -1
- * once gowl itself owns it.  cmacs asks this to tell its own selection
- * from another application's without going through GDK.
+ * Whose is the clipboard, and whose the primary selection: nobody, a
+ * client's own source (its pid -- this test process: the client is a
+ * thread of it), gowl itself, or a data-control client (a clipboard
+ * manager, whose pid wlroots does not give away).  cmacs asks this to
+ * tell its own selection from another application's without GDK.  The
+ * *_owner_pid() forms answer the client's pid and -1 for the rest.
  */
 static void
-test_clipboard_owner_pid(void)
+test_selection_owners(void)
 {
 	Rig r;
 	GowlSeat *seat;
-	gint i;
+	pid_t pid;
 
 	RIG_OR_SKIP(&r, FALSE);
 	seat = gowl_compositor_get_seat(r.compositor);
+	g_assert_cmpint(gowl_seat_get_clipboard_owner(seat, &pid), ==,
+	                GOWL_SELECTION_OWNER_NONE);
+	g_assert_cmpint(pid, ==, -1);
+	g_assert_cmpint(gowl_seat_get_primary_owner(seat, &pid), ==,
+	                GOWL_SELECTION_OWNER_NONE);
 	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, -1);
 
 	gowl_compositor_inject_pointer_warp(r.compositor, 200, 200);
 	pump(&r, 30);
+
+	/* A client's own wl_data_source, and its primary selection. */
 	g_mutex_lock(&r.ca.lock);
 	r.ca.want_selection = TRUE;
+	r.ca.want_primary = TRUE;
 	g_mutex_unlock(&r.ca.lock);
-	for (i = 0; i < 100 && gowl_seat_get_clipboard_owner_pid(seat) == -1;
-	     i++)
-		pump(&r, 10);
+	g_assert_cmpint(await_owner(&r, FALSE, GOWL_SELECTION_OWNER_CLIENT,
+	                            &pid), ==, GOWL_SELECTION_OWNER_CLIENT);
+	g_assert_cmpint(pid, ==, getpid());
 	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, getpid());
+	g_assert_cmpint(await_owner(&r, TRUE, GOWL_SELECTION_OWNER_CLIENT,
+	                            &pid), ==, GOWL_SELECTION_OWNER_CLIENT);
+	g_assert_cmpint(pid, ==, getpid());
+	g_assert_cmpint(gowl_seat_get_primary_owner_pid(seat), ==, getpid());
+
+	/* gowl's own. */
+	gowl_seat_set_clipboard(seat, "gowl's own");
+	gowl_seat_set_primary_selection(seat, "gowl's own");
+	pump(&r, 30);
+	g_assert_cmpint(gowl_seat_get_clipboard_owner(seat, &pid), ==,
+	                GOWL_SELECTION_OWNER_COMPOSITOR);
+	g_assert_cmpint(pid, ==, -1);
+	g_assert_cmpint(gowl_seat_get_primary_owner(seat, &pid), ==,
+	                GOWL_SELECTION_OWNER_COMPOSITOR);
+	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, -1);
 	g_assert_cmpint(gowl_seat_get_primary_owner_pid(seat), ==, -1);
 
-	gowl_seat_set_clipboard(seat, "gowl's own");
-	pump(&r, 30);
+	/* A clipboard manager, through data-control. */
+	g_mutex_lock(&r.cb.lock);
+	r.cb.want_dc = TRUE;
+	g_mutex_unlock(&r.cb.lock);
+	g_assert_cmpint(await_owner(&r, FALSE,
+	                            GOWL_SELECTION_OWNER_DATA_CONTROL, &pid),
+	                ==, GOWL_SELECTION_OWNER_DATA_CONTROL);
+	g_assert_cmpint(pid, ==, -1);
 	g_assert_cmpint(gowl_seat_get_clipboard_owner_pid(seat), ==, -1);
+
+	g_assert_true(G_TYPE_IS_ENUM(GOWL_TYPE_SELECTION_OWNER_KIND));
 	rig_down(&r);
 }
 
@@ -1545,8 +1638,8 @@ main(int argc, char *argv[])
 	                test_pen_release_follows_its_press);
 	g_test_add_func("/pointer-grab/pen-moves-a-tablet-window",
 	                test_pen_moves_a_tablet_window);
-	g_test_add_func("/pointer-grab/clipboard-owner-pid",
-	                test_clipboard_owner_pid);
+	g_test_add_func("/pointer-grab/selection-owners",
+	                test_selection_owners);
 	g_test_add_func("/pointer-grab/pen-ink-stays-ink",
 	                test_pen_ink_stays_ink);
 

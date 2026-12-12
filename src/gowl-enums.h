@@ -588,6 +588,38 @@ typedef enum {
 #define GOWL_TYPE_FOCUS_REASON (gowl_focus_reason_get_type())
 GType gowl_focus_reason_get_type(void) G_GNUC_CONST;
 
+/* --- GowlSelectionOwnerKind --- */
+
+/**
+ * GowlSelectionOwnerKind:
+ * @GOWL_SELECTION_OWNER_NONE: there is no selection
+ * @GOWL_SELECTION_OWNER_CLIENT: a Wayland client's own source
+ *   (wl_data_source / zwp_primary_selection_source_v1); its pid is known
+ * @GOWL_SELECTION_OWNER_COMPOSITOR: gowl itself set it
+ *   (gowl_seat_set_clipboard() and the like)
+ * @GOWL_SELECTION_OWNER_DATA_CONTROL: a data-control client -- a
+ *   clipboard manager -- set it through zwlr_data_control_v1 or
+ *   ext_data_control_v1.  wlroots keeps the link from such a source to
+ *   its client in private structures only, so its pid is not known
+ *   (-1).  Decided as: not a client's own source, not gowl's, and some
+ *   client holds a data-control source.
+ * @GOWL_SELECTION_OWNER_OTHER: a source that is none of the above --
+ *   the X11 selection bridge, or a module's own source
+ *
+ * Who owns a seat's clipboard or primary selection
+ * (gowl_seat_get_clipboard_owner()).
+ */
+typedef enum {
+	GOWL_SELECTION_OWNER_NONE,
+	GOWL_SELECTION_OWNER_CLIENT,
+	GOWL_SELECTION_OWNER_COMPOSITOR,
+	GOWL_SELECTION_OWNER_DATA_CONTROL,
+	GOWL_SELECTION_OWNER_OTHER
+} GowlSelectionOwnerKind;
+
+#define GOWL_TYPE_SELECTION_OWNER_KIND (gowl_selection_owner_kind_get_type())
+GType gowl_selection_owner_kind_get_type(void) G_GNUC_CONST;
+
 /* --- GowlInputRemapDeviceType --- */
 
 /**

@@ -196,15 +196,18 @@ done
 #
 # So: no plugin may write a setting that no reader anywhere consults.
 for f in modules/bar/bar-plugins-*.c; do
-	for key in $(grep -ohE 'set_setting\(plugin, "[a-z-]+"' "$f" \
-			| grep -oE '"[a-z-]+"' | sort -u); do
+	# A here-document, not a pipe: fail() must run in this shell.
+	while read -r key; do
+		[ -n "$key" ] || continue
 		# tag-count is published FOR external consumers, not for us.
 		[ "$key" = '"tag-count"' ] && continue
 		if ! grep -qh "get_setting.*$key" modules/bar/*.c \
 				src/barkit/*.c 2>/dev/null; then
 			fail "$f writes $key but nothing reads it; the control it backs does nothing"
 		fi
-	done
+	done <<KEYS
+$(grep -ohE 'set_setting\(plugin, "[a-z-]+"' "$f" | grep -oE '"[a-z-]+"' | sort -u)
+KEYS
 done
 
 # 7. No plugin defers work onto GLib's main context.

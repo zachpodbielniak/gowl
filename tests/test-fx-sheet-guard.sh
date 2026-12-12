@@ -31,8 +31,9 @@ fail=0
 checked=0
 
 # Every file that hides a client layer.
-for f in $(grep -rl "gowl_fx_vis_hide_layer" "$root/src" "$root/modules" \
-	2>/dev/null | grep -v "gowl-fx-capture.c"); do
+# A here-document, not a pipe: fail and checked must survive the loop.
+while read -r f; do
+	[ -n "$f" ] || continue
 	rel=${f#"$root"/}
 
 	# Only care about sweeps that hide the WINDOW layers -- an effect
@@ -51,7 +52,9 @@ for f in $(grep -rl "gowl_fx_vis_hide_layer" "$root/src" "$root/modules" \
 		echo "      Add gowl_fx_vis_hide_sheets(vis)."
 		fail=1
 	fi
-done
+done <<FILES
+$(grep -rl "gowl_fx_vis_hide_layer" "$root/src" "$root/modules" 2>/dev/null | grep -v "gowl-fx-capture.c")
+FILES
 
 # The helper itself must still exist and still walk the live sheets.
 if ! grep -q "gowl_fx_sheet_live" "$root/src/fx/gowl-fx-capture.c"; then

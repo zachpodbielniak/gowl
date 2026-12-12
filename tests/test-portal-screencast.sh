@@ -37,7 +37,21 @@
 
 set -e
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+
+# The compositor's wayland-N socket in a runtime directory (not its
+# .lock), or nothing yet.
+wayland_socket_in () {
+	for s in "$1"/wayland-[0-9]*; do
+		n=${s##*/}
+		case $n in
+		wayland-*[!0-9]*) continue ;;
+		esac
+		[ -e "$s" ] && { echo "$n"; return 0; }
+	done
+	return 0
+}
+
 out="${OUTDIR:-$root/build/release}"
 portal="$out/xdg-desktop-portal-gowl"
 gowl="$out/gowl"
@@ -91,7 +105,7 @@ comp_pid=$!
 i=0
 display=""
 while [ $i -lt 100 ]; do
-	display=$(ls "$runtime" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -1)
+	display=$(wayland_socket_in "$runtime")
 	[ -n "$display" ] && [ -S "$runtime/gowl.sock" ] && break
 	i=$((i + 1))
 	sleep 0.1

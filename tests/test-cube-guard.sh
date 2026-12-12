@@ -67,7 +67,7 @@ fi
 #    Those are consumable, it sorts first, and it has no opinion on them --
 #    installing one would take them away from the animation module.
 for hook in get_geometry surface_at alpha_changed; do
-	if grep -qE "iface->$hook[[:space:]]*=" "$src"; then
+	if grep -qE "iface->${hook}[[:space:]]*=" "$src"; then
 		echo "FAIL: the cube installs iface->$hook; it sorts ahead of the"
 		echo "      animation module, so it would answer for windows it"
 		echo "      knows nothing about"

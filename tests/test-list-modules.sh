@@ -33,8 +33,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # What is actually there.
-ls "$moddir"/*.so 2>/dev/null |
-	sed 's|.*/||; s|\.so$||' | sort > "$tmp/on-disk"
+for so in "$moddir"/*.so; do
+	[ -e "$so" ] || continue
+	so=${so##*/}
+	echo "${so%.so}"
+done | sort > "$tmp/on-disk"
 
 # What the compositor says is there.  The table starts after the dashed
 # rule and ends at the blank line before "Searched".

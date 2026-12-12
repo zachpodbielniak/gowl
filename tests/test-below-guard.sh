@@ -23,7 +23,7 @@
 
 set -e
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 fail=0
 
 comp="$root/src/core/gowl-compositor.c"

@@ -32,7 +32,7 @@ Subscribe with `events.subscribe {"events": [PATTERNS]}` (glob patterns; absent 
 
 ## Semantics worth knowing
 
-- `window.changed.changed` lists any of `geometry`, `tags`, `monitor`, `floating`, `fullscreen`, `minimized`, `sticky`, `below`, `urgent`, `visible`. One action can produce several events: floating one window re-tiles its neighbours, each announced, and a window's `floating` change can arrive before its `geometry` change.
+- `window.changed.changed` lists any of `geometry`, `tags`, `monitor`, `floating`, `fullscreen`, `minimized`, `sticky`, `below`, `above`, `urgent`, `visible`. One action can produce several events: floating one window re-tiles its neighbours, each announced, and a window's `floating` change can arrive before its `geometry` change.
 - A window's first appearance is `window.added`, never `window.changed`.
 - `tags.changed` / `layout.changed` / `monitor.changed` come from a diff after every arrange, so a tag view from a key, Elisp, MCP or the socket is announced the same way. The text dialect's `EVENT tags` is not -- do not rely on it from a program.
 - Events a request causes arrive before that request's response on the same connection.

@@ -6772,6 +6772,8 @@ client_scene_layer(
 ){
 	if (c->isfullscreen)
 		return self->layers[GOWL_SCENE_LAYER_FS];
+	if (c->isfloating && c->isabove)
+		return self->layers[GOWL_SCENE_LAYER_ABOVE];
 	if (c->isfloating && !c->isbelow)
 		return self->layers[GOWL_SCENE_LAYER_FLOAT];
 	return self->layers[GOWL_SCENE_LAYER_TILE];
@@ -6829,6 +6831,7 @@ setfloating(
 	 * until the window next floated, and then pin it out of nowhere. */
 	if (!floating) {
 		c->isbelow = FALSE;
+		c->isabove = FALSE;
 		c->issticky = FALSE;
 	}
 
@@ -8471,6 +8474,71 @@ gowl_compositor_set_client_below(
 		return;
 
 	client->isbelow = below;
+	/* Behind the tiling and above every floating window cannot both
+	 * hold; the request that came last wins. */
+	if (below)
+		client->isabove = FALSE;
+	client_restack(self, client);
+}
+
+/**
+ * gowl_compositor_get_client_above:
+ * @self: a #GowlCompositor
+ * @client: (nullable): a window
+ *
+ * Whether @client is kept above every other floating window.
+ *
+ * Returns: %TRUE when it is
+ */
+gboolean
+gowl_compositor_get_client_above(
+	GowlCompositor *self,
+	GowlClient     *client
+){
+	g_return_val_if_fail(GOWL_IS_COMPOSITOR(self), FALSE);
+
+	return client != NULL && client->isabove;
+}
+
+/**
+ * gowl_compositor_set_client_above:
+ * @self: a #GowlCompositor
+ * @client: (nullable): the window to keep on top, or to let go
+ * @above: %TRUE to keep it above every other floating window, %FALSE
+ *   to put it back among them
+ *
+ * Keeps one floating window above the others: "always on top".  It moves
+ * to the ABOVE scene layer, so focusing, clicking or raising an ordinary
+ * floating window -- which raises that window within the floating layer
+ * -- can no longer cover it.  It stays under the top layer-shell layer
+ * (bars, notifications), fullscreen windows and the lock: a window that
+ * could cover the lock screen would be a way past it.
+ *
+ * Refused, silently, for the windows gowl_compositor_set_client_below()
+ * refuses and for the same reasons: a TILED window has its place in the
+ * layout, a FULLSCREEN one is in front already, an OVERLAY is its
+ * module's, an EMBEDDED one is its host's.  Setting it clears "below".
+ * Focus is left alone, so a bubble asking to stay on top does not take
+ * the keyboard from the window the user is typing in.
+ */
+void
+gowl_compositor_set_client_above(
+	GowlCompositor *self,
+	GowlClient     *client,
+	gboolean        above
+){
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+
+	if (client == NULL || client->isoverlay || client->isembedded)
+		return;
+	if (!client->isfloating || client->isfullscreen)
+		return;
+	if (client->isabove == above)
+		return;
+
+	client->isabove = above;
+	if (above)
+		client->isbelow = FALSE;
 	client_restack(self, client);
 }
 

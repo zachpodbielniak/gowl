@@ -374,12 +374,12 @@ The window object:
  "monitor":"DP-1", "tags":4, "x":0, "y":30, "width":960, "height":1050,
  "border":2, "focused":true, "visible":true,
  "floating":false, "fullscreen":false, "urgent":false,
- "sticky":false, "pinned":false, "below":false, "minimized":false,
+ "sticky":false, "pinned":false, "below":false, "above":false, "minimized":false,
  "embedded":false, "overlay":false, "staged":false, "xwayland":false, "opacity":1.0,
  "parent":null, "mine":true}
 #+end_src
 
-=tags= is the window's tags, the ones it returns to while =minimized=; =window.set_tags= on a swallowed terminal changes only the tags it returns to. =pinned= is =sticky= *and* floating, and not minimized, swallowed or fullscreen (the state that actually shows it on every tag; a pinned window going fullscreen stays on the tag it was viewed on). =parent= is the window this one is a dialog of (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=), or null. =mine= is whether the window's process is the caller or descends from it. =embedded= windows live inside Emacs buffers under =cmacs --gowl=; =overlay= windows belong to the scratchpad or dropdown; =staged= windows run on no screen (see [[file:stage.org][Staged windows]]) and are also =embedded=, so =windows.list= leaves them out unless =embedded= is true -- =stage.list= lists them.
+=above= is the keep-above state =window.set_above= sets: the window is drawn over every other floating window, whichever has focus. =tags= is the window's tags, the ones it returns to while =minimized=; =window.set_tags= on a swallowed terminal changes only the tags it returns to. =pinned= is =sticky= *and* floating, and not minimized, swallowed or fullscreen (the state that actually shows it on every tag; a pinned window going fullscreen stays on the tag it was viewed on). =parent= is the window this one is a dialog of (xdg =set_parent=, X11 =WM_TRANSIENT_FOR=), or null. =mine= is whether the window's process is the caller or descends from it. =embedded= windows live inside Emacs buffers under =cmacs --gowl=; =overlay= windows belong to the scratchpad or dropdown; =staged= windows run on no screen (see [[file:stage.org][Staged windows]]) and are also =embedded=, so =windows.list= leaves them out unless =embedded= is true -- =stage.list= lists them.
 
 | Method                   | Parameters                                                               | Result          |
 |--------------------------+--------------------------------------------------------------------------+-----------------|
@@ -395,6 +395,7 @@ The window object:
 | =window.set_fullscreen=  | =id?=, =value?=                                                          | window          |
 | =window.set_sticky=      | =id?=, =value?=: pinning floats the window too, since pinned means floating | window       |
 | =window.set_below=       | =id?=, =value?=: floating, but behind the tiles                          | window          |
+| =window.set_above=       | =id?=, =value?=: kept above every other floating window ("always on top"); floats a tiled window first. Still under bars, fullscreen windows and the lock; exclusive with =below=, and forgotten when the window stops floating | window          |
 | =window.set_minimized=   | =id?=, =value?=, =monitor?=, =tags?=/=tag?= (where a restore lands)       | window          |
 | =window.set_urgent=      | =id?=, =value?=                                                          | window          |
 | =window.set_opacity=     | =id?=, =opacity= (0.0 -- 1.0); pins it, so focus dimming keeps it (0.0 sets transparent and unpins); =refused= for an embedded window | window          |
@@ -535,7 +536,7 @@ Methods that act on the screen -- focus, typing, keys (=key.dispatch=), actions 
 | =command=          | a module command ran, from any source              | ={line}=                                 |
 | a module's name    | a module's own event: =macro=, =broadcast=, =inputremap=, =screenshot=, =bar= (a [[#bar-slots][slot]] was clicked), ... | ={args, words[]}= |
 
-=window.changed= names what changed in =changed=: any of =geometry=, =tags=, =monitor=, =floating=, =fullscreen=, =minimized=, =sticky=, =below=, =urgent=, =visible=. It is computed by comparing each window against what was last announced -- after every arrange, and after every frame while somebody is subscribed to it, because a floating window dragged with the mouse is drawn but never arranged -- so one user action can produce several (floating a window re-tiles its neighbours, each announced). A window's first appearance is =window.added=, never a =window.changed=. =tags.changed=, =layout.changed= and =monitor.changed= are computed the same way after every arrange, which every one of those changes ends in, whichever path made it; the text events =tags= and =layout= therefore have no JSON form of their own.
+=window.changed= names what changed in =changed=: any of =geometry=, =tags=, =monitor=, =floating=, =fullscreen=, =minimized=, =sticky=, =below=, =above=, =urgent=, =visible=. It is computed by comparing each window against what was last announced -- after every arrange, and after every frame while somebody is subscribed to it, because a floating window dragged with the mouse is drawn but never arranged -- so one user action can produce several (floating a window re-tiles its neighbours, each announced). A window's first appearance is =window.added=, never a =window.changed=. =tags.changed=, =layout.changed= and =monitor.changed= are computed the same way after every arrange, which every one of those changes ends in, whichever path made it; the text events =tags= and =layout= therefore have no JSON form of their own.
 
 ** gowl-msg and the wire protocol
 :PROPERTIES:

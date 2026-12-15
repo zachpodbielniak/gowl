@@ -12,7 +12,7 @@ gowl listens on a Unix socket that any program can use to control it: list windo
 
 ## When to Use
 
-- Something has to find, move, resize, float, tile, fullscreen, minimize, close or focus windows under gowl or cmacs `--gowl`.
+- Something has to find, move, resize, float, keep on top, tile, fullscreen, minimize, close or focus windows under gowl or cmacs `--gowl`.
 - A program wants to lay out its own windows or child (dialog) windows, or keep them arranged.
 - Launching an application onto a particular tag, output or floating geometry.
 - Reacting to the desktop: a window opening, focus moving, a tag switch, an output appearing.

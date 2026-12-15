@@ -1173,6 +1173,17 @@ struct _GowlClient {
 	gboolean isbelow;
 
 	/*
+	 * Kept above every other floating window: in the ABOVE scene layer,
+	 * which nothing a click or a raise does to an ordinary floating
+	 * window can cover.  The opposite of @isbelow and exclusive with it,
+	 * and, like it, only meaningful while @isfloating is set and
+	 * @isfullscreen is not: leaving floating clears it, for the same
+	 * reason -- a flag that outlived the window's floating would lift
+	 * it out of nowhere the next time it floated.
+	 */
+	gboolean isabove;
+
+	/*
 	 * Floated BY A WORKSPACE MODE rather than for a reason of its own.
 	 *
 	 * The floating-desktop module floats every window on a workspace

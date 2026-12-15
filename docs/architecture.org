@@ -2097,7 +2097,7 @@ with back faces rejected on the CPU does not need one, provided the draw
 order stays backdrop, reflection, cap, sides.
 
 The rotation is presented as a single opaque monitor-sized
-=wlr_scene_buffer= placed above =GOWL_SCENE_LAYER_FLOAT=, so it hides the
+=wlr_scene_buffer= placed above =GOWL_SCENE_LAYER_ABOVE= (the keep-above floating windows, so they slide with the desktop), so it hides the
 layers below by covering them rather than by disabling them --- the
 layers are global while tags are per-monitor, and disabling one would
 blank a second output. Clients gowl stacks ABOVE that point (fullscreen,
@@ -2403,6 +2403,17 @@ lowering is drawn over them too. It establishes which end of a
 =wlr_scene_tree='s child list is the top against
 =wlr_scene_node_raise_to_top()= rather than assuming it, since the
 header does not say.
+
+*** A floating window kept above the others
+:PROPERTIES:
+:CUSTOM_ID: window-above
+:END:
+
+The mirror of [[#window-below][below]]: =client->isabove= keeps one floating window above every other floating window, "always on top", for a bubble or a picture-in-picture that the window it is about must never cover.  Raising within =GOWL_SCENE_LAYER_FLOAT= is what a click or a focus does, so an "above" kept by re-raising would lose to the next click; instead the window lives in a layer of its own, =GOWL_SCENE_LAYER_ABOVE=, created between =FLOAT= and =TOP= (the enum's order is the scene's order).  =client_scene_layer()= answers it first among floating windows, so every re-parent -- arrange, focus, a tag move -- keeps it there.
+
+Where it sits is deliberate: above every floating window, under the top layer-shell layer (bars and notifications), fullscreen windows, unmanaged X11 popups, overlays and the lock.  A window that could cover the lock screen would be a way past it, and the hit test (=xytonode()=, top layer down, stopping at =BLOCK= while locked) never reaches it there.  Effect sheets are placed above =ABOVE= rather than =FLOAT=, or an always-on-top window would hang still over a workspace animation; the backdrop host hides it with the other client layers.
+
+The state follows =below='s rules: only a floating, non-fullscreen, non-overlay, non-embedded window can hold it; it is exclusive with =below= (the request that came last wins); and leaving floating clears it.  =window.set_above= floats a tiled window first, as =window.set_sticky= does.  Focus is not touched, so a client asking to stay on top does not take the keyboard from the window being typed in.
 
 *** One host for four backdrops
 :PROPERTIES:

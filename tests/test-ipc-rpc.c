@@ -719,6 +719,151 @@ test_in_process_call(void)
 	fx_down(&f);
 }
 
+/* ── Keep above ─────────────────────────────────────────────────── */
+
+/* The managed window with id @id. */
+static GowlClient *
+client_by_id(Fx *f, guint id)
+{
+	GList *l;
+
+	for (l = f->rig.compositor->clients; l != NULL; l = l->next) {
+		GowlClient *c = l->data;
+
+		if (c->id == id)
+			return c;
+	}
+	g_assert_not_reached();
+	return NULL;
+}
+
+/* Where a scene node sits among its parent's children; the end of the
+ * list is the top of the stack (test-window-below pins that). */
+static gint
+stack_index(struct wlr_scene_node *node)
+{
+	struct wlr_scene_node *n;
+	gint i = 0;
+
+	wl_list_for_each(n, &node->parent->children, link) {
+		if (n == node)
+			return i;
+		i++;
+	}
+	return -1;
+}
+
+/*
+ * window.set_above: "always on top" for a floating window, the state a
+ * bubble like clawtilla's Point and Chat asks for so the window it
+ * answers about cannot cover it.  Four things, each of which a broken
+ * version gets wrong on its own: a tiled window floats rather than the
+ * call doing nothing; the window leaves the floating layer for the
+ * ABOVE one, which sits over FLOAT and under the top layer-shell layer
+ * (so above every floating window, never above a bar or the lock);
+ * focusing and raising ANOTHER floating window leaves it covered by
+ * nothing; and it is exclusive with "below" and forgotten on leaving
+ * floating, so a stale flag cannot lift a window later.
+ */
+static void
+test_keep_above(void)
+{
+	Fx f;
+	g_autoptr(JsonObject) listed = NULL;
+	g_autoptr(JsonObject) resp = NULL;
+	JsonArray *wins;
+	JsonObject *w;
+	GowlClient *a, *b;
+	guint ida, idb;
+	g_autofree gchar *params = NULL;
+	struct wlr_scene_tree **layers;
+
+	if (!fx_up(&f))
+		return;
+	layers = f.rig.compositor->layers;
+	listed = call(&f, "windows.list", NULL);
+	wins = json_node_get_array(result_of(listed));
+	g_assert_cmpuint(json_array_get_length(wins), ==, 2);
+	ida = (guint)json_object_get_int_member(
+		json_array_get_object_element(wins, 0), "id");
+	idb = (guint)json_object_get_int_member(
+		json_array_get_object_element(wins, 1), "id");
+	a = client_by_id(&f, ida);
+	b = client_by_id(&f, idb);
+	g_assert_false(a->isfloating);
+
+	/* The layer order: FLOAT < ABOVE < TOP. */
+	g_assert_cmpint(stack_index(&layers[GOWL_SCENE_LAYER_FLOAT]->node), <,
+	                stack_index(&layers[GOWL_SCENE_LAYER_ABOVE]->node));
+	g_assert_cmpint(stack_index(&layers[GOWL_SCENE_LAYER_ABOVE]->node), <,
+	                stack_index(&layers[GOWL_SCENE_LAYER_TOP]->node));
+
+	/* A tiled window floats, and is kept above. */
+	params = g_strdup_printf("{\"id\":%u,\"value\":true}", ida);
+	resp = call(&f, "window.set_above", params);
+	w = json_node_get_object(result_of(resp));
+	g_assert_true(json_object_get_boolean_member(w, "floating"));
+	g_assert_true(json_object_get_boolean_member(w, "above"));
+	g_assert_false(json_object_get_boolean_member(w, "below"));
+	g_assert_true(a->scene->node.parent == layers[GOWL_SCENE_LAYER_ABOVE]);
+	g_clear_pointer(&resp, json_object_unref);
+
+	/* Another floating window, focused and lifted the way a click
+	 * lifts it, goes to the top of FLOAT -- which is still under A. */
+	g_free(params);
+	params = g_strdup_printf("{\"id\":%u,\"value\":true}", idb);
+	resp = call(&f, "window.set_floating", params);
+	g_clear_pointer(&resp, json_object_unref);
+	gowl_compositor_focus_client(f.rig.compositor, b, TRUE);
+	pump(&f.rig, 30);
+	g_assert_true(b->scene->node.parent == layers[GOWL_SCENE_LAYER_FLOAT]);
+	g_assert_true(a->scene->node.parent == layers[GOWL_SCENE_LAYER_ABOVE]);
+	g_assert_true(a->isabove);
+
+	/* window.get says so too. */
+	g_free(params);
+	params = g_strdup_printf("{\"id\":%u}", ida);
+	resp = call(&f, "window.get", params);
+	g_assert_true(json_object_get_boolean_member(
+		json_node_get_object(result_of(resp)), "above"));
+	g_clear_pointer(&resp, json_object_unref);
+
+	/* Below wins over above when asked last... */
+	g_free(params);
+	params = g_strdup_printf("{\"id\":%u,\"value\":true}", ida);
+	resp = call(&f, "window.set_below", params);
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(result_of(resp)), "above"));
+	g_assert_false(a->isabove);
+	g_assert_true(a->scene->node.parent == layers[GOWL_SCENE_LAYER_TILE]);
+	g_clear_pointer(&resp, json_object_unref);
+
+	/* ...and above over below. */
+	resp = call(&f, "window.set_above", params);
+	g_assert_true(a->isabove);
+	g_assert_false(a->isbelow);
+	g_assert_true(a->scene->node.parent == layers[GOWL_SCENE_LAYER_ABOVE]);
+	g_clear_pointer(&resp, json_object_unref);
+
+	/* Leaving floating forgets it. */
+	g_free(params);
+	params = g_strdup_printf("{\"id\":%u,\"value\":false}", ida);
+	resp = call(&f, "window.set_floating", params);
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(result_of(resp)), "above"));
+	g_assert_false(a->isabove);
+	g_assert_true(a->scene->node.parent == layers[GOWL_SCENE_LAYER_TILE]);
+	g_clear_pointer(&resp, json_object_unref);
+
+	/* Off is off, not a toggle. */
+	params = (g_free(params), g_strdup_printf("{\"id\":%u,\"value\":false}", idb));
+	resp = call(&f, "window.set_above", params);
+	g_assert_false(b->isabove);
+	g_assert_true(b->isfloating);
+	g_clear_pointer(&resp, json_object_unref);
+	fx_down(&f);
+}
+
 /* ── Bounds ─────────────────────────────────────────────────────── */
 
 /* Asserts @c's box is one the core can do arithmetic on. */
@@ -1253,6 +1398,7 @@ main(int argc, char *argv[])
 	                test_half_close_gets_replies);
 	g_test_add_func("/ipc-rpc/windows-and-geometry",
 	                test_windows_and_geometry);
+	g_test_add_func("/ipc-rpc/keep-above", test_keep_above);
 	g_test_add_func("/ipc-rpc/layout-apply-all-or-nothing",
 	                test_layout_apply_all_or_nothing);
 	g_test_add_func("/ipc-rpc/embedded-is-refused", test_embedded_is_refused);

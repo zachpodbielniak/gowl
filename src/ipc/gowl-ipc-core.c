@@ -232,6 +232,8 @@ add_client(JsonBuilder *b, GowlClient *c)
 	json_builder_add_boolean_value(b, c->isurgent);
 	json_builder_set_member_name(b, "sticky");
 	json_builder_add_boolean_value(b, c->issticky);
+	json_builder_set_member_name(b, "above");
+	json_builder_add_boolean_value(b, c->isabove);
 	json_builder_set_member_name(b, "xwayland");
 	json_builder_add_boolean_value(b, gowl_client_get_xwayland(c));
 	json_builder_set_member_name(b, "x");

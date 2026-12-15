@@ -96,7 +96,7 @@ typedef struct {
 	gint     x, y, width, height;
 	guint32  tags;
 	gchar   *monitor;
-	gboolean floating, fullscreen, minimized, sticky, below, urgent;
+	gboolean floating, fullscreen, minimized, sticky, below, above, urgent;
 	gboolean visible;
 } GowlIpcWinSnap;
 
@@ -513,6 +513,8 @@ add_window(GowlCompositor *self, JsonBuilder *b, GowlClient *c,
 	json_builder_add_boolean_value(b, GOWL_CLIENT_PINNED(c));
 	json_builder_set_member_name(b, "below");
 	json_builder_add_boolean_value(b, c->isbelow);
+	json_builder_set_member_name(b, "above");
+	json_builder_add_boolean_value(b, c->isabove);
 	json_builder_set_member_name(b, "minimized");
 	json_builder_add_boolean_value(b, c->isminimized);
 	json_builder_set_member_name(b, "embedded");
@@ -1362,6 +1364,7 @@ typedef enum {
 	WIN_FLAG_FULLSCREEN,
 	WIN_FLAG_STICKY,
 	WIN_FLAG_BELOW,
+	WIN_FLAG_ABOVE,
 	WIN_FLAG_MINIMIZED,
 	WIN_FLAG_URGENT
 } WinFlag;
@@ -1415,6 +1418,15 @@ set_flag(gpointer data, const GowlIpcCaller *caller, JsonObject *p,
 		if (want && !c->isfloating)
 			gowl_compositor_set_floating(self, c, TRUE);
 		gowl_compositor_set_client_below(self, c, want);
+		break;
+	case WIN_FLAG_ABOVE:
+		/* Like pinning: "keep it on top" is a request for a window
+		 * that floats, so a tiled one floats rather than the call
+		 * silently doing nothing. */
+		want = param_toggle(p, "value", c->isabove);
+		if (want && !c->isfloating)
+			gowl_compositor_set_floating(self, c, TRUE);
+		gowl_compositor_set_client_above(self, c, want);
 		break;
 	case WIN_FLAG_MINIMIZED:
 		want = param_toggle(p, "value", c->isminimized);
@@ -1483,6 +1495,14 @@ m_window_set_below(GowlIpc *ipc, const GowlIpcCaller *caller,
 {
 	(void)ipc;
 	return set_flag(data, caller, p, WIN_FLAG_BELOW, error);
+}
+
+static JsonNode *
+m_window_set_above(GowlIpc *ipc, const GowlIpcCaller *caller,
+                   JsonObject *p, gpointer data, GError **error)
+{
+	(void)ipc;
+	return set_flag(data, caller, p, WIN_FLAG_ABOVE, error);
 }
 
 static JsonNode *
@@ -3746,6 +3766,7 @@ diff_windows(GowlIpc *ipc, GowlIpcMethodsState *st, GowlCompositor *self)
 		now.minimized = c->isminimized;
 		now.sticky = c->issticky;
 		now.below = c->isbelow;
+		now.above = c->isabove;
 		now.urgent = c->isurgent;
 		now.visible = client_visible(c);
 
@@ -3778,6 +3799,8 @@ diff_windows(GowlIpc *ipc, GowlIpcMethodsState *st, GowlCompositor *self)
 			json_array_add_string_element(changed, "sticky");
 		if (was->below != now.below)
 			json_array_add_string_element(changed, "below");
+		if (was->above != now.above)
+			json_array_add_string_element(changed, "above");
 		if (was->urgent != now.urgent)
 			json_array_add_string_element(changed, "urgent");
 		if (was->visible != now.visible)
@@ -4269,6 +4292,8 @@ static const MethodDef method_defs[] = {
 	  "window", m_window_set_sticky },
 	{ "window.set_below", "Keep a floating window behind the tiles", p_flag,
 	  "window", m_window_set_below },
+	{ "window.set_above", "Keep a floating window above the others (always on top)",
+	  p_flag, "window", m_window_set_above },
 	{ "window.set_minimized", "Minimize or restore a window", p_minimize,
 	  "window", m_window_set_minimized },
 	{ "window.set_urgent", "Mark a window urgent or not", p_flag, "window",

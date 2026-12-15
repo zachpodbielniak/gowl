@@ -425,6 +425,7 @@ gowl_scene_layer_get_type(void)
 			{ GOWL_SCENE_LAYER_BOTTOM,   "GOWL_SCENE_LAYER_BOTTOM",  "bottom" },
 			{ GOWL_SCENE_LAYER_TILE,     "GOWL_SCENE_LAYER_TILE",    "tile" },
 			{ GOWL_SCENE_LAYER_FLOAT,    "GOWL_SCENE_LAYER_FLOAT",   "float" },
+			{ GOWL_SCENE_LAYER_ABOVE,    "GOWL_SCENE_LAYER_ABOVE",   "above" },
 			{ GOWL_SCENE_LAYER_TOP,      "GOWL_SCENE_LAYER_TOP",     "top" },
 			{ GOWL_SCENE_LAYER_FS,       "GOWL_SCENE_LAYER_FS",      "fs" },
 			{ GOWL_SCENE_LAYER_UNMANAGED, "GOWL_SCENE_LAYER_UNMANAGED", "unmanaged" },

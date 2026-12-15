@@ -264,8 +264,12 @@ gowl_fx_sheet_new(GowlCompositor   *compositor,
 	 * session lock stays above all three: a lock a shader could hide is
 	 * not a lock.
 	 */
+	/* Above the keep-above layer, not just the floating one: a sheet
+	 * placed over FLOAT would leave an "always on top" window drawn
+	 * over the workspace animation, sliding nowhere while the desktop
+	 * moved under it. */
 	{
-		GowlSceneLayer under = GOWL_SCENE_LAYER_FLOAT;
+		GowlSceneLayer under = GOWL_SCENE_LAYER_ABOVE;
 
 		if ((flags & GOWL_FX_SHEET_ABOVE_OVERLAY) != 0)
 			under = GOWL_SCENE_LAYER_OVERLAY;

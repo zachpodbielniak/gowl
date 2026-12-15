@@ -506,6 +506,10 @@ GType gowl_idle_state_get_type(void) G_GNUC_CONST;
  * @GOWL_SCENE_LAYER_BOTTOM: Bottom layer shell surfaces.
  * @GOWL_SCENE_LAYER_TILE: Tiled client windows.
  * @GOWL_SCENE_LAYER_FLOAT: Floating client windows.
+ * @GOWL_SCENE_LAYER_ABOVE: Floating windows kept above the others
+ *   (gowl_compositor_set_client_above()): focusing or raising another
+ *   floating window cannot cover them, and they stay under the top
+ *   layer-shell layer, fullscreen windows and the lock.
  * @GOWL_SCENE_LAYER_TOP: Top layer shell surfaces.
  * @GOWL_SCENE_LAYER_FS: Fullscreen client windows.
  * @GOWL_SCENE_LAYER_UNMANAGED: X11 override-redirect surfaces -- menus,
@@ -524,6 +528,7 @@ typedef enum {
 	GOWL_SCENE_LAYER_BOTTOM,
 	GOWL_SCENE_LAYER_TILE,
 	GOWL_SCENE_LAYER_FLOAT,
+	GOWL_SCENE_LAYER_ABOVE,
 	GOWL_SCENE_LAYER_TOP,
 	GOWL_SCENE_LAYER_FS,
 	GOWL_SCENE_LAYER_UNMANAGED,

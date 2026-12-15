@@ -1370,6 +1370,32 @@ void gowl_compositor_set_client_below (GowlCompositor *self,
                                        gboolean        below);
 
 /**
+ * gowl_compositor_get_client_above:
+ * @self: a #GowlCompositor
+ * @client: (nullable): a window
+ *
+ * Returns: %TRUE when @client is kept above every other floating window
+ */
+gboolean gowl_compositor_get_client_above (GowlCompositor *self,
+                                           GowlClient     *client);
+
+/**
+ * gowl_compositor_set_client_above:
+ * @self: a #GowlCompositor
+ * @client: (nullable): the window to keep on top, or to let go
+ * @above: %TRUE to keep it above every other floating window
+ *
+ * "Always on top" for one floating window: it moves to the ABOVE scene
+ * layer, where raising an ordinary floating window cannot cover it.
+ * Still under the top layer-shell layer, fullscreen windows and the
+ * lock.  Refused for tiled, fullscreen, overlay and embedded windows;
+ * setting it clears "below".
+ */
+void gowl_compositor_set_client_above (GowlCompositor *self,
+                                       GowlClient     *client,
+                                       gboolean        above);
+
+/**
  * gowl_compositor_toggle_below_all:
  * @self: a #GowlCompositor
  * @monitor: (nullable): the output to act on; %NULL for the selected one

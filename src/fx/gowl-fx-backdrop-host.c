@@ -287,6 +287,7 @@ host_build_source(GowlBackdropHost *host, GowlCompositor *self,
 
 	gowl_fx_vis_hide_layer(vis, self, GOWL_SCENE_LAYER_TILE, FALSE);
 	gowl_fx_vis_hide_layer(vis, self, GOWL_SCENE_LAYER_FLOAT, FALSE);
+	gowl_fx_vis_hide_layer(vis, self, GOWL_SCENE_LAYER_ABOVE, FALSE);
 	gowl_fx_vis_hide_layer(vis, self, GOWL_SCENE_LAYER_TOP, FALSE);
 	gowl_fx_vis_hide_layer(vis, self, GOWL_SCENE_LAYER_FS, FALSE);
 	gowl_fx_vis_hide_layer(vis, self, GOWL_SCENE_LAYER_OVERLAY, FALSE);

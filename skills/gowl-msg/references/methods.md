@@ -37,6 +37,7 @@
 | `window.set_fullscreen` | `id?`, `value?` | window |
 | `window.set_sticky` | `id?`, `value?` (pinning also floats) | window |
 | `window.set_below` | `id?`, `value?` (floating behind the tiles) | window |
+| `window.set_above` | `id?`, `value?` (always on top: above every floating window, under bars/fullscreen/lock; floats a tiled one) | window |
 | `window.set_minimized` | `id?`, `value?`, `monitor?`, `tags?`/`tag?` (restore target) | window |
 | `window.set_urgent` | `id?`, `value?` | window |
 | `window.set_opacity` | `id?`, `opacity` (0-1) | window |
@@ -138,7 +139,7 @@ Window:
 {"id":12,"app_id":"foot","title":"~","pid":4242,"monitor":"DP-1","tags":4,
  "x":0,"y":30,"width":960,"height":1050,"border":2,"focused":true,"visible":true,
  "floating":false,"fullscreen":false,"urgent":false,"sticky":false,"pinned":false,
- "below":false,"minimized":false,"embedded":false,"overlay":false,"xwayland":false,
+ "below":false,"above":false,"minimized":false,"embedded":false,"overlay":false,"xwayland":false,
  "opacity":1.0,"parent":null,"mine":true}
 ```
 

@@ -131,6 +131,10 @@ typedef struct {
 	 * replies already queued are still owed.  Dead once they are out. */
 	gboolean                 closing;
 
+	/* Answers this connection is owed by methods that deferred them
+	 * (gowl_ipc_defer()); bounded by GOWL_IPC_MAX_DEFERRED. */
+	guint                    owed;
+
 	/* Gone: write failed, hung up, or over its output allowance.
 	 * Reaped by reap_dead() once nothing of ours is on the stack. */
 	gboolean                 dead;
@@ -188,6 +192,26 @@ struct _GowlIpc {
 	gpointer                 event_data;
 	GPtrArray               *event_decls;   /* GowlIpcEventDecl* */
 	guint64                  event_seq;
+
+	/* The request a method may defer, set only around the method call
+	 * of a single socket request (see rpc_one()): @defer_client asked,
+	 * @defer_id is its id (borrowed from the parsed line), and
+	 * @deferred says gowl_ipc_defer() took it.  NULL otherwise, which
+	 * is how a batch, a notification and gowl_ipc_call() are refused. */
+	GowlIpcClient           *defer_client;
+	JsonNode                *defer_id;
+	const gchar             *defer_method;
+	gboolean                 deferred;
+};
+
+/* What gowl_ipc_defer() hands a method.  The connection is named by its
+ * serial, not held: a client is freed by reap_dead() whenever it goes,
+ * and an answer for one that went is simply dropped. */
+struct _GowlIpcReply {
+	GWeakRef  server;      /* weak: an answer never keeps a server up */
+	guint     connection;
+	JsonNode *id;          /* a copy */
+	gchar    *method;
 };
 
 G_DEFINE_FINAL_TYPE(GowlIpc, gowl_ipc, G_TYPE_OBJECT)
@@ -721,7 +745,8 @@ invoke(GowlIpc *self, const GowlIpcCaller *caller, const gchar *method,
  *   notification, which JSON-RPC answers with nothing
  */
 static JsonNode *
-rpc_one(GowlIpc *self, GowlIpcClient *client, JsonNode *req)
+rpc_one(GowlIpc *self, GowlIpcClient *client, JsonNode *req,
+        gboolean may_defer)
 {
 	JsonObject *o;
 	JsonNode *id = NULL;
@@ -782,7 +807,42 @@ rpc_one(GowlIpc *self, GowlIpcClient *client, JsonNode *req)
 		params = json_node_get_object(params_node);
 	}
 
-	result = invoke(self, &client->caller, method, params, &error);
+	/* Only a lone request that wants an answer can be answered later:
+	 * a batch's replies are one array built now, and a notification is
+	 * owed nothing.  Saved and restored, so a method that runs another
+	 * through gowl_ipc_call() cannot defer on its caller's behalf. */
+	{
+		GowlIpcClient *saved_client = self->defer_client;
+		JsonNode *saved_id = self->defer_id;
+		const gchar *saved_method = self->defer_method;
+		gboolean saved_deferred = self->deferred;
+		gboolean deferred;
+
+		self->defer_client = (may_defer && !is_notification)
+			? client : NULL;
+		self->defer_id = id;
+		self->defer_method = method;
+		self->deferred = FALSE;
+		result = invoke(self, &client->caller, method, params, &error);
+		deferred = self->deferred;
+		self->defer_client = saved_client;
+		self->defer_id = saved_id;
+		self->defer_method = saved_method;
+		self->deferred = saved_deferred;
+
+		if (deferred) {
+			/* The answer is the reply's to send.  A method that
+			 * deferred and then failed anyway still owes it there,
+			 * and answering here too would answer the id twice. */
+			if (error != NULL)
+				g_warning("gowl-ipc: %s deferred its answer and "
+				          "then failed: %s", method,
+				          error->message);
+			if (result != NULL)
+				json_node_unref(result);
+			return NULL;
+		}
+	}
 
 	if (is_notification) {
 		if (error != NULL)
@@ -843,7 +903,8 @@ process_rpc_batch(GowlIpc *self, GowlIpcClient *client, JsonArray *batch)
 	for (i = 0; i < n && !client->dead; i++) {
 		g_autofree gchar *text = NULL;
 
-		resp = rpc_one(self, client, json_array_get_element(batch, i));
+		resp = rpc_one(self, client, json_array_get_element(batch, i),
+		               FALSE);
 		if (resp == NULL)
 			continue;
 		text = json_to_string(resp, FALSE);
@@ -903,7 +964,7 @@ process_rpc_line(GowlIpc *self, GowlIpcClient *client, const gchar *line)
 		return;
 	}
 
-	resp = rpc_one(self, client, root);
+	resp = rpc_one(self, client, root, TRUE);
 	if (resp != NULL) {
 		client_send_json(client, resp);
 		json_node_unref(resp);
@@ -1693,11 +1754,108 @@ gowl_ipc_call(
 
 	g_object_ref(self);
 	self->depth++;
-	result = invoke(self, &caller, method, params, error);
+	{
+		/* The caller wants the result back from this call, so the
+		 * method cannot defer it -- even when this call is made from
+		 * inside a socket request that could have. */
+		GowlIpcClient *saved_client = self->defer_client;
+
+		self->defer_client = NULL;
+		result = invoke(self, &caller, method, params, error);
+		self->defer_client = saved_client;
+	}
 	self->depth--;
 	reap_dead(self);
 	g_object_unref(self);
 	return result;
+}
+
+GowlIpcReply *
+gowl_ipc_defer(
+	GowlIpc  *self,
+	GError  **error
+){
+	GowlIpcReply *reply;
+
+	g_return_val_if_fail(GOWL_IS_IPC(self), NULL);
+
+	if (self->defer_client == NULL || self->deferred) {
+		g_set_error_literal(error, GOWL_IPC_ERROR,
+			GOWL_IPC_ERROR_UNSUPPORTED,
+			"this method answers later, so it needs a single "
+			"request on the socket: not a batch, a notification "
+			"or an in-process call");
+		return NULL;
+	}
+	if (self->defer_client->owed >= GOWL_IPC_MAX_DEFERRED) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+		            "this connection is already owed %d answers; "
+		            "read them before asking for more",
+		            GOWL_IPC_MAX_DEFERRED);
+		return NULL;
+	}
+
+	reply = g_new0(GowlIpcReply, 1);
+	g_weak_ref_init(&reply->server, self);
+	reply->connection = self->defer_client->caller.connection;
+	reply->id = self->defer_id != NULL
+		? json_node_copy(self->defer_id)
+		: json_node_new(JSON_NODE_NULL);
+	reply->method = g_strdup(self->defer_method);
+	self->defer_client->owed++;
+	self->deferred = TRUE;
+	return reply;
+}
+
+/* Sends @resp to the connection @reply names, if it is still there,
+ * and frees @reply.  The send can find the client dead (a full queue,
+ * a broken pipe), so the dead are reaped afterwards -- unless this runs
+ * inside one of the server's own callbacks, which reap on the way out. */
+static void
+reply_send(GowlIpcReply *reply, JsonNode *resp)
+{
+	g_autoptr(GowlIpc) self = (GowlIpc *)g_weak_ref_get(&reply->server);
+	GowlIpcClient *client;
+
+	client = self != NULL
+		? client_by_connection(self, reply->connection) : NULL;
+	if (client != NULL) {
+		if (client->owed > 0)
+			client->owed--;
+		client_send_json(client, resp);
+		reap_dead(self);
+	} else {
+		g_debug("gowl-ipc: %s answered connection %u, which is gone",
+		        reply->method != NULL ? reply->method : "a method",
+		        reply->connection);
+	}
+	json_node_unref(resp);
+	json_node_unref(reply->id);
+	g_free(reply->method);
+	g_weak_ref_clear(&reply->server);
+	g_free(reply);
+}
+
+void
+gowl_ipc_reply_return(
+	GowlIpcReply *reply,
+	JsonNode     *result
+){
+	g_return_if_fail(reply != NULL);
+
+	reply_send(reply, make_result_response(reply->id, result));
+}
+
+void
+gowl_ipc_reply_return_error(
+	GowlIpcReply *reply,
+	gint          code,
+	const gchar  *message
+){
+	g_return_if_fail(reply != NULL);
+
+	reply_send(reply, make_error_response(reply->id, code, message,
+	                                      reply->method));
 }
 
 /* ── Events ──────────────────────────────────────────────────────── */

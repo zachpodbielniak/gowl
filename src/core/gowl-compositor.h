@@ -2805,6 +2805,37 @@ GBytes *gowl_compositor_screenshot_client (GowlCompositor  *self,
                                             GError         **error);
 
 /**
+ * gowl_compositor_screenshot_content:
+ * @self: a #GowlCompositor
+ * @client: the #GowlClient a screenshot was taken of
+ * @width: that screenshot's width, as gowl_compositor_screenshot_client()
+ *   reported it
+ * @height: its height
+ * @out_x: (out): the left edge of the window's own frame in the picture
+ * @out_y: (out): its top edge
+ * @out_width: (out): its width, in the picture's pixels
+ * @out_height: (out): its height
+ *
+ * Where the window itself is inside its screenshot.  A client that
+ * draws its own decorations (every GTK window) puts a shadow around its
+ * frame in the same buffer and says, as its xdg window geometry, which
+ * part is the window; the screenshot is the whole buffer, so a point
+ * taken from the window's geometry lands that far off in the picture,
+ * and scaled by the shadow too.  The box is the xdg geometry scaled to
+ * the picture's pixels and clipped to it.  A window with no xdg
+ * geometry (an X11 window, or one that set none) and a staged window
+ * (whose picture is a render of its own stage) are the whole picture.
+ */
+void gowl_compositor_screenshot_content (GowlCompositor  *self,
+                                         GowlClient      *client,
+                                         gint             width,
+                                         gint             height,
+                                         gint            *out_x,
+                                         gint            *out_y,
+                                         gint            *out_width,
+                                         gint            *out_height);
+
+/**
  * gowl_compositor_screenshot_region:
  * @self: a #GowlCompositor
  * @output_name: (nullable): output name, or %NULL to pick the monitor

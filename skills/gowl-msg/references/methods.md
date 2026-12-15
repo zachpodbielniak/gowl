@@ -51,7 +51,7 @@
 | `window.process` | `id?` | `{pid, ppid, comm, cmdline, cwd}` |
 | `window.type_text` | `id?`, `text` | `{sent}` |
 | `window.send_key` | `id?`, `key` ("Ctrl+c") | `{ok}` |
-| `window.screenshot` | `id?`, `path` (absolute) | `{path, width, height}` |
+| `window.screenshot` | `id?`, `path` (absolute) | `{path, width, height, content}`; `content` `{x, y, width, height}` is the window's own frame inside the picture (a GTK window's buffer has its shadow around it): map a point from the window's geometry through it |
 | `window.selection` | `id?` (focused only; others refused) | `{window, status, text, complete}`: `status` is `selection`, `no_selection`, `no_text` or `no_field`; `text` is the selected span only. Refuses password, PIN, hidden and sensitive fields. Answered later (deferred), so not in a batch |
 
 ## Layout

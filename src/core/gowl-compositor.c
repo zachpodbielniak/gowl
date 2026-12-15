@@ -4862,6 +4862,57 @@ gowl_compositor_screenshot_client(
 	return g_bytes_new_take(pixels, size);
 }
 
+void
+gowl_compositor_screenshot_content(
+	GowlCompositor  *self,
+	GowlClient      *client,
+	gint             width,
+	gint             height,
+	gint            *out_x,
+	gint            *out_y,
+	gint            *out_width,
+	gint            *out_height
+){
+	struct wlr_surface *surface;
+	struct wlr_box geo;
+	gdouble sx, sy;
+	gint x0, y0, x1, y1;
+
+	*out_x = 0;
+	*out_y = 0;
+	*out_width = width;
+	*out_height = height;
+	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
+	g_return_if_fail(GOWL_IS_CLIENT(client));
+
+	/* A staged picture is a render of the stage, not the buffer; an
+	 * X11 window has no xdg geometry: both are the whole picture. */
+	if (client->isstaged || client->xdg_toplevel == NULL
+	    || client->xdg_toplevel->base == NULL || width <= 0 || height <= 0)
+		return;
+	surface = gowl_client_get_wlr_surface(client);
+	geo = client->xdg_toplevel->base->geometry;
+	if (surface == NULL || surface->current.width <= 0
+	    || surface->current.height <= 0 || geo.width <= 0
+	    || geo.height <= 0)
+		return;
+
+	/* The geometry is in the surface's logical pixels; the picture is
+	 * the buffer, scaled by the buffer scale (or a viewport). */
+	sx = (gdouble)width / (gdouble)surface->current.width;
+	sy = (gdouble)height / (gdouble)surface->current.height;
+	x0 = CLAMP((gint)(geo.x * sx + 0.5), 0, width);
+	y0 = CLAMP((gint)(geo.y * sy + 0.5), 0, height);
+	x1 = CLAMP((gint)((geo.x + geo.width) * sx + 0.5), x0, width);
+	y1 = CLAMP((gint)((geo.y + geo.height) * sy + 0.5), y0, height);
+	if (x1 <= x0 || y1 <= y0)
+		return;
+	*out_x = x0;
+	*out_y = y0;
+	*out_width = x1 - x0;
+	*out_height = y1 - y0;
+}
+
 /**
  * gowl_compositor_screenshot_region:
  * @self: a #GowlCompositor

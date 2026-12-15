@@ -1516,6 +1516,73 @@ test_window_shot_of_rgb565_is_packed(void)
 }
 
 /*
+ * A window that draws its own shadow says which part of its buffer is
+ * the window (xdg window geometry), and the screenshot is the whole
+ * buffer.  clawtilla's Point and Chat mapped the pointer from the
+ * window's geometry straight into the picture, so under gowl every
+ * crop -- and the ring marking the pointer -- was off by the shadow
+ * (twenty pixels on a GTK window) and scaled by it too.  The content
+ * box says where the frame is; a window with no geometry is all frame.
+ */
+static void
+test_window_shot_content_is_the_xdg_geometry(void)
+{
+	Rig r;
+	Cl *c;
+	GowlClient *gc;
+	struct wl_shm_pool *pool;
+	struct wl_buffer *buf;
+	g_autoptr(GBytes) shot = NULL;
+	gint fd, w = 0, h = 0;
+	gint x = -1, y = -1, cw = -1, ch = -1;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	c = &r.c;
+	xdg_map(&r, "shadowed");
+	gc = client_titled(&r, "shadowed");
+	g_assert_nonnull(gc);
+
+	/* A 64x32 buffer whose window is the 48x24 inside a margin of
+	 * 8 (left), 4 (top), 8 (right) and 4 (bottom). */
+	fd = memfd_create("gowl-shadowed", MFD_CLOEXEC);
+	g_assert_cmpint(fd, >=, 0);
+	g_assert_cmpint(ftruncate(fd, 64 * 4 * 32), ==, 0);
+	pool = wl_shm_create_pool(c->shm, fd, 64 * 4 * 32);
+	buf = wl_shm_pool_create_buffer(pool, 0, 64, 32, 64 * 4,
+	                                WL_SHM_FORMAT_ARGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+
+	/* First no geometry at all: the whole picture is the window. */
+	wl_surface_attach(c->surface, buf, 0, 0);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	shot = gowl_compositor_screenshot_client(r.comp, gc, &w, &h, NULL);
+	g_assert_nonnull(shot);
+	gowl_compositor_screenshot_content(r.comp, gc, w, h, &x, &y, &cw, &ch);
+	g_assert_cmpint(w, ==, 64);
+	g_assert_cmpint(h, ==, 32);
+	g_assert_true(x == 0 && y == 0 && cw == 64 && ch == 32);
+
+	/* Then the window inside its shadow. */
+	xdg_surface_set_window_geometry(c->xdg_surface, 8, 4, 48, 24);
+	wl_surface_attach(c->surface, buf, 0, 0);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	gowl_compositor_screenshot_content(r.comp, gc, w, h, &x, &y, &cw, &ch);
+	g_assert_cmpint(x, ==, 8);
+	g_assert_cmpint(y, ==, 4);
+	g_assert_cmpint(cw, ==, 48);
+	g_assert_cmpint(ch, ==, 24);
+
+	xdg_unmap(&r);
+	rig_down(&r);
+}
+
+/*
  * Pushes a lock frame the size of @m's layout box, as the screensaver
  * does: a frame only counts as covering an output it is as big as.
  */
@@ -1816,6 +1883,8 @@ main(int argc, char *argv[])
 	                test_lock_cover_follows_output_resize);
 	g_test_add_func("/lifecycle/window-shot-of-rgb565-is-packed",
 	                test_window_shot_of_rgb565_is_packed);
+	g_test_add_func("/lifecycle/window-shot-content-is-the-xdg-geometry",
+	                test_window_shot_content_is_the_xdg_geometry);
 	g_test_add_func("/lifecycle/teardown-while-locked",
 	                test_teardown_while_locked);
 

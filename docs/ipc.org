@@ -409,7 +409,7 @@ The window object:
 | =window.process=         | =id?=                                                                    | ={pid, ppid, comm, cmdline, cwd}= |
 | =window.type_text=       | =id?=, =text=                                                            | ={sent}=        |
 | =window.send_key=        | =id?=, =key= (="Ctrl+c"=, ="Return"=)                                     | ={ok}=          |
-| =window.screenshot=      | =id?=, =path= (absolute): a staged window is a render of its own stage, popups and GPU buffers included | ={path, width, height}= |
+| =window.screenshot=      | =id?=, =path= (absolute): a staged window is a render of its own stage, popups and GPU buffers included | ={path, width, height, content}=: =content= ={x, y, width, height}= is where the window's own frame is in the picture -- a GTK window's buffer carries its client-side shadow around it -- in the picture's pixels; the whole picture for an X11 or staged window |
 | =window.selection=       | =id?= (the focused window; any other is refused): the text selected in its focused field, read over text-input-v3; see [[#window-selection][below]] | ={window, status, text, complete}= |
 | =stage.list=             |                                                                          | =[window]=, each with =stage={width, height, ready, note}= |
 | =window.stage=           | =id?=, =width?=, =height?= (64..4000; default its size)                   | window + =stage=: off the screen, still running |

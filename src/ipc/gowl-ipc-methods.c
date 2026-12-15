@@ -1894,7 +1894,9 @@ m_window_screenshot(GowlIpc *ipc, const GowlIpcCaller *caller,
 	g_autoptr(GBytes) rgba = NULL;
 	const gchar *path = json_object_get_string_member(p, "path");
 	GowlClient *c;
+	JsonNode *result;
 	gint w = 0, h = 0;
+	gint cx, cy, cw, ch;
 
 	(void)ipc; (void)caller;
 	if (self == NULL || refuse_locked(self, error)
@@ -1906,7 +1908,25 @@ m_window_screenshot(GowlIpc *ipc, const GowlIpcCaller *caller,
 	rgba = gowl_compositor_screenshot_client(self, c, &w, &h, error);
 	if (rgba == NULL)
 		return NULL;
-	return screenshot_result(rgba, w, h, path, error);
+	result = screenshot_result(rgba, w, h, path, error);
+	if (result == NULL)
+		return NULL;
+
+	/* Where the window's own frame is in the picture: a client-side
+	 * shadow is in the buffer, and a caller mapping the window's
+	 * geometry into the picture needs the offset (and the scale). */
+	gowl_compositor_screenshot_content(self, c, w, h, &cx, &cy, &cw, &ch);
+	{
+		JsonObject *o = json_node_get_object(result);
+		JsonObject *box = json_object_new();
+
+		json_object_set_int_member(box, "x", cx);
+		json_object_set_int_member(box, "y", cy);
+		json_object_set_int_member(box, "width", cw);
+		json_object_set_int_member(box, "height", ch);
+		json_object_set_object_member(o, "content", box);
+	}
+	return result;
 }
 
 /* ── window.selection ───────────────────────────────────────────── */
@@ -4321,7 +4341,8 @@ static const MethodDef method_defs[] = {
 	{ "window.send_key", "Send one key chord to a window", p_send_key,
 	  "{ok}", m_window_send_key },
 	{ "window.screenshot", "Save a window as a PNG", p_win_shot,
-	  "{path, width, height}", m_window_screenshot },
+	  "{path, width, height, content: {x, y, width, height}}",
+	  m_window_screenshot },
 	{ "window.selection", "The text selected in the focused window's "
 	  "focused field (text-input-v3; refuses passwords)", p_win_def,
 	  "{window, status, text, complete}", m_window_selection },

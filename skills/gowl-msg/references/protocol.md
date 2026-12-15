@@ -68,6 +68,7 @@ Optional `id` absent means the focused window; optional `monitor` absent means t
 - Requests run in order inside **one** event-loop callback: no frame is drawn between them, so a batch that moves several windows shows one picture.
 - The reply is one line: an array of responses in request order, notifications left out. All-notifications: no reply. `[]`: `-32600`.
 - One failure does not stop the rest. For all-or-nothing placement use `layout.apply`, which checks every entry before moving any.
+- A method that waits on an application (`window.selection`) cannot run inside a batch: its slot answers `-32003`. Send it as a lone request; its reply may come after replies to later requests on the same connection, so match by `id`.
 - At most 256 requests (more: `-32600`, nothing runs). A reply that would pass 16 MiB stops the batch there: one `-32600` error naming the request it stopped at; the requests before it DID run.
 
 ## Limits

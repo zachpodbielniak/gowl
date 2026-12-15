@@ -378,6 +378,81 @@ gowl_ipc_call(GowlIpc     *self,
               GError     **error);
 
 /**
+ * GOWL_IPC_MAX_DEFERRED:
+ *
+ * How many answers one connection may be owed at once.  Each is a
+ * request a method deferred with gowl_ipc_defer() and has not yet
+ * answered; past this, gowl_ipc_defer() refuses, so a client that
+ * fires requests without reading cannot pile up waiting work.
+ */
+#define GOWL_IPC_MAX_DEFERRED (16)
+
+/**
+ * GowlIpcReply:
+ *
+ * The answer a deferred request is owed: which connection asked, and
+ * the id to answer it under.  Made by gowl_ipc_defer() and spent by
+ * exactly one of gowl_ipc_reply_return() or
+ * gowl_ipc_reply_return_error(), which free it.
+ */
+typedef struct _GowlIpcReply GowlIpcReply;
+
+/**
+ * gowl_ipc_defer: (skip)
+ * @self: the IPC server
+ * @error: return location for a #GError
+ *
+ * Called from inside a #GowlIpcMethodFunc that cannot answer before it
+ * returns -- one waiting on a Wayland client, say.  The method then
+ * returns %NULL with @error unset, nothing is sent for the request, and
+ * the answer goes out later, on the compositor's thread, through the
+ * returned #GowlIpcReply.  Other requests on the same connection are
+ * answered meanwhile, so replies may arrive out of order; JSON-RPC
+ * matches them by id.
+ *
+ * Only a single request read from the socket can wait.  A request
+ * inside a batch is answered as part of the batch's one array, a
+ * notification is answered with nothing, and gowl_ipc_call() returns
+ * its result to its caller: in all three this refuses with
+ * %GOWL_IPC_ERROR_UNSUPPORTED.  It refuses with
+ * %GOWL_IPC_ERROR_REFUSED once the connection is owed
+ * %GOWL_IPC_MAX_DEFERRED answers.
+ *
+ * If the connection or the server goes before the answer, the answer
+ * is dropped.
+ *
+ * Returns: (transfer full) (nullable): the reply to spend, or %NULL
+ *   with @error set
+ */
+GowlIpcReply *
+gowl_ipc_defer(GowlIpc  *self,
+               GError  **error);
+
+/**
+ * gowl_ipc_reply_return: (skip)
+ * @reply: (transfer full): from gowl_ipc_defer()
+ * @result: (transfer full) (nullable): the result; %NULL is JSON null
+ *
+ * Answers a deferred request with a result, and frees @reply.
+ */
+void
+gowl_ipc_reply_return(GowlIpcReply *reply,
+                      JsonNode     *result);
+
+/**
+ * gowl_ipc_reply_return_error: (skip)
+ * @reply: (transfer full): from gowl_ipc_defer()
+ * @code: a #GowlIpcErrorCode
+ * @message: what went wrong, for a person
+ *
+ * Answers a deferred request with an error, and frees @reply.
+ */
+void
+gowl_ipc_reply_return_error(GowlIpcReply *reply,
+                            gint          code,
+                            const gchar  *message);
+
+/**
  * GowlIpcEventFunc:
  * @ipc: the IPC server
  * @word: the event's text name, as a text subscriber sees it after

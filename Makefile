@@ -712,6 +712,14 @@ $(OUTDIR)/test-ipc-rpc: $(OBJDIR)/tests/xdg-shell-protocol.o $(OUTDIR)/modules/m
 $(OBJDIR)/tests/test-ipc-rpc.o: xdg-shell-client-protocol.h tests/macro-test-client.h
 $(OUTDIR)/test-ipc-rpc: TEST_LDFLAGS += $(OBJDIR)/tests/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client gio-unix-2.0 json-glib-1.0)
 $(OBJDIR)/tests/test-ipc-rpc.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client gio-unix-2.0 json-glib-1.0) -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
+# test-ipc-selection: window.selection and the deferred answer it rides
+# on, against the macro rig's client with a text-input-v3 field that
+# reports its text and content type.
+IPC_SELECTION_TEST_PROTO := $(OBJDIR)/tests/xdg-shell-protocol.o $(OBJDIR)/tests/text-input-unstable-v3-protocol.o
+$(OUTDIR)/test-ipc-selection: $(IPC_SELECTION_TEST_PROTO)
+$(OBJDIR)/tests/test-ipc-selection.o: xdg-shell-client-protocol.h text-input-unstable-v3-client-protocol.h tests/macro-test-client.h
+$(OUTDIR)/test-ipc-selection: TEST_LDFLAGS += $(IPC_SELECTION_TEST_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client gio-unix-2.0 json-glib-1.0)
+$(OBJDIR)/tests/test-ipc-selection.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client gio-unix-2.0 json-glib-1.0)
 $(OUTDIR)/test-protocols: TEST_LDFLAGS += $(OBJDIR)/bar/xdg-shell-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-protocols.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 

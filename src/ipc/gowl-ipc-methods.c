@@ -1889,6 +1889,144 @@ m_window_screenshot(GowlIpc *ipc, const GowlIpcCaller *caller,
 	return screenshot_result(rgba, w, h, path, error);
 }
 
+/* ── window.selection ───────────────────────────────────────────── */
+
+/* text-input-v3's content purposes and hints that mark a field whose
+ * text must never leave it (zwp_text_input_v3 content_purpose and
+ * content_hint).  A password or a PIN by purpose; hidden or sensitive
+ * text by hint, which is how a field that is not "a password" says the
+ * same thing (a card number, a one-time code). */
+#define SELECTION_PURPOSE_PASSWORD (8)
+#define SELECTION_PURPOSE_PIN      (9)
+#define SELECTION_HINT_HIDDEN      (0x40)
+#define SELECTION_HINT_SENSITIVE   (0x80)
+
+/* What a window.selection read is waiting to answer. */
+typedef struct {
+	GowlIpcReply *reply;
+	guint         window;
+} SelectionRead;
+
+/*
+ * The field's answer, from gowl_compositor_read_text_field(): its text,
+ * cursor and anchor.  Only the selected span is sent: the rest of the
+ * field is the application's, and nobody asked for it.  A protected
+ * field is refused before its text is looked at, which is also why the
+ * check is here and not in the caller -- the purpose arrives with the
+ * read, in the same commit as the text.
+ */
+static void
+selection_on_read(const GowlTextFieldInfo *info, gpointer user_data)
+{
+	SelectionRead *sr = (SelectionRead *)user_data;
+	g_autoptr(JsonBuilder) b = json_builder_new();
+	const gchar *status;
+	guint start;
+	guint end;
+
+	if (info->content_purpose == SELECTION_PURPOSE_PASSWORD
+	    || info->content_purpose == SELECTION_PURPOSE_PIN
+	    || (info->content_hint
+	        & (SELECTION_HINT_HIDDEN | SELECTION_HINT_SENSITIVE)) != 0) {
+		gowl_ipc_reply_return_error(sr->reply, GOWL_IPC_ERROR_REFUSED,
+			"the focused field holds a password, a PIN or "
+			"sensitive text; its selection is never read");
+		g_free(sr);
+		return;
+	}
+
+	start = MIN(info->cursor, info->anchor);
+	end = MAX(info->cursor, info->anchor);
+	if (info->status == GOWL_TEXT_FIELD_NO_FIELD)
+		status = "no_field";
+	else if (info->status == GOWL_TEXT_FIELD_NO_SURROUNDING)
+		status = "no_text";
+	else if (start == end)
+		status = "no_selection";
+	else
+		status = "selection";
+
+	json_builder_begin_object(b);
+	json_builder_set_member_name(b, "window");
+	json_builder_add_int_value(b, sr->window);
+	json_builder_set_member_name(b, "status");
+	json_builder_add_string_value(b, status);
+	json_builder_set_member_name(b, "text");
+	if (g_strcmp0(status, "selection") == 0) {
+		/* Offsets are on character boundaries (ti_fill_info() pulls
+		 * them back), and the text was checked as UTF-8 there, so
+		 * the span is valid UTF-8 as cut. */
+		g_autofree gchar *span = g_strndup(info->text + start,
+		                                   end - start);
+
+		json_builder_add_string_value(b, span);
+	} else {
+		json_builder_add_null_value(b);
+	}
+	/* FALSE when the field may be longer than the protocol's window
+	 * onto it, so a selection reaching its edge may be cut */
+	json_builder_set_member_name(b, "complete");
+	json_builder_add_boolean_value(b, info->status != GOWL_TEXT_FIELD_OK
+	                                  || info->complete);
+	json_builder_end_object(b);
+
+	gowl_ipc_reply_return(sr->reply, json_builder_get_root(b));
+	g_free(sr);
+}
+
+/*
+ * window.selection: the text selected in a window's focused field,
+ * through text-input-v3 -- no keys typed, no clipboard touched.  Text
+ * input reaches the focused window and no other, so any other window is
+ * refused rather than answered "no field".  The read may wait on the
+ * application (gowl enters its text input when no input method runs),
+ * so the answer is deferred and sent when the application has spoken,
+ * or after GOWL_TEXT_COMMIT_WAIT_MS-scale silence as "no_field".
+ */
+static JsonNode *
+m_window_selection(GowlIpc *ipc, const GowlIpcCaller *caller,
+                   JsonObject *p, gpointer data, GError **error)
+{
+	g_autoptr(GowlCompositor) self = comp_get(data, error);
+	GowlClient *c;
+	SelectionRead *sr;
+	GowlIpcReply *reply;
+	GowlTextCommitResult res;
+
+	(void)caller;
+	if (self == NULL || refuse_locked(self, error))
+		return NULL;
+	c = param_window(self, p, "id", TRUE, error);
+	if (c == NULL)
+		return NULL;
+	if (c != gowl_compositor_get_focused_client(self)) {
+		g_set_error(error, GOWL_IPC_ERROR, GOWL_IPC_ERROR_REFUSED,
+		            "window %u does not have the keyboard focus, and "
+		            "text input reaches only the focused window",
+		            c->id);
+		return NULL;
+	}
+
+	reply = gowl_ipc_defer(ipc, error);
+	if (reply == NULL)
+		return NULL;
+	sr = g_new0(SelectionRead, 1);
+	sr->reply = reply;
+	sr->window = c->id;
+
+	/* SENT has run the callback already, PENDING runs it later; only
+	 * UNAVAILABLE leaves the answer to us. */
+	res = gowl_compositor_read_text_field(self, c, selection_on_read, sr);
+	if (res == GOWL_TEXT_COMMIT_UNAVAILABLE) {
+		GowlTextFieldInfo none;
+
+		memset(&none, 0, sizeof none);
+		none.status = GOWL_TEXT_FIELD_NO_FIELD;
+		selection_on_read(&none, sr);
+	}
+	return NULL;
+}
+
 /* ── stage.* and the staged-window methods (gowl-stage.c) ─────────── */
 
 /* A staged window by explicit id: staging methods never default to the
@@ -4159,6 +4297,9 @@ static const MethodDef method_defs[] = {
 	  "{ok}", m_window_send_key },
 	{ "window.screenshot", "Save a window as a PNG", p_win_shot,
 	  "{path, width, height}", m_window_screenshot },
+	{ "window.selection", "The text selected in the focused window's "
+	  "focused field (text-input-v3; refuses passwords)", p_win_def,
+	  "{window, status, text, complete}", m_window_selection },
 
 	{ "stage.list", "The staged windows: on no screen, still running",
 	  p_none, "[window + stage{width, height, ready, note}]", m_stage_list },

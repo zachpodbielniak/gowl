@@ -255,7 +255,7 @@ A response:
 {"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"no window 99","data":{"method":"window.get"}}}
 #+end_src
 
-*Ordering.* Requests on one connection are answered in the order they were sent. A request's own events are pushed *while it runs*, so on a subscribed connection they arrive *before* its response: read lines until the one with your =id=, keeping any =event= notifications you pass. Two connections are independent: a subscriber on one connection and a controller on another is the simplest arrangement for a long-running program.
+*Ordering.* Requests on one connection are answered in the order they were sent, with one exception: a method that has to wait on an application (today only =window.selection=) answers when the application has spoken, and the requests after it are answered meanwhile. Match replies by =id=, as JSON-RPC intends; a client that sends one request at a time never sees the difference. A request's own events are pushed *while it runs*, so on a subscribed connection they arrive *before* its response: read lines until the one with your =id=, keeping any =event= notifications you pass. Two connections are independent: a subscriber on one connection and a controller on another is the simplest arrangement for a long-running program.
 
 *Half-close.* A client that sends its requests and shuts down its writing side (=shutdown(fd, SHUT_WR)=, what =socat= does at end of input) still gets every reply: they were queued as each line was read, the server finishes sending them and then closes. A *subscribed* connection that half-closes stays open for its events until it hangs up.
 
@@ -409,6 +409,7 @@ The window object:
 | =window.type_text=       | =id?=, =text=                                                            | ={sent}=        |
 | =window.send_key=        | =id?=, =key= (="Ctrl+c"=, ="Return"=)                                     | ={ok}=          |
 | =window.screenshot=      | =id?=, =path= (absolute): a staged window is a render of its own stage, popups and GPU buffers included | ={path, width, height}= |
+| =window.selection=       | =id?= (the focused window; any other is refused): the text selected in its focused field, read over text-input-v3; see [[#window-selection][below]] | ={window, status, text, complete}= |
 | =stage.list=             |                                                                          | =[window]=, each with =stage={width, height, ready, note}= |
 | =window.stage=           | =id?=, =width?=, =height?= (64..4000; default its size)                   | window + =stage=: off the screen, still running |
 | =window.present=         | =id= (staged), =monitor?=                                                | window: on that output's tags, focused |
@@ -640,6 +641,37 @@ Beside the wire protocol, every module answers its own text commands on the same
 - =menu-filter TEXT= --- open the Super+space menu with TEXT already typed (=menu-filter := is the emoji search, =menu-filter ;= the sticker search);
 - =menu-state= --- what the card shows, including the sticker grid's columns and cursor ([[file:stickers.org::#stickers-grid][Stickers: the thumbnail grid]]).
 
+** =window.selection=
+:PROPERTIES:
+:CUSTOM_ID: window-selection
+:END:
+
+What is selected in the focused window's focused text field, for a program that wants to act on "this" -- a pointed question, a lookup -- without the user copying it first.  It is read the way an input method reads a field: through text-input-v3's surrounding text, which the application reports with its cursor and selection.  No key is typed and the clipboard is not touched, so nothing in the application changes; when no input method is running gowl enters the window's text input for the read and leaves it again (=gowl_compositor_read_text_field()=, the same reader the cmacs AI field commands use).
+
+The answer:
+
+| member     | meaning |
+|------------+---------|
+| =window=   | the window read |
+| =status=   | =selection=; =no_selection= (a field with only a caret); =no_text= (a field that does not say what it holds); =no_field= (nothing that takes text has the focus, or the application did not answer within =GOWL_TEXT_COMMIT_WAIT_MS=, 250 ms) |
+| =text=     | the selected text with =selection=, else =null=.  Only the selected span is sent, never the rest of the field |
+| =complete= | =false= when the field may be longer than the protocol's 4000-byte window onto it, so a selection reaching that edge may be cut |
+
+It refuses (=-32002=):
+
+- a window other than the focused one: text input reaches only the focused window, so answering =no_field= would claim to have looked;
+- a field whose content purpose is a password or a PIN, or whose hints say hidden or sensitive text (a card number, a one-time code).  The field's kind arrives in the same commit as its text, and the check is made before the text is looked at; the refusal carries none of it;
+- while the session is locked.
+
+The answer waits on the application, so it is *deferred*: the method returns at once, the reply follows when the application has answered (usually within a frame), and other requests on the connection are answered meanwhile.  A deferred method needs a lone request on the socket: inside a batch, as a notification, or through =gowl_ipc_call()= it is refused with =-32003=, because each of those needs the answer before the call returns.  A connection may be owed at most 16 answers at once (=GOWL_IPC_MAX_DEFERRED=).
+
+#+begin_src sh
+gowl-msg -j window.selection
+# {"window": 7, "status": "selection", "text": "brave", "complete": true}
+#+end_src
+
+=tests/test-ipc-selection.c= drives it against a real text-input client: the span alone, each protected kind refused without its text, an unfocused window, batches and in-process calls, out-of-order replies by id, and a connection that leaves before its answer.
+
 ** Under =cmacs --gowl=
 :PROPERTIES:
 :CUSTOM_ID: wire-protocol-cmacs
@@ -672,5 +704,7 @@ gowl_ipc_register_method(gowl_compositor_get_ipc(compositor),
 #+end_src
 
 The method receives its params already checked -- every member declared, of its declared type, nulls removed -- and returns a =JsonNode= (transfer full) or sets a =GOWL_IPC_ERROR= error, whose code goes on the wire as is. =gowl_ipc_push_json_event()= sends an event to JSON subscribers only; =gowl_ipc_wants_event()= says whether anybody would receive one, for an event that costs something to compute; =gowl_ipc_declare_event()= lists it in =rpc.discover=; =gowl_ipc_call()= runs a method in process, through the same check, for tests and embedders. Name methods =namespace.verb=, take windows as =id= and outputs as =monitor=, and unregister them (=gowl_ipc_unregister_method()=) when the module deactivates.
+
+A method that must wait -- on an application, a child, a timer -- calls =gowl_ipc_defer()= and returns =NULL= with no error; it later answers exactly once with =gowl_ipc_reply_return()= or =gowl_ipc_reply_return_error()=, on the compositor's thread.  The reply names its connection by serial and holds the server weakly, so an answer for a connection or a server that has gone is dropped.  =gowl_ipc_defer()= refuses inside a batch, a notification or =gowl_ipc_call()=; a method that can answer without waiting should, and fall back to an error there.  =window.selection= (=m_window_selection()= in =src/ipc/gowl-ipc-methods.c=) is the worked example.
 
 The =hotkey= module is a worked example (=modules/hotkey/gowl-module-hotkey.c=, =methods_install()=).  A module that loads before the IPC server exists --- under cmacs the server starts when =gowl-start-ipc= runs --- connects to the compositor's =ipc-changed= signal, emitted by =gowl_compositor_set_ipc()= whenever the server is installed or replaced, and registers its methods then.

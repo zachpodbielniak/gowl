@@ -51,6 +51,7 @@
 | `window.type_text` | `id?`, `text` | `{sent}` |
 | `window.send_key` | `id?`, `key` ("Ctrl+c") | `{ok}` |
 | `window.screenshot` | `id?`, `path` (absolute) | `{path, width, height}` |
+| `window.selection` | `id?` (focused only; others refused) | `{window, status, text, complete}`: `status` is `selection`, `no_selection`, `no_text` or `no_field`; `text` is the selected span only. Refuses password, PIN, hidden and sensitive fields. Answered later (deferred), so not in a batch |
 
 ## Layout
 

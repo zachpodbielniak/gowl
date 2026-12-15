@@ -120,6 +120,16 @@ typedef struct {
 G_GNUC_UNUSED static gboolean rig_text_input;
 /* ...that never enables it: a window with no text field focused */
 G_GNUC_UNUSED static gint rig_text_input_refuse;
+/* What the field says it holds when it enables (set before rig_up()):
+   with rig_text_surrounding non-NULL it reports that text, cursor and
+   anchor (bytes); rig_text_purpose and rig_text_hint are its content
+   type.  All zero/NULL is a plain field that says nothing about its
+   text, as before. */
+G_GNUC_UNUSED static const gchar *rig_text_surrounding;
+G_GNUC_UNUSED static gint rig_text_cursor;
+G_GNUC_UNUSED static gint rig_text_anchor;
+G_GNUC_UNUSED static guint rig_text_purpose;
+G_GNUC_UNUSED static guint rig_text_hint;
 
 G_GNUC_UNUSED static struct wl_buffer *
 make_buffer(
@@ -420,9 +430,11 @@ ti_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
 	c->ti_enabled = window_of(c, surface);
 	g_mutex_unlock(&c->lock);
 	zwp_text_input_v3_enable(ti);
-	zwp_text_input_v3_set_content_type(ti,
-		ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
-		ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+	if (rig_text_surrounding != NULL)
+		zwp_text_input_v3_set_surrounding_text(ti, rig_text_surrounding,
+			rig_text_cursor, rig_text_anchor);
+	zwp_text_input_v3_set_content_type(ti, rig_text_hint,
+		rig_text_purpose);
 	zwp_text_input_v3_commit(ti);
 }
 

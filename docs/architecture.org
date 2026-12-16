@@ -336,6 +336,19 @@ unmodified X11 applications run inside the session.
   X display name (e.g. =:1=).  =DISPLAY= is re-asserted after the nested
   libdecor/GTK setup, which can perturb the environment, so children
   reliably inherit gowl's own X server rather than a parent session's.
+- The seat is handed to the window manager again on *every* start of
+  that X server, in =on_xwayland_ready=, not once at creation.  Lazy
+  Xwayland exits ten seconds after its last X11 client leaves, and
+  wlroots' =xwm_destroy()= then calls =wlr_xwayland_set_seat(xwayland,
+  NULL)=, so the window manager of the next Xwayland would have no seat.
+  An xwm without a seat bridges no clipboard in either direction, and
+  says nothing: before this, every X11 copy after a session's first
+  idle spell (Bitwarden's copy button, Steam, wine) reported success and
+  pasted nothing into any Wayland window.  The clipboard bridge itself
+  is wlroots' and has one rule worth knowing: an X11 copy reaches the
+  Wayland clipboard, and an X11 paste reads it, only while an X11 window
+  has the keyboard.  =tests/test-x11-clipboard.c= copies both ways
+  across a real restart (about fifteen seconds).
 - X11 windows are represented by the same =GowlClient= type as XDG
   toplevels.  A client is an X11 surface when =xwayland_surface= is
   non-=NULL=; the =client_is_x11()= / =client_surface()= accessors and

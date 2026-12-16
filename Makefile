@@ -727,10 +727,12 @@ $(OBJDIR)/tests/test-protocols.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags 
 # Xwayland: it maps a toplevel and an override-redirect menu over it,
 # drives the pointer onto the menu, and asks the X server who has the
 # keyboard.  test-x11-unmanaged-decoration flips windows' override-
-# redirect bit around map and unmap with roundcorners loaded.  Without
+# redirect bit around map and unmap with roundcorners loaded.
+# test-x11-clipboard copies both ways across a lazy Xwayland restart
+# (about fifteen seconds: it waits out Xwayland's idle exit).  Without
 # xcb they build as a skip.
-X11_TESTS := $(OUTDIR)/test-x11-popup-focus $(OUTDIR)/test-x11-windows $(OUTDIR)/test-x11-unmanaged-decoration $(OUTDIR)/test-broadcast-x11
-X11_TEST_OBJS := $(OBJDIR)/tests/test-x11-popup-focus.o $(OBJDIR)/tests/test-x11-windows.o $(OBJDIR)/tests/test-x11-unmanaged-decoration.o $(OBJDIR)/tests/test-broadcast-x11.o
+X11_TESTS := $(OUTDIR)/test-x11-popup-focus $(OUTDIR)/test-x11-windows $(OUTDIR)/test-x11-unmanaged-decoration $(OUTDIR)/test-broadcast-x11 $(OUTDIR)/test-x11-clipboard
+X11_TEST_OBJS := $(OBJDIR)/tests/test-x11-popup-focus.o $(OBJDIR)/tests/test-x11-windows.o $(OBJDIR)/tests/test-x11-unmanaged-decoration.o $(OBJDIR)/tests/test-broadcast-x11.o $(OBJDIR)/tests/test-x11-clipboard.o
 $(X11_TEST_OBJS): tests/x11-rig.h
 # test-broadcast-x11 also loads the real broadcast.so.
 $(OUTDIR)/test-broadcast-x11: $(OUTDIR)/modules/broadcast.so

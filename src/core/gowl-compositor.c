@@ -19082,8 +19082,22 @@ on_new_xwayland_surface(struct wl_listener *listener, void *data)
 /**
  * on_xwayland_ready:
  *
- * Emitted once the XWayland server is up and its display name is
- * final.  Publish DISPLAY so X11 children launched from gowl find it.
+ * Emitted every time the XWayland server is up -- the first time, and
+ * again after each lazy restart -- and its display name is final.
+ * Publish DISPLAY so X11 children launched from gowl find it, and hand
+ * the new window manager the seat.
+ *
+ * The seat has to be handed over again on every start, not once at
+ * creation.  Lazy Xwayland exits ten seconds after its last X client
+ * leaves, and wlroots' xwm_destroy() then calls
+ * wlr_xwayland_set_seat(xwayland, NULL): the wlr_xwayland forgets the
+ * seat for good, so the next xwm it creates has none.  An xwm without
+ * a seat bridges no clipboard in either direction -- an X11 copy never
+ * reaches a Wayland window, and a Wayland copy never reaches an X11
+ * one -- and says nothing about it.  That was every X11 copy after the
+ * first idle spell of a session: Bitwarden, Steam, wine, all of them.
+ * Setting it again here also makes the new xwm take X ownership of
+ * whatever is on the Wayland clipboard at that moment.
  */
 static void
 on_xwayland_ready(struct wl_listener *listener, void *data)
@@ -19092,6 +19106,10 @@ on_xwayland_ready(struct wl_listener *listener, void *data)
 
 	self = wl_container_of(listener, self, xwayland_ready);
 	(void)data;
+
+	if (self->xwayland != NULL && self->wlr_seat != NULL
+	    && self->xwayland->seat != self->wlr_seat)
+		wlr_xwayland_set_seat(self->xwayland, self->wlr_seat);
 
 	if (self->xwayland != NULL && self->xwayland->display_name != NULL) {
 		setenv("DISPLAY", self->xwayland->display_name, 1);

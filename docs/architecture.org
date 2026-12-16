@@ -507,7 +507,10 @@ Three things this needs from the compositor, each of which was missing:
   fields are neither read nor written while locked
   (=gowl_compositor_read_text_field()= / =replace_text()= refuse; an
   IME commit reaches only a lock surface), and a new window capture
-  (ext-image-copy-capture of a toplevel) is refused.
+  (ext-image-copy-capture of a toplevel) is refused with a stopped
+  session.  A window capture already running when the session locks is
+  ENDED by the lock: see /Window captures end at the lock/ under Screen
+  Sharing (=tests/test-capture-lock.c=).
   Module pointer handlers hear no motion and no wheel while
   locked, as they already heard no buttons: a wheel hotkey is a desktop
   action. =tests/test-pointer-grab.c= (=/pointer-grab/locked-...=,
@@ -710,6 +713,50 @@ it always provides monitor capture, and adds window capture on 0.20+.
 It reports a =GowlCaptureCapability= bitmask, surfaces sources as the
 =GowlCaptureSource= boxed type (kind/id/title/app_id), and emits
 =source-added= / =source-removed= as windows map and unmap.
+
+*** Window captures end at the lock
+
+A window capture source renders the window's own scene tree, not the
+output, so the lock -- which hides the window on screen and nothing
+else -- does not hide it from a capture.  Before gowl 0.8.3 a share
+started before the lock (a Zoom or Meet window share, OBS) went on
+streaming the locked-away window to whoever was watching, and wlroots
+0.20 has no call that ends a capture session from the compositor side.
+
+So a client never holds the scene-node source itself.  It holds a
+=CaptureGate=: a source of gowl's own (built on the public
+=wlr/interfaces/wlr_ext_image_capture_source_v1.h= interface) that
+forwards =start=, =stop=, =request_frame= and =copy_frame= to the
+scene-node source and re-emits its frames and constraint changes.
+Because gowl owns the gate it can end it: =wlr_ext_image_capture_source_v1_finish()=
+emits the gate's destroy signal, on which wlroots destroys every session
+on it -- a frame in flight fails with =stopped=, the session is told
+=stopped=, and source objects the client still holds go inert.
+
+=gowl_compositor_notify_lock_state()= -- the one place all four lock
+routes (built-in lock and unlock, a lock client arriving and leaving)
+pass through -- calls =gowl_capture_wlroots_stop_window_captures()= on
+every lock and logs =lock: stopped N window capture(s)=.  The share does
+not resume at unlock; the user starts it again.  Monitor captures are
+untouched: they capture the output, which shows the lock.
+
+The scene-node source behind an ended gate has no public destroy and
+lives until its window's tree goes, as it always did; with every start
+balanced it has disabled its output and renders nothing.
+
+A request refused (while locked, or for a window that cannot be
+resolved) is answered with an inert source
+(=..._request_accept(request, NULL)=), so a session on it is stopped at
+once.  It used to be left unanswered, and the client's next request on
+an id that never came to exist was a protocol error that disconnected
+it -- the portal, with every share it carried.
+
+=tests/test-capture-lock.c= is a real client in a headless compositor
+doing what =xdg-desktop-portal-wlr= does: it maps a window, captures it
+until a frame arrives, keeps a frame in flight, and the session locks.
+The session must be stopped, the frame failed with =stopped=, and no
+frame delivered after; a capture asked for under the lock must be
+stopped without a protocol error.
 
 Screen capture for apps (Zoom, OBS, browsers) goes through gowl's own
 backend, =tools/xdg-desktop-portal-gowl= (below), with

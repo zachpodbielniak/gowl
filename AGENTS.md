@@ -541,6 +541,16 @@ tests. These assert invariants no unit test can reach:
   only by learn_feed(), which refuses synthetic input, denied windows
   and terminals
 
+> **Xwayland restarts; hand it the seat every time.** Xwayland is lazy:
+> it exits ten seconds after its last X11 client, and wlroots'
+> `xwm_destroy()` clears the `wlr_xwayland`'s seat
+> (`wlr_xwayland_set_seat(xwayland, NULL)`). `on_xwayland_ready` sets it
+> again on every start; anything else gowl configures on the
+> `wlr_xwayland` belongs there too, not only at creation. Without the
+> seat the new xwm bridges no clipboard either way and logs nothing --
+> X11 copies "worked" and pasted nothing for the rest of the session
+> (`tests/test-x11-clipboard.c`).
+
 > **A key into a window without focus: Wayland by the seat, X11 by X
 > focus, confirmed.** `gowl_compositor_deliver_key()` is the one way in
 > (`src/core/gowl-client-input.c`; macros' targeted sends use it for X11

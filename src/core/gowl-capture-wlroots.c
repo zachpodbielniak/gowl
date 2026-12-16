@@ -36,6 +36,20 @@
  * updated on title/app_id change, and destroyed on unmap.  When a client
  * requests to capture a toplevel, we look up the owning client's scene
  * tree and hand wlroots a scene-node capture source for it.
+ *
+ * Window sources are GATED.  The client never holds the scene-node
+ * source itself: it holds a small source of ours (CaptureGate) that
+ * forwards start/stop/frames/copies to the scene-node source.  A
+ * scene-node source renders the window's own scene tree, so it goes on
+ * showing the window after the session locks and the lock hides it --
+ * and wlroots gives a compositor no way to end one short of destroying
+ * the window's tree.  A source we own we can end: finishing it emits
+ * its destroy signal, on which wlroots stops every session on it (the
+ * client gets `stopped', a frame in flight fails with `stopped').  So
+ * locking ends every gate (gowl_capture_wlroots_stop_window_captures,
+ * called from gowl_compositor_notify_lock_state, which every lock route
+ * goes through) and a share started before the lock goes dark at the
+ * lock instead of streaming the hidden window behind it.
  */
 
 #include "gowl-capture-wlroots.h"
@@ -43,10 +57,15 @@
 #include "gowl-wlroots-compat.h"
 #include "core/gowl-client.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_ext_image_capture_source_v1.h>
 
 #if GOWL_HAVE_CAPTURE_WINDOW
+#include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
+#include <wlr/render/drm_format_set.h>
 #include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #endif
@@ -68,6 +87,10 @@ struct _GowlCaptureWlroots {
 
 	/* GowlClient* -> struct wlr_ext_foreign_toplevel_handle_v1* */
 	GHashTable *handles;
+
+	/* CaptureGate*: every window source handed to a client and not yet
+	 * ended.  Owned here; see the gate section below. */
+	GList *gates;
 #endif
 };
 
@@ -81,6 +104,261 @@ G_DEFINE_TYPE_WITH_CODE(GowlCaptureWlroots, gowl_capture_wlroots, G_TYPE_OBJECT,
  * Window-capture machinery (wlroots >= 0.20)
  * ------------------------------------------------------------------ */
 #if GOWL_HAVE_CAPTURE_WINDOW
+
+/* ------------------------------------------------------------------ *
+ * Capture gates: window sources the compositor can end
+ * ------------------------------------------------------------------ */
+
+/*
+ * A window capture source as the client sees it.  Every call wlroots'
+ * image-copy-capture session makes on it is forwarded to @inner, the
+ * scene-node source that does the rendering, and @inner's frames and
+ * constraint changes are re-emitted on @base.  The gate exists so that
+ * gowl owns the object the sessions are attached to, and can therefore
+ * end them (see the file comment).
+ */
+typedef struct {
+	struct wlr_ext_image_capture_source_v1  base;
+
+	/* The scene-node source.  NULL once it has gone (its window's tree
+	 * was destroyed), which ends the gate in the same turn. */
+	struct wlr_ext_image_capture_source_v1 *inner;
+
+	/* Borrowed: the provider owns the gate. */
+	GowlCaptureWlroots *owner;
+
+	/* start() calls forwarded to @inner and not yet balanced by a
+	 * stop(): the scene-node source counts its starts, and one left
+	 * standing would keep it rendering the window for nobody. */
+	gint started;
+
+	struct wl_listener inner_destroy;
+	struct wl_listener inner_constraints;
+	struct wl_listener inner_frame;
+} CaptureGate;
+
+static void gate_end(CaptureGate *gate);
+
+/*
+ * Copy @inner's buffer constraints onto the gate.  The gate's own copies
+ * are freed by wlr_ext_image_capture_source_v1_finish(), so they are
+ * deep copies, never @inner's arrays.
+ */
+static void
+gate_sync_constraints(CaptureGate *gate)
+{
+	struct wlr_ext_image_capture_source_v1 *in = gate->inner;
+	size_t i, j;
+
+	if (in == NULL)
+		return;
+
+	gate->base.width  = in->width;
+	gate->base.height = in->height;
+
+	/* SHM formats. */
+	free(gate->base.shm_formats);
+	gate->base.shm_formats = NULL;
+	gate->base.shm_formats_len = 0;
+	if (in->shm_formats_len > 0 && in->shm_formats != NULL) {
+		/* malloc'd, not g_malloc'd: wlroots free()s it. */
+		gate->base.shm_formats = calloc(in->shm_formats_len,
+		                                sizeof(*in->shm_formats));
+		if (gate->base.shm_formats != NULL) {
+			memcpy(gate->base.shm_formats, in->shm_formats,
+			       in->shm_formats_len * sizeof(*in->shm_formats));
+			gate->base.shm_formats_len = in->shm_formats_len;
+		}
+	}
+
+	/* DMA-BUF device and formats, format by format and modifier by
+	 * modifier (wlroots has no public set copy). */
+	gate->base.dmabuf_device = in->dmabuf_device;
+	wlr_drm_format_set_finish(&gate->base.dmabuf_formats);
+	memset(&gate->base.dmabuf_formats, 0, sizeof(gate->base.dmabuf_formats));
+	for (i = 0; i < in->dmabuf_formats.len; i++) {
+		const struct wlr_drm_format *fmt = &in->dmabuf_formats.formats[i];
+
+		for (j = 0; j < fmt->len; j++)
+			wlr_drm_format_set_add(&gate->base.dmabuf_formats,
+			                       fmt->format, fmt->modifiers[j]);
+	}
+}
+
+static void
+gate_start(struct wlr_ext_image_capture_source_v1 *base, bool with_cursors)
+{
+	CaptureGate *gate = wl_container_of(base, gate, base);
+
+	if (gate->inner == NULL || gate->inner->impl->start == NULL)
+		return;
+	gate->started++;
+	gate->inner->impl->start(gate->inner, with_cursors);
+}
+
+static void
+gate_stop(struct wlr_ext_image_capture_source_v1 *base)
+{
+	CaptureGate *gate = wl_container_of(base, gate, base);
+
+	if (gate->inner == NULL || gate->started <= 0)
+		return;
+	gate->started--;
+	if (gate->inner->impl->stop != NULL)
+		gate->inner->impl->stop(gate->inner);
+}
+
+static void
+gate_request_frame(struct wlr_ext_image_capture_source_v1 *base,
+                   bool schedule_frame)
+{
+	CaptureGate *gate = wl_container_of(base, gate, base);
+
+	if (gate->inner != NULL && gate->inner->impl->request_frame != NULL)
+		gate->inner->impl->request_frame(gate->inner, schedule_frame);
+}
+
+/*
+ * The session hands back the very event pointer gate_on_inner_frame()
+ * re-emitted, which is @inner's own (the scene-node source recovers its
+ * buffer from it with wl_container_of), so it is passed through as is.
+ */
+static void
+gate_copy_frame(struct wlr_ext_image_capture_source_v1 *base,
+                struct wlr_ext_image_copy_capture_frame_v1 *frame,
+                struct wlr_ext_image_capture_source_v1_frame_event *event)
+{
+	CaptureGate *gate = wl_container_of(base, gate, base);
+
+	if (gate->inner != NULL && gate->inner->impl->copy_frame != NULL)
+		gate->inner->impl->copy_frame(gate->inner, frame, event);
+}
+
+static const struct wlr_ext_image_capture_source_v1_interface gate_impl = {
+	.start         = gate_start,
+	.stop          = gate_stop,
+	.request_frame = gate_request_frame,
+	.copy_frame    = gate_copy_frame,
+};
+
+static void
+gate_on_inner_frame(struct wl_listener *listener, void *data)
+{
+	CaptureGate *gate = wl_container_of(listener, gate, inner_frame);
+
+	wl_signal_emit_mutable(&gate->base.events.frame, data);
+}
+
+static void
+gate_on_inner_constraints(struct wl_listener *listener, void *data)
+{
+	CaptureGate *gate = wl_container_of(listener, gate, inner_constraints);
+
+	(void)data;
+	gate_sync_constraints(gate);
+	wl_signal_emit_mutable(&gate->base.events.constraints_update, NULL);
+}
+
+/*
+ * The scene-node source is going (its window's tree was destroyed).
+ * Our listeners on it must be off before its finish() returns -- it
+ * asserts its signals are empty -- and nothing may be forwarded to it
+ * from here on, so @inner is cleared before the gate ends.
+ */
+static void
+gate_on_inner_destroy(struct wl_listener *listener, void *data)
+{
+	CaptureGate *gate = wl_container_of(listener, gate, inner_destroy);
+
+	(void)data;
+	wl_list_remove(&gate->inner_destroy.link);
+	wl_list_remove(&gate->inner_constraints.link);
+	wl_list_remove(&gate->inner_frame.link);
+	wl_list_init(&gate->inner_destroy.link);
+	wl_list_init(&gate->inner_constraints.link);
+	wl_list_init(&gate->inner_frame.link);
+	gate->inner = NULL;
+	gate->started = 0;
+	gate_end(gate);
+}
+
+/*
+ * Wrap @inner in a new gate the provider tracks.  Returns NULL on
+ * allocation failure (the caller then refuses the request).
+ */
+static CaptureGate *
+gate_new(GowlCaptureWlroots *self, struct wlr_ext_image_capture_source_v1 *inner)
+{
+	CaptureGate *gate;
+
+	gate = g_try_new0(CaptureGate, 1);
+	if (gate == NULL)
+		return NULL;
+
+	wlr_ext_image_capture_source_v1_init(&gate->base, &gate_impl);
+	gate->inner = inner;
+	gate->owner = self;
+
+	gate->inner_destroy.notify = gate_on_inner_destroy;
+	wl_signal_add(&inner->events.destroy, &gate->inner_destroy);
+	gate->inner_constraints.notify = gate_on_inner_constraints;
+	wl_signal_add(&inner->events.constraints_update, &gate->inner_constraints);
+	gate->inner_frame.notify = gate_on_inner_frame;
+	wl_signal_add(&inner->events.frame, &gate->inner_frame);
+
+	gate_sync_constraints(gate);
+	self->gates = g_list_prepend(self->gates, gate);
+	return gate;
+}
+
+/*
+ * End a gate.  finish() emits the gate's destroy signal, on which
+ * wlroots destroys every session attached to it: each one fails a frame
+ * in flight with `stopped', calls our stop() (balancing its start on
+ * @inner), and sends the client `stopped'.  Source resources the client
+ * still holds are made inert, so a session created from one later is
+ * stopped at once.
+ *
+ * The scene-node source itself is left to wlroots: it has no public
+ * destroy and lives until its window's tree goes.  With every start
+ * balanced it has disabled its output and renders nothing.
+ */
+static void
+gate_end(CaptureGate *gate)
+{
+	GowlCaptureWlroots *self = gate->owner;
+
+	self->gates = g_list_remove(self->gates, gate);
+
+	wlr_ext_image_capture_source_v1_finish(&gate->base);
+
+	/* Defensive: every session balanced its start in finish(). */
+	while (gate->inner != NULL && gate->started > 0)
+		gate_stop(&gate->base);
+
+	if (gate->inner != NULL) {
+		wl_list_remove(&gate->inner_destroy.link);
+		wl_list_remove(&gate->inner_constraints.link);
+		wl_list_remove(&gate->inner_frame.link);
+	}
+	g_free(gate);
+}
+
+/*
+ * End every gate, i.e. every window capture source a client holds.
+ * Returns how many there were.
+ */
+static guint
+gates_end_all(GowlCaptureWlroots *self)
+{
+	guint n = 0;
+
+	while (self->gates != NULL) {
+		gate_end((CaptureGate *)self->gates->data);
+		n++;
+	}
+	return n;
+}
 
 /*
  * A client asked to capture a specific toplevel.  Find the GowlClient
@@ -104,13 +382,11 @@ on_toplevel_capture_request(struct wl_listener *listener, void *data)
 
 	/* Not while the session is locked: a window source renders the
 	 * window's own scene tree, past the lock screen, so a capture
-	 * started now would show what the lock hides.  Left unaccepted,
-	 * the client gets a stopped source.  (A stream started before the
-	 * lock is wlroots' to end -- it offers no way to stop a scene-node
-	 * source short of destroying the window's tree.) */
+	 * started now would show what the lock hides.  (One started before
+	 * the lock was ended by it: gowl_capture_wlroots_stop_window_captures.) */
 	if (self->compositor != NULL && self->compositor->locked) {
 		g_debug("capture: window capture refused while locked");
-		return;
+		goto refuse;
 	}
 
 	/* Reverse-map the requested handle back to its GowlClient. */
@@ -133,14 +409,33 @@ on_toplevel_capture_request(struct wl_listener *listener, void *data)
 				self->compositor->allocator,
 				self->compositor->renderer);
 			if (source != NULL) {
-				wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(
-					request, source);
-				return;
+				CaptureGate *gate = gate_new(self, source);
+
+				/* On failure the scene-node source is left to
+				 * wlroots, which ends it with the window. */
+				if (gate != NULL) {
+					if (!wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(
+						request, &gate->base))
+						gate_end(gate);
+					return;
+				}
 			}
 		}
 	}
 
 	g_debug("capture: could not resolve toplevel capture request");
+
+refuse:
+	/*
+	 * The request carries a new_id the client is already using, so it
+	 * must get SOME object: left unanswered, the id never exists, and
+	 * the client's next request on it (the portal's create_session) is
+	 * a protocol error that disconnects the client.  Accepting with no
+	 * source makes an inert one, and a session on an inert source is
+	 * told `stopped' at once -- the refusal the client can understand.
+	 */
+	wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(
+		request, NULL);
 }
 
 /* Create (or refresh) the foreign-toplevel handle for a client. */
@@ -387,6 +682,10 @@ gowl_capture_wlroots_finalize(GObject *object)
 #if GOWL_HAVE_CAPTURE_WINDOW
 	GowlCaptureWlroots *self = GOWL_CAPTURE_WLROOTS(object);
 
+	/* End the gates while their scene-node sources still exist: a gate
+	 * outliving us would keep listeners on them that nothing removes. */
+	gates_end_all(self);
+
 	/* Handles are owned by wlroots and torn down with the display; we
 	 * just drop our tracking table. */
 	if (self->handles != NULL) {
@@ -434,4 +733,45 @@ gowl_capture_wlroots_new(gpointer compositor)
 	self->compositor = (GowlCompositor *)compositor;
 
 	return GOWL_CAPTURE_PROVIDER(self);
+}
+
+/**
+ * gowl_capture_wlroots_stop_window_captures:
+ * @self: a #GowlCaptureWlroots
+ *
+ * Ends every window capture source a client holds: every session on
+ * one is told `stopped' and a frame in flight fails.  Monitor captures
+ * are untouched -- they capture the output, which shows the lock.
+ *
+ * Returns: how many window sources were ended (0 when built against
+ *          wlroots without window capture).
+ */
+guint
+gowl_capture_wlroots_stop_window_captures(GowlCaptureWlroots *self)
+{
+	g_return_val_if_fail(GOWL_IS_CAPTURE_WLROOTS(self), 0);
+
+#if GOWL_HAVE_CAPTURE_WINDOW
+	return gates_end_all(self);
+#else
+	return 0;
+#endif
+}
+
+/**
+ * gowl_capture_wlroots_get_n_window_captures:
+ * @self: a #GowlCaptureWlroots
+ *
+ * Returns: how many window capture sources clients hold right now.
+ */
+guint
+gowl_capture_wlroots_get_n_window_captures(GowlCaptureWlroots *self)
+{
+	g_return_val_if_fail(GOWL_IS_CAPTURE_WLROOTS(self), 0);
+
+#if GOWL_HAVE_CAPTURE_WINDOW
+	return g_list_length(self->gates);
+#else
+	return 0;
+#endif
 }

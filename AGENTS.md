@@ -541,6 +541,18 @@ tests. These assert invariants no unit test can reach:
   only by learn_feed(), which refuses synthetic input, denied windows
   and terminals
 
+> **A window capture is a CaptureGate, and the lock ends them all.** A
+> toplevel capture source renders the window's own scene tree, so it
+> sees past the lock; wlroots cannot end a capture session from the
+> compositor. Clients therefore get gowl's proxy source
+> (`CaptureGate`, `src/core/gowl-capture-wlroots.c`), never the
+> scene-node one, and `gowl_compositor_notify_lock_state()` ends every
+> gate on lock (sessions get `stopped`). Never hand a client a
+> scene-node source directly, and never leave a capture request
+> unanswered -- answer a refusal with `request_accept(request, NULL)`,
+> or the client's next request is a protocol error
+> (`tests/test-capture-lock.c`).
+
 > **Xwayland restarts; hand it the seat every time.** Xwayland is lazy:
 > it exits ten seconds after its last X11 client, and wlroots'
 > `xwm_destroy()` clears the `wlr_xwayland`'s seat

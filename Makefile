@@ -650,6 +650,38 @@ $(OBJDIR)/tests/test-lock-input.o: ext-session-lock-v1-client-protocol.h
 $(OUTDIR)/test-lock-input: TEST_LDFLAGS += $(OBJDIR)/tests/ext-session-lock-v1-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
 $(OBJDIR)/tests/test-lock-input.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
 
+# test-capture-lock is a screen-share client in a headless compositor:
+# it captures a window over ext-image-copy-capture, the session locks,
+# and the share has to be stopped (gowl#387 / VENTURE #387).  The three
+# capture protocols' client code is generated for the test alone.
+CAPTURE_LOCK_XML_DIR := $(WAYLAND_PROTOCOLS_DIR)/staging
+CAPTURE_LOCK_PROTO := $(OBJDIR)/tests/xdg-shell-protocol.o \
+                      $(OBJDIR)/tests/ext-foreign-toplevel-list-v1-protocol.o \
+                      $(OBJDIR)/tests/ext-image-capture-source-v1-protocol.o \
+                      $(OBJDIR)/tests/ext-image-copy-capture-v1-protocol.o
+$(OUTDIR)/test-capture-lock: $(CAPTURE_LOCK_PROTO)
+$(OBJDIR)/tests/test-capture-lock.o: xdg-shell-client-protocol.h \
+                                     ext-foreign-toplevel-list-v1-client-protocol.h \
+                                     ext-image-capture-source-v1-client-protocol.h \
+                                     ext-image-copy-capture-v1-client-protocol.h
+$(OUTDIR)/test-capture-lock: TEST_LDFLAGS += $(CAPTURE_LOCK_PROTO) $(shell $(PKG_CONFIG) --libs wayland-client)
+$(OBJDIR)/tests/test-capture-lock.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+ext-foreign-toplevel-list-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header $(CAPTURE_LOCK_XML_DIR)/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml $@
+ext-foreign-toplevel-list-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code $(CAPTURE_LOCK_XML_DIR)/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml $@
+ext-image-capture-source-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header $(CAPTURE_LOCK_XML_DIR)/ext-image-capture-source/ext-image-capture-source-v1.xml $@
+ext-image-capture-source-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code $(CAPTURE_LOCK_XML_DIR)/ext-image-capture-source/ext-image-capture-source-v1.xml $@
+ext-image-copy-capture-v1-client-protocol.h:
+	$(WAYLAND_SCANNER) client-header $(CAPTURE_LOCK_XML_DIR)/ext-image-copy-capture/ext-image-copy-capture-v1.xml $@
+ext-image-copy-capture-v1-protocol.c:
+	$(WAYLAND_SCANNER) private-code $(CAPTURE_LOCK_XML_DIR)/ext-image-copy-capture/ext-image-copy-capture-v1.xml $@
+$(OBJDIR)/tests/ext-%-v1-protocol.o: ext-%-v1-protocol.c ext-%-v1-client-protocol.h | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Wno-unused-parameter -c $< -o $@
+
 # test-input-capture-zones is the portal's side of the capture protocol:
 # a real client that watches the zones while outputs rotate and hotplug.
 $(OUTDIR)/test-input-capture-zones: $(OBJDIR)/tests/gowl-input-capture-v1-protocol.o

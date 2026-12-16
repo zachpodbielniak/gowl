@@ -3370,6 +3370,19 @@ gowl_compositor_notify_lock_state(GowlCompositor *self, gboolean locked)
 	if (locked)
 		gowl_compositor_release_pointer_confine(self, "lock");
 
+	/* And ends every window capture: a window source renders the
+	 * window's own tree, so a share started before the lock would go
+	 * on streaming what the lock hides.  Here for the same reason. */
+	if (locked && self->capture_provider != NULL
+	    && GOWL_IS_CAPTURE_WLROOTS(self->capture_provider)) {
+		guint n = gowl_capture_wlroots_stop_window_captures(
+			GOWL_CAPTURE_WLROOTS(self->capture_provider));
+
+		if (n > 0)
+			g_message("lock: stopped %u window capture%s",
+			          n, n == 1 ? "" : "s");
+	}
+
 	g_signal_emit_by_name(self, "lock-changed", locked);
 	if (self->ipc != NULL)
 		gowl_ipc_push_event(self->ipc, "EVENT lock %s",

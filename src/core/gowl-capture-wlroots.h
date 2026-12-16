@@ -49,6 +49,9 @@ G_DECLARE_FINAL_TYPE(GowlCaptureWlroots, gowl_capture_wlroots,
  */
 GowlCaptureProvider *gowl_capture_wlroots_new(gpointer compositor);
 
+guint gowl_capture_wlroots_stop_window_captures   (GowlCaptureWlroots *self);
+guint gowl_capture_wlroots_get_n_window_captures  (GowlCaptureWlroots *self);
+
 G_END_DECLS
 
 #endif /* GOWL_CAPTURE_WLROOTS_H */

@@ -397,7 +397,8 @@ void gowl_compositor_clear_wallpaper_frame (GowlCompositor *self,
  * Displays an externally-produced frame as the lock-screen background, on the
  * session-lock (BLOCK) layer, kept beneath the password UI.  While a lock
  * frame is present the compositor's solid lock backdrop is hidden so the frame
- * shows through.  A no-op on invalid dims, %NULL pixels, or an unknown monitor.
+ * shows through.  A no-op on invalid dims, %NULL pixels, an unknown monitor, or
+ * while the session is not locked.  Unlocking drops every frame.
  */
 void gowl_compositor_push_lock_frame (GowlCompositor *self,
                                       const char     *monitor,

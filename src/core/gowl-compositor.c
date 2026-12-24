@@ -3025,6 +3025,10 @@ gowl_compositor_push_lock_frame(
 
 	g_return_if_fail(GOWL_IS_COMPOSITOR(self));
 
+	/* These sit above every window: a frame that arrives after the unlock
+	 * would cover the desktop until somebody cleared it. */
+	if (!self->locked)
+		return;
 	if (monitor == NULL)
 		return;
 	m = compositor_monitor_by_name(self, monitor);
@@ -3356,6 +3360,9 @@ gowl_compositor_set_locked(
 		self->lock_holder = GOWL_LOCK_HOLDER_NONE;
 		/* Disable locked background */
 		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
+		/* And the producer's last frames, which it would otherwise
+		 * only take back when it next looks. */
+		gowl_compositor_clear_lock_frame(self, NULL);
 		/* Restore the keyboard (a launcher's grab first) and the
 		 * cursor. */
 		lock_restore_input(self);
@@ -3930,6 +3937,7 @@ gowl_compositor_unlock_session(GowlCompositor *self)
 	self->lock_holder = GOWL_LOCK_HOLDER_NONE;
 	if (self->locked_bg != NULL)
 		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
+	gowl_compositor_clear_lock_frame(self, NULL);
 	lock_restore_input(self);
 	gowl_compositor_notify_lock_state(self, FALSE);
 }
@@ -20271,6 +20279,7 @@ on_session_unlock(struct wl_listener *listener, void *data)
 	self->lock_holder = GOWL_LOCK_HOLDER_NONE;
 
 	wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
+	gowl_compositor_clear_lock_frame(self, NULL);
 
 	/* Restore the keyboard (a launcher's grab first) and the cursor. */
 	lock_restore_input(self);

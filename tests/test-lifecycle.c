@@ -1686,6 +1686,47 @@ test_lock_cover_waits_for_every_output(void)
 }
 
 /*
+ * The animated lock frames go with the lock.  They sit above every
+ * window and only their producer (a timer on Emacs's main thread) took
+ * them back, so after an unlock the desktop stayed covered until that
+ * timer came round -- for good if the producer was gone.  Nor is one
+ * taken that was on its way when the session unlocked.
+ */
+static void
+test_lock_frames_go_with_the_lock(void)
+{
+	Rig r;
+	GowlMonitor *m;
+	gint i;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	m = r.comp->monitors->data;
+
+	/* Not locked: nothing to be the background of. */
+	push_full_lock_frame(&r, m);
+	g_assert_null(r.comp->lock_sink);
+
+	/* The module's unlock, and the administrative one. */
+	for (i = 0; i < 2; i++) {
+		gowl_compositor_set_locked(r.comp, TRUE);
+		pump(&r, 20);
+		push_full_lock_frame(&r, m);
+		g_assert_nonnull(r.comp->lock_sink);
+		if (i == 0)
+			gowl_compositor_set_locked(r.comp, FALSE);
+		else
+			gowl_compositor_unlock_session(r.comp);
+		g_assert_false(gowl_compositor_is_locked(r.comp));
+		g_assert_null(r.comp->lock_sink);
+		g_assert_false(r.comp->locked_bg->node.enabled);
+	}
+	rig_down(&r);
+}
+
+/*
  * A lock frame covers its output only where it was pushed.  The cover
  * used to be "a frame exists under that output's name", so rotating,
  * rescaling or moving an output while locked left the backdrop off and
@@ -1998,6 +2039,8 @@ main(int argc, char *argv[])
 	                test_lock_clears_popup_grab);
 	g_test_add_func("/lifecycle/lock-cover-waits-for-every-output",
 	                test_lock_cover_waits_for_every_output);
+	g_test_add_func("/lifecycle/lock-frames-go-with-the-lock",
+	                test_lock_frames_go_with_the_lock);
 	g_test_add_func("/lifecycle/lock-cover-follows-output-resize",
 	                test_lock_cover_follows_output_resize);
 	g_test_add_func("/lifecycle/window-shot-of-rgb565-is-packed",

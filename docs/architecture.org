@@ -3477,7 +3477,9 @@ gboolean gowl_compositor_monitor_bg_covered   (self, monitor);
   =monitor_bg_covered= reports whether a monitor's wallpaper is fully occluded
   by a visible fullscreen client, letting an animated producer pause it.
 - *Lock frames* go on the =BLOCK= (session-lock) layer, kept beneath the
-  password UI; once *every* output in the layout has a lock frame the solid
+  password UI.  They exist only while the session is locked: a push while
+  it is not does nothing, and unlocking, by any path, drops them at once
+  without waiting for the producer.  Once *every* output in the layout has a lock frame the solid
   lock backdrop (=locked_bg=) is hidden so the frames show through
   (=lock_cover_sync()=: an output with none -- plugged in mid-lock, its
   frame cleared for a mode change, or not drawn yet -- keeps the backdrop

@@ -802,6 +802,24 @@ test_config_mistakes_are_counted(void)
 	g_assert_true(isfinite(gowl_config_get_magnifier_step(config)));
 	g_assert_true(isfinite(gowl_config_get_scroll_column_width(config)));
 
+	/* Text that is no number, and YAML's own spelling of NaN, count too;
+	 * a zero, however it is written, does not. */
+	fatal = g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL);
+	{
+		g_autoptr(GowlConfig) numbers = gowl_config_new();
+
+		g_assert_true(load_yaml_from_string(numbers,
+			"magnifier-step: fast\n"
+			"scroll-column-width: .nan\n", &err));
+		g_assert_cmpuint(gowl_config_get_problem_count(numbers), ==, 2);
+		g_assert_true(load_yaml_from_string(numbers,
+			"magnifier-step: 0\n"
+			"shadow-opacity: 0.0\n"
+			"scroll-column-width: 0e0\n", &err));
+		g_assert_cmpuint(gowl_config_get_problem_count(numbers), ==, 0);
+	}
+	g_log_set_always_fatal(fatal);
+
 	/* The unknown action is not bound at all. */
 	binds = gowl_config_get_keybinds(config);
 	for (i = 0; binds != NULL && i < binds->len; i++) {

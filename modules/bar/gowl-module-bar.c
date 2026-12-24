@@ -189,6 +189,7 @@ typedef struct {
 	GowlBarPlugin *plugin;
 	gchar         *spec;
 	GowlBarRegion  region;
+	guint64        seq;            /* the order it was asked for in */
 	GowlBarSlot    slot;          /* filled by the last layout pass */
 	time_t         last_poll;
 	/* The module, for bar_item_free(): a GDestroyNotify gets nothing
@@ -407,6 +408,21 @@ struct _GowlModuleBar {
 	GMutex            inbox_lock;
 	GPtrArray        *inbox_toasts;     /* GowlBarToast*, owned */
 	GPtrArray        *inbox_refresh;    /* GowlBarPlugin*, identity only */
+
+	/*
+	 * Plugins being compiled.  A `.c' plugin is pkg-config and gcc, and
+	 * waiting for those is seconds with the desktop frozen, so they run
+	 * on a thread of their own -- one, which keeps the plugins in the
+	 * order they were named -- and bar_build_poll() loads the result.
+	 * builds_pending and missing are the compositor thread's.
+	 */
+	GThreadPool      *build_pool;
+	GPtrArray        *inbox_builds;     /* BarBuild*, owned, inbox_lock */
+	guint             builds_pending;
+	struct wl_event_source *build_timer;
+	GPtrArray        *missing;          /* BarMissing*, owned */
+	gboolean          replacing;        /* a plugin is being swapped */
+	guint64           next_seq;
 
 	/* Toast ids by caller key (`bar-toast'), so a notification can be
 	   replaced or closed by the id its sender knows it by.  key ->
@@ -1381,6 +1397,7 @@ bar_item_new(GowlModuleBar *self, GowlBarPlugin *plugin, const gchar *spec,
 	item->spec   = g_strdup(spec);
 	item->region = region;
 	item->module = self;
+	item->seq    = self->next_seq++;
 
 	/* Made here, on the compositor thread, before any work for this
 	   plugin can be queued: a worker only ever reads it. */
@@ -4057,6 +4074,79 @@ bar_remove_items_named(GowlModuleBar *self, GHashTable *names)
 	return removed;
 }
 
+/* A widget a list asks for whose plugin is not there yet: still being
+   compiled, or being swapped for a new build. */
+typedef struct {
+	GowlBarInstance *bar;
+	GowlBarRegion    region;
+	gchar           *spec;
+	guint64          seq;     /* where it goes, see BarItem.seq */
+} BarMissing;
+
+static void
+bar_missing_free(gpointer data)
+{
+	BarMissing *m = data;
+
+	g_free(m->spec);
+	g_free(m);
+}
+
+static void
+bar_missing_note(GowlModuleBar *self, GowlBarInstance *bar,
+                 GowlBarRegion region, const gchar *spec, guint64 seq)
+{
+	BarMissing *m = g_new0(BarMissing, 1);
+
+	m->bar    = bar;
+	m->region = region;
+	m->spec   = g_strdup(spec);
+	m->seq    = seq;
+	g_ptr_array_add(self->missing, m);
+}
+
+/* Remember where @name's widgets are, so its new build goes there. */
+static void
+bar_missing_note_items(GowlModuleBar *self, const gchar *name)
+{
+	gint bi;
+	guint i;
+
+	for (bi = 0; bi < GOWL_BAR_POSITION_COUNT; bi++) {
+		GowlBarInstance *bar = &self->bars[bi];
+
+		for (i = 0; i < bar->items->len; i++) {
+			BarItem *item = g_ptr_array_index(bar->items, i);
+
+			if (item->pushed_owned ||
+			    g_strcmp0(gowl_bar_plugin_get_setting(
+			                  item->plugin, "name"), name) != 0)
+				continue;
+			bar_missing_note(self, bar, item->region, item->spec,
+			                 item->seq);
+		}
+	}
+}
+
+/* Stop waiting for @spec in @region, or for all of it with NULL: its
+   list was replaced, or the widget taken off it. */
+static void
+bar_missing_drop(GowlModuleBar *self, GowlBarInstance *bar,
+                 GowlBarRegion region, const gchar *spec)
+{
+	guint i = 0;
+
+	while (i < self->missing->len) {
+		BarMissing *m = g_ptr_array_index(self->missing, i);
+
+		if (m->bar == bar && m->region == region &&
+		    (spec == NULL || strcmp(m->spec, spec) == 0))
+			g_ptr_array_remove_index(self->missing, i);
+		else
+			i++;
+	}
+}
+
 /* A plugin leaving the registry takes every instance of it with it:
    the vtable those instances call through belongs to the entry being
    dropped. */
@@ -4071,6 +4161,8 @@ bar_on_plugin_unloaded(GowlBarRegistry *registry, const gchar *name,
 
 	if (name == NULL)
 		return;
+	if (self->replacing)
+		bar_missing_note_items(self, name);
 	names = g_hash_table_new(g_str_hash, g_str_equal);
 	g_hash_table_add(names, (gpointer)name);
 	bar_remove_items_named(self, names);
@@ -4338,23 +4430,25 @@ bar_apply_remembered_settings(GowlBarInstance *bar, GowlBarPlugin *plugin,
 	}
 }
 
-/* Instantiate one widget spec into @bar's item list. */
-static void
-bar_add_item(GowlModuleBar *self, GowlBarInstance *bar, const gchar *spec,
-             GowlBarRegion region)
+/* Make one widget from its spec, running and in no list yet.  NULL with
+   @unknown set when there is no such plugin; any other failure is said
+   here. */
+static BarItem *
+bar_make_item(GowlModuleBar *self, GowlBarInstance *bar, const gchar *spec,
+              GowlBarRegion region, gboolean *unknown)
 {
 	g_autoptr(GError) error = NULL;
 	GowlBarPlugin *plugin;
-	BarItem *item;
 
-	if (spec == NULL || spec[0] == '\0')
-		return;
-
+	*unknown = FALSE;
 	plugin = gowl_bar_registry_instantiate(self->registry, spec, &error);
 	if (plugin == NULL) {
-		g_warning("gowl-bar: cannot add widget '%s': %s", spec,
-		          error->message);
-		return;
+		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+			*unknown = TRUE;
+		else
+			g_warning("gowl-bar: cannot add widget '%s': %s",
+			          spec, error->message);
+		return NULL;
 	}
 
 	gowl_bar_plugin_set_host(plugin, GOWL_BAR_HOST(self));
@@ -4366,11 +4460,37 @@ bar_add_item(GowlModuleBar *self, GowlBarInstance *bar, const gchar *spec,
 		          (error != NULL) ? error->message : "no reason given");
 		gowl_bar_plugin_set_host(plugin, NULL);
 		g_object_unref(plugin);
-		return;
+		return NULL;
 	}
 
-	item = bar_item_new(self, plugin, spec, region);
-	g_ptr_array_add(bar->items, item);
+	return bar_item_new(self, plugin, spec, region);
+}
+
+static void
+bar_warn_unknown(const gchar *spec)
+{
+	g_warning("gowl-bar: cannot add widget '%s': no bar plugin of that "
+	          "name", spec);
+}
+
+/* Instantiate one widget spec into @bar's item list. */
+static void
+bar_add_item(GowlModuleBar *self, GowlBarInstance *bar, const gchar *spec,
+             GowlBarRegion region)
+{
+	BarItem *item;
+	gboolean unknown;
+
+	if (spec == NULL || spec[0] == '\0')
+		return;
+
+	item = bar_make_item(self, bar, spec, region, &unknown);
+	if (item != NULL)
+		g_ptr_array_add(bar->items, item);
+	else if (unknown && self->builds_pending > 0)
+		bar_missing_note(self, bar, region, spec, self->next_seq++);
+	else if (unknown)
+		bar_warn_unknown(spec);
 }
 
 /* Replace one region's items, keeping the other two intact.  A config
@@ -4384,6 +4504,7 @@ bar_set_region(GowlModuleBar *self, GowlBarInstance *bar,
 	guint i;
 
 	next = g_ptr_array_new_with_free_func(bar_item_free);
+	bar_missing_drop(self, bar, region, NULL);
 
 	for (i = 0; i < bar->items->len; i++) {
 		BarItem *item = g_ptr_array_index(bar->items, i);
@@ -4471,6 +4592,10 @@ bar_region_remove(GowlModuleBar *self, GowlBarInstance *bar,
 
 	parts = g_strsplit_set(spec_list, " \t", -1);
 	next = g_ptr_array_new_with_free_func(bar_item_free);
+	for (i = 0; parts[i] != NULL; i++) {
+		if (parts[i][0] != '\0')
+			bar_missing_drop(self, bar, region, parts[i]);
+	}
 
 	for (i = 0; i < bar->items->len; i++) {
 		BarItem  *item = g_ptr_array_index(bar->items, i);
@@ -4506,6 +4631,188 @@ bar_region_remove(GowlModuleBar *self, GowlBarInstance *bar,
 	bar->items = next;
 
 	bar->anchor = -1;
+}
+
+static void bar_resolve_anchor(GowlBarInstance *bar);
+
+/* Put in the widgets that were waiting for a plugin and can have it
+   now, each where its list has it.  With no more builds to wait for,
+   the rest are not coming. */
+static void
+bar_missing_fill(GowlModuleBar *self)
+{
+	guint i = 0;
+
+	while (i < self->missing->len) {
+		BarMissing *m = g_ptr_array_index(self->missing, i);
+		BarItem *item;
+		gboolean unknown;
+		guint at;
+
+		item = bar_make_item(self, m->bar, m->spec, m->region,
+		                     &unknown);
+		if (item == NULL && unknown && self->builds_pending > 0) {
+			i++;
+			continue;
+		}
+		if (item == NULL && unknown)
+			bar_warn_unknown(m->spec);
+		if (item != NULL) {
+			item->seq = m->seq;
+			for (at = 0; at < m->bar->items->len; at++) {
+				BarItem *other;
+
+				other = g_ptr_array_index(m->bar->items, at);
+				if (other->region == item->region &&
+				    other->seq > item->seq)
+					break;
+			}
+			g_ptr_array_insert(m->bar->items, (gint)at, item);
+
+			/* Indices moved under the anchor and the tooltip */
+			bar_resolve_anchor(m->bar);
+			bar_tip_hide(self);
+			m->bar->laid_out_for = NULL;
+		}
+		g_ptr_array_remove_index(self->missing, i);
+	}
+}
+
+/* One plugin file on its way in. */
+typedef struct {
+	GowlBarRegistry *registry;   /* borrowed: the module waits for the
+	                                pool before it lets go of it */
+	gchar           *path;
+	gchar           *name;       /* what it replaces, or NULL */
+	gchar           *so_path;    /* the result, or @error */
+	GError          *error;
+} BarBuild;
+
+static void
+bar_build_free(gpointer data)
+{
+	BarBuild *b = data;
+
+	g_free(b->path);
+	g_free(b->name);
+	g_free(b->so_path);
+	g_clear_error(&b->error);
+	g_free(b);
+}
+
+/* The build thread: compiles, and touches nothing else of the bar's. */
+static void
+bar_build_run(gpointer data, gpointer user_data)
+{
+	GowlModuleBar *self = user_data;
+	BarBuild *b = data;
+
+	b->so_path = gowl_bar_registry_build_file(b->registry, b->path,
+	                                          &b->error);
+	g_mutex_lock(&self->inbox_lock);
+	g_ptr_array_add(self->inbox_builds, b);
+	g_mutex_unlock(&self->inbox_lock);
+}
+
+/* Register a built plugin, new or (@name) in place of the one there. */
+static gboolean
+bar_plugin_take(GowlModuleBar *self, const gchar *path, const gchar *name,
+                const gchar *so_path, GError **error)
+{
+	gboolean ok;
+
+	self->replacing = TRUE;
+	ok = (name != NULL)
+		? gowl_bar_registry_reload_built(self->registry, name,
+		                                 so_path, error)
+		: gowl_bar_registry_load_built(self->registry, path,
+		                               so_path, error);
+	self->replacing = FALSE;
+	bar_missing_fill(self);
+	return ok;
+}
+
+/* How long a finished build may wait to be noticed */
+#define BAR_BUILD_POLL_MS (50)
+
+/* Take what the build thread has finished (compositor thread). */
+static int
+bar_build_poll(void *data)
+{
+	GowlModuleBar *self = GOWL_MODULE_BAR(data);
+	gboolean any = FALSE;
+
+	for (;;) {
+		g_autoptr(GError) error = NULL;
+		BarBuild *b = NULL;
+
+		g_mutex_lock(&self->inbox_lock);
+		if (self->inbox_builds->len > 0)
+			b = g_ptr_array_steal_index(self->inbox_builds, 0);
+		g_mutex_unlock(&self->inbox_lock);
+		if (b == NULL)
+			break;
+
+		any = TRUE;
+		self->builds_pending--;
+		if (b->so_path == NULL) {
+			g_autofree gchar *base = NULL;
+
+			base = g_path_get_basename(b->path);
+			g_warning("gowl-bar: could not build '%s': %s",
+			          b->path, b->error->message);
+			bar_on_plugin_failed(self->registry, base,
+			                     b->error->message, self);
+			bar_missing_fill(self);
+		} else if (bar_plugin_take(self, b->path, b->name, b->so_path,
+		                           &error)) {
+			g_message("gowl-bar: %s plugin %s",
+			          b->name != NULL ? "reloaded" : "loaded",
+			          b->path);
+		} else {
+			g_warning("gowl-bar: could not load '%s': %s",
+			          b->path, error->message);
+		}
+		bar_build_free(b);
+	}
+	if (any)
+		bar_redraw_all(self);
+	if (self->builds_pending > 0 && self->build_timer != NULL)
+		wl_event_source_timer_update(self->build_timer,
+		                             BAR_BUILD_POLL_MS);
+	return 0;
+}
+
+/*
+ * Load a plugin file, or with @name reload that plugin from it.
+ *
+ * A `.c' is built first, on the build thread, and comes in when it is
+ * done: @later is set and the answer is TRUE.  So does a `.so' named
+ * after one, or the later of two files with one plugin name would no
+ * longer be the one that has it.
+ */
+static gboolean
+bar_plugin_load(GowlModuleBar *self, const gchar *path, const gchar *name,
+                gboolean *later, GError **error)
+{
+	BarBuild *b;
+
+	*later = g_str_has_suffix(path, ".c") || self->builds_pending > 0;
+	if (!*later)
+		return bar_plugin_take(self, path, name, path, error);
+
+	b = g_new0(BarBuild, 1);
+	b->registry = self->registry;
+	b->path     = g_strdup(path);
+	b->name     = g_strdup(name);
+	self->builds_pending++;
+	/* Pushed even when it says it could not start its thread: that is
+	   a warning about the thread, and the work is queued */
+	g_thread_pool_push(self->build_pool, b, NULL);
+	if (self->build_timer != NULL)
+		wl_event_source_timer_update(self->build_timer,
+		                             BAR_BUILD_POLL_MS);
+	return TRUE;
 }
 
 /* Resolve the configured anchor name to an index in the current item
@@ -5459,14 +5766,15 @@ bar_configure_slot(GowlModuleBar *self, GowlBarInstance *bar,
 		for (pi = 0; names[pi] != NULL; pi++) {
 			g_autoptr(GError) perr = NULL;
 			g_autofree gchar *resolved = NULL;
+			gboolean later = FALSE;
 
 			if (names[pi][0] == '\0')
 				continue;
 			resolved = gowl_bar_registry_resolve_file(
 				self->registry, names[pi], &perr);
 			if (resolved == NULL
-			    || !gowl_bar_registry_load_file(self->registry,
-			                                    resolved, &perr)) {
+			    || !bar_plugin_load(self, resolved, NULL,
+			                        &later, &perr)) {
 				/* Loud, because a plugin the user asked for
 				   by name and did not get is not something
 				   to discover from an empty space on the
@@ -5474,7 +5782,8 @@ bar_configure_slot(GowlModuleBar *self, GowlBarInstance *bar,
 				g_warning("gowl-bar: %s", perr->message);
 				continue;
 			}
-			g_message("gowl-bar: loaded plugin '%s' from %s",
+			g_message("gowl-bar: %s plugin '%s' from %s",
+			          later ? "building" : "loaded",
 			          names[pi], resolved);
 		}
 	}
@@ -6965,6 +7274,7 @@ bar_handle_command(GowlIpcHandler *handler, const gchar *command,
 
 	if (strcmp(command, "bar-plugin-load") == 0) {
 		g_autofree gchar *resolved = NULL;
+		gboolean later;
 
 		if (args == NULL || args[0] == '\0')
 			return g_strdup("error: a name or path is required\n");
@@ -6974,9 +7284,11 @@ bar_handle_command(GowlIpcHandler *handler, const gchar *command,
 		                                          args, &error);
 		if (resolved == NULL)
 			return g_strdup_printf("error: %s\n", error->message);
-		if (!gowl_bar_registry_load_file(self->registry, resolved,
-		                                 &error))
+		if (!bar_plugin_load(self, resolved, NULL, &later, &error))
 			return g_strdup_printf("error: %s\n", error->message);
+		if (later)
+			return g_strdup_printf("building %s; it is loaded when "
+			                       "that is done\n", resolved);
 		return g_strdup_printf("loaded %s\n", resolved);
 	}
 
@@ -6990,10 +7302,19 @@ bar_handle_command(GowlIpcHandler *handler, const gchar *command,
 	}
 
 	if (strcmp(command, "bar-plugin-reload") == 0) {
+		g_autofree gchar *path = NULL;
+		gboolean later;
+
 		if (args == NULL || args[0] == '\0')
 			return g_strdup("error: a plugin name is required\n");
-		if (!gowl_bar_registry_reload(self->registry, args, &error))
+		path = gowl_bar_registry_dup_source(self->registry, args,
+		                                    &error);
+		if (path == NULL ||
+		    !bar_plugin_load(self, path, args, &later, &error))
 			return g_strdup_printf("error: %s\n", error->message);
+		if (later)
+			return g_strdup_printf("building %s; it is swapped in "
+			                       "when that is done\n", path);
 		bar_redraw_all(self);
 		return g_strdup_printf("reloaded %s\n", args);
 	}
@@ -7327,8 +7648,9 @@ bar_forget_compositor(GowlModuleBar *self)
 	self->monitor_removed_id   = 0;
 	self->ipc_changed_id       = 0;
 
-	self->tick_timer = NULL;
-	self->tip.timer  = NULL;
+	self->tick_timer  = NULL;
+	self->tip.timer   = NULL;
+	self->build_timer = NULL;
 
 	self->panel.scene_buf       = NULL;
 	self->toast_layer.scene_buf = NULL;
@@ -7405,6 +7727,11 @@ bar_teardown(GowlModuleBar *self)
 	if (self->tick_timer != NULL) {
 		wl_event_source_remove(self->tick_timer);
 		self->tick_timer = NULL;
+	}
+
+	if (self->build_timer != NULL) {
+		wl_event_source_remove(self->build_timer);
+		self->build_timer = NULL;
 	}
 
 	bar_tip_hide(self);
@@ -7665,6 +7992,12 @@ bar_on_startup(GowlStartupHandler *handler, gpointer compositor)
 		if (self->tick_timer != NULL)
 			wl_event_source_timer_update(self->tick_timer,
 			                             bar_tick_ms(self));
+		/* Builds a configuration asked for before now, too */
+		self->build_timer = wl_event_loop_add_timer(loop,
+			bar_build_poll, self);
+		if (self->build_timer != NULL && self->builds_pending > 0)
+			wl_event_source_timer_update(self->build_timer,
+			                             BAR_BUILD_POLL_MS);
 	}
 
 	monitors = gowl_compositor_get_monitors(comp);
@@ -7710,6 +8043,12 @@ gowl_module_bar_finalize(GObject *object)
 		g_thread_pool_free(self->worker_pool, FALSE, TRUE);
 		self->worker_pool = NULL;
 	}
+	/* What has not been started is dropped; the one compile that may be
+	   running is waited for, as it uses the registry. */
+	if (self->build_pool != NULL) {
+		g_thread_pool_free(self->build_pool, TRUE, TRUE);
+		self->build_pool = NULL;
+	}
 
 	/* Idempotent, and the only thing that drops the weak ref when the
 	   module is released without ever being deactivated --- a weak ref
@@ -7747,6 +8086,8 @@ gowl_module_bar_finalize(GObject *object)
 	/* After the pool is drained above: nothing can queue any more. */
 	g_clear_pointer(&self->inbox_toasts, g_ptr_array_unref);
 	g_clear_pointer(&self->inbox_refresh, g_ptr_array_unref);
+	g_clear_pointer(&self->inbox_builds, g_ptr_array_unref);
+	g_clear_pointer(&self->missing, g_ptr_array_unref);
 	g_mutex_clear(&self->inbox_lock);
 	g_clear_pointer(&self->toast_keys, g_hash_table_unref);
 
@@ -7990,11 +8331,22 @@ bar_scan_plugin_dirs(GowlModuleBar *self)
 
 	for (i = 0; self->plugin_dirs[i] != NULL; i++) {
 		const gchar *dir = self->plugin_dirs[i];
+		g_auto(GStrv) files = NULL;
+		guint f;
 
 		if (g_hash_table_contains(self->scanned_dirs, dir))
 			continue;
 		g_hash_table_add(self->scanned_dirs, g_strdup(dir));
-		gowl_bar_registry_load_directory(self->registry, dir);
+		files = gowl_bar_registry_list_directory(dir);
+		for (f = 0; files[f] != NULL; f++) {
+			g_autoptr(GError) error = NULL;
+			gboolean later;
+
+			if (!bar_plugin_load(self, files[f], NULL, &later,
+			                     &error))
+				g_warning("gowl-bar: could not load '%s': %s",
+				          files[f], error->message);
+		}
 	}
 }
 
@@ -8109,12 +8461,17 @@ gowl_module_bar_init(GowlModuleBar *self)
 	self->inbox_toasts = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)gowl_bar_toast_free);
 	self->inbox_refresh = g_ptr_array_new();
+	self->inbox_builds = g_ptr_array_new_with_free_func(bar_build_free);
+	self->missing = g_ptr_array_new_with_free_func(bar_missing_free);
 	self->toast_keys = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                         g_free, NULL);
 	bar_private_key_init(self);
 
 	self->worker_pool = g_thread_pool_new(bar_work_run, NULL, 4, FALSE,
 	                                      NULL);
+	self->build_pool = g_thread_pool_new_full(bar_build_run, self,
+	                                          bar_build_free, 1, FALSE,
+	                                          NULL);
 
 	bar_apply_shipped_defaults(self);
 }

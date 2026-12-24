@@ -523,6 +523,25 @@ call it --- and falls back to a lock-handler module when no
 =lock-command= is configured or it will not start, because a lock that
 quietly does nothing is the one failure a lock must not have.
 
+*One holder.* There are two ways to be the lock, a lock client and a
+lock-handler module, and =lock_holder= says which of them has it
+(=GowlLockHolder=: none, module, client, or orphaned --- a client that
+died without unlocking). A lock that is up is not covered by another:
+=on_new_session_lock= refuses a client while a module or another client
+holds it, =gowl_module_manager_dispatch_lock= asks no module while the
+session is locked. And only the holder releases it: a module's
+=gowl_compositor_set_locked(FALSE)= is refused, with a warning, unless
+the module has the lock, so the password of one lock never opens the
+other. An orphaned lock takes a new lock client and nothing else.
+=gowl_compositor_unlock_session= (logind's unlock) ends any of them.
+=tests/test-lock-input.c= has both orders.
+
+*No key is logged.* =compositor_handle_key= logged every keysym and
+keycode it saw, at the default level and before it looked at =locked=: a
+password typed at the lock screen was in the journal. Nothing on the key
+path logs which key it was, locked or not
+(=tests/test-key-log-guard.sh=).
+
 *** logind
 
 =src/core/gowl-logind.c= is the seat side: the three things
@@ -660,7 +679,7 @@ and checks the ones applications give up silently without.
 | keyboard-shortcuts-inhibit | gowl-shortcuts-inhibit.c | active only for the focused surface; the escape hatches and the embedder's key intercept (cmacs's prefix keys and sticky ESC) stay outside it, and it is set aside while a modal overlay (menu card, hints, switcher, overview) holds the keyboard (=gowl_compositor_set_keyboard_modal()=) |
 | idle-inhibit, ext-idle-notify | gowl-idle-manager.c | an inhibitor counts on a visible surface only; both timers and the screenlock's auto-lock hold off |
 | wlr-output-power-management | gowl-output-power.c | powered-off outputs keep their layout place and windows |
-| tearing-control, content-type | gowl-compositor.c (frame handler) | tearing for a fullscreen window that asks, with =allow-tearing=; content-type drives =vrr: on-demand= |
+| tearing-control, content-type | gowl-compositor.c (frame handler) | tearing for a fullscreen window that asks, with =allow-tearing=; a driver that refuses the flip gets the same frame without it (=gowl_monitor_commit_frame=); content-type drives =vrr: on-demand= |
 | xdg-foreign v1/v2 | gowl-compositor.c | a portal dialog parents itself to a sandboxed app's window |
 | wlr-data-control, primary-selection, ext-session-lock | gowl-compositor.c, gowl-session-lock.c | the lock client owns the screen; the compositor owns the locked STATE, so a client that dies leaves it locked -- see [[#locking-and-the-seat-side-of-it][Locking]] |
 | wp-color-management-v1 | gowl-compositor.c, gowl-monitor.c | parametric descriptions and a mastering display volume; no ICC.  What is advertised comes from the renderer where it can convert colour, and otherwise is what a pass-through compositor honestly takes (sRGB primaries, gamma 2.2).  Both halves matter: a set too narrow tells clients gowl cannot describe ORDINARY colour, which is how Chromium ends up logging "Unable to set image primaries"; a set too WIDE tells them it can encode PQ when it cannot, which is how the same browser ends up correctly encoding itself at 203 cd/m2 on a screen where everything else is being emitted at the panel's peak.  =hdr-unmanaged= is the opt-out |

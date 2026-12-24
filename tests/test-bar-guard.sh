@@ -187,6 +187,23 @@ if grep -q "g_module_close" src/barkit/gowl-bar-registry.c; then
 	fail "the bar registry closes plugin modules; see gowl_bar_registry_unload"
 fi
 
+# 2b. Nothing is compiled on the compositor thread.
+#
+# A `.c' plugin is pkg-config and gcc: seconds with the desktop frozen.
+# The registry's one-call forms build and load together, so the module
+# keeps off them, and asks for a build only on its build thread.
+if grep -nE "gowl_bar_registry_(load_file|load_directory|reload)\(" "$bar" >&2; then
+	fail "the bar module loads plugins on the compositor thread; use bar_plugin_load()"
+fi
+built=$(awk '
+	/^[a-z_][a-z0-9_]*\(/ { fn = $0; sub(/\(.*/, "", fn) }
+	/gowl_bar_registry_build_file\(/ && fn != "bar_build_run" { print FNR ": " $0 }
+' "$bar")
+if [ -n "$built" ]; then
+	echo "$built" >&2
+	fail "a plugin is built outside bar_build_run()"
+fi
+
 # 3. Panels and toasts float above fullscreen windows.
 #
 # The bar itself belongs on the TOP layer with the other panels, but a

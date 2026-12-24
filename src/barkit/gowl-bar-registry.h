@@ -233,6 +233,56 @@ gboolean gowl_bar_registry_load_file (GowlBarRegistry  *self,
                                        GError          **error);
 
 /**
+ * gowl_bar_registry_build_file:
+ * @self: a registry
+ * @path: a `.so' or `.c' plugin
+ * @error: (nullable): return location for a #GError
+ *
+ * The slow half of gowl_bar_registry_load_file(): compiles a `.c' file,
+ * or finds what it was compiled to before.  A `.so' is its own answer.
+ * Unlike everything else here it may be called on any thread, and a
+ * host on the compositor's thread must not call it there --- it runs
+ * pkg-config and gcc, and waits for them.
+ *
+ * Returns: (transfer full) (nullable): the shared object, for
+ *   gowl_bar_registry_load_built() or gowl_bar_registry_reload_built()
+ */
+gchar *gowl_bar_registry_build_file (GowlBarRegistry  *self,
+                                      const gchar      *path,
+                                      GError          **error);
+
+/**
+ * gowl_bar_registry_load_built:
+ * @self: a registry
+ * @path: the plugin file, as the user named it
+ * @so_path: what gowl_bar_registry_build_file() returned for it
+ * @error: (nullable): return location for a #GError
+ *
+ * The other half: opens @so_path and registers what it publishes.  A
+ * file that has changed since it was opened under the same path is
+ * opened again, through a copy.  Refused, with
+ * %G_IO_ERROR_NOT_SUPPORTED, when that would replace a plugin made by a
+ * factory, whose #GType is registered for good.
+ *
+ * Returns: %TRUE when at least one plugin was registered
+ */
+gboolean gowl_bar_registry_load_built (GowlBarRegistry  *self,
+                                        const gchar      *path,
+                                        const gchar      *so_path,
+                                        GError          **error);
+
+/**
+ * gowl_bar_registry_list_directory:
+ * @dir_path: (nullable): a directory to scan
+ *
+ * The `.so' and `.c' files in @dir_path, in the order they are loaded.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): full paths, none
+ *   when there is no such directory.  Free with g_strfreev().
+ */
+gchar **gowl_bar_registry_list_directory (const gchar *dir_path);
+
+/**
  * gowl_bar_registry_load_directory:
  * @self: a registry
  * @dir_path: a directory to scan
@@ -272,14 +322,46 @@ gboolean gowl_bar_registry_unload (GowlBarRegistry  *self,
  * @name: a registered name loaded from a file
  * @error: (nullable): return location for a #GError
  *
- * Recompiles and reloads the file @name came from.  Only meaningful
- * for a vtable plugin: see #GowlBarPluginVTable for why.
+ * Recompiles and reloads the file @name came from.  Only possible for
+ * a vtable plugin: see #GowlBarPluginVTable for why.  One made by a
+ * factory is refused with %G_IO_ERROR_NOT_SUPPORTED when its file has
+ * changed.  A plugin that does not compile or cannot be replaced is left
+ * as it was.
  *
  * Returns: %TRUE on success
  */
 gboolean gowl_bar_registry_reload (GowlBarRegistry  *self,
                                     const gchar      *name,
                                     GError          **error);
+
+/**
+ * gowl_bar_registry_dup_source:
+ * @self: a registry
+ * @name: a registered name
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the file @name is reloaded from,
+ *   or %NULL with @error set when it is unknown or built in
+ */
+gchar *gowl_bar_registry_dup_source (GowlBarRegistry  *self,
+                                      const gchar      *name,
+                                      GError          **error);
+
+/**
+ * gowl_bar_registry_reload_built:
+ * @self: a registry
+ * @name: a registered name loaded from a file
+ * @so_path: what gowl_bar_registry_build_file() returned for its source
+ * @error: (nullable): return location for a #GError
+ *
+ * gowl_bar_registry_reload() with the compiling done already.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean gowl_bar_registry_reload_built (GowlBarRegistry  *self,
+                                          const gchar      *name,
+                                          const gchar      *so_path,
+                                          GError          **error);
 
 /* --- Instantiation ------------------------------------------------ */
 

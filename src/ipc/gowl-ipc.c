@@ -128,7 +128,8 @@ typedef struct {
 	gboolean                 want_write;
 
 	/* The peer closed its sending side: no more requests, but the
-	 * replies already queued are still owed.  Dead once they are out. */
+	 * replies already queued are still owed, and so are the answers of
+	 * methods that deferred theirs (@owed).  Dead once they are out. */
 	gboolean                 closing;
 
 	/* Answers this connection is owed by methods that deferred them
@@ -341,9 +342,11 @@ client_flush(GowlIpcClient *client)
 		client->out_off = 0;
 		client_update_mask(client, FALSE);
 		/* A subscriber that half-closed (`socat' does on stdin EOF)
-		 * still wants its events; it goes when it hangs up. */
-		if (client->closing && !client->subscribed
-		    && !client->json_subscribed)
+		 * still wants its events; it goes when it hangs up.  And
+		 * one owed a deferred answer stays until that is sent,
+		 * which brings it back here. */
+		if (client->closing && client->owed == 0
+		    && !client->subscribed && !client->json_subscribed)
 			client->dead = TRUE;
 	} else {
 		/* Compact once the consumed prefix is the bigger part, so a
@@ -1123,12 +1126,14 @@ on_client_event(int fd, uint32_t mask, void *data)
 		} else if (n == 0) {
 			/* A half-close: `printf ... | gowl-msg --pipe' sends its
 			 * requests and shuts its side.  The replies are queued
-			 * already -- every line is answered as it is read -- so
-			 * stop reading, finish sending, and go. */
+			 * already -- every line is answered as it is read --
+			 * apart from the ones a method deferred, so stop
+			 * reading, finish sending, and go. */
 			g_debug("gowl-ipc: client fd=%d EOF", fd);
 			client->closing = TRUE;
 			if (client->outq->len == client->out_off) {
-				if (!client->subscribed && !client->json_subscribed)
+				if (client->owed == 0 && !client->subscribed
+				    && !client->json_subscribed)
 					client->dead = TRUE;
 				else
 					wl_event_source_fd_update(

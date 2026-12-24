@@ -70,7 +70,6 @@
 #include "core/gowl-compositor.h"
 #include "core/gowl-monitor.h"
 #include "core/gowl-idle-manager.h"
-#include "module/gowl-module-manager.h"
 
 /* ----------------------------------------------------------------
  * Custom wlr_buffer for cairo-rendered pixel data
@@ -163,7 +162,15 @@ typedef struct {
 	gchar    *pam_service;
 	gboolean  success;
 	gint      write_fd;      /* pipe write end for result notification */
+	guint     lock_serial;   /* the lock the password was typed into */
 } AuthData;
+
+/* What the auth thread sends back.  Small enough that the pipe never
+ * splits it. */
+typedef struct {
+	guint     lock_serial;
+	gboolean  success;
+} AuthResult;
 
 /* ----------------------------------------------------------------
  * Module type declaration
@@ -178,6 +185,10 @@ struct _GowlModuleScreenlock {
 
 	/* Lock state */
 	gboolean    is_locked;
+	/* Counts this module's locks.  PAM answers from a thread, possibly
+	 * after the lock it was asked for has been released and another
+	 * taken: an answer for any lock but the current one is dropped. */
+	guint       lock_serial;
 	gchar      *password_buf;
 	gsize       password_len;
 	gsize       password_alloc;
@@ -204,6 +215,7 @@ struct _GowlModuleScreenlock {
 	gint        auth_pipe[2];
 	struct wl_event_source *auth_fd_source;
 	gulong      renderer_replaced_id;
+	gulong      lock_changed_id;
 };
 
 /* Forward declarations */
@@ -534,8 +546,8 @@ pam_conversation(
  * @data: AuthData pointer
  *
  * Runs PAM authentication in a separate thread to avoid blocking
- * the compositor event loop.  Writes a single byte to the pipe
- * on completion (1 = success, 0 = failure).
+ * the compositor event loop.  Writes one AuthResult to the pipe on
+ * completion.
  */
 static gpointer
 pam_auth_thread(gpointer data)
@@ -544,7 +556,7 @@ pam_auth_thread(gpointer data)
 	pam_handle_t *pamh;
 	struct pam_conv conv;
 	int ret;
-	guchar result;
+	AuthResult result;
 
 	auth = (AuthData *)data;
 
@@ -563,7 +575,9 @@ pam_auth_thread(gpointer data)
 		pam_end(pamh, ret);
 
 	auth->success = (ret == PAM_SUCCESS);
-	result = auth->success ? 1 : 0;
+	memset(&result, 0, sizeof result);
+	result.lock_serial = auth->lock_serial;
+	result.success = auth->success;
 
 	/* Zero the password copy */
 	if (auth->password != NULL) {
@@ -573,7 +587,7 @@ pam_auth_thread(gpointer data)
 	}
 
 	/* Signal the main event loop */
-	if (write(auth->write_fd, &result, 1) < 0)
+	if (write(auth->write_fd, &result, sizeof result) < 0)
 		g_warning("Failed to write PAM result to pipe");
 
 	g_free(auth->username);
@@ -587,20 +601,20 @@ pam_auth_thread(gpointer data)
  * on_pam_result:
  *
  * Event loop callback when the PAM thread writes its result.
- * Reads the result byte and either unlocks or shows error.
+ * Reads the result and either unlocks or shows error.
  */
 static int
 on_pam_result(int fd, uint32_t mask, void *data)
 {
 	GowlModuleScreenlock *self;
-	guchar result;
+	AuthResult result;
 	ssize_t n;
 
 	(void)mask;
 	self = (GowlModuleScreenlock *)data;
 
-	n = read(fd, &result, 1);
-	if (n != 1) {
+	n = read(fd, &result, sizeof result);
+	if (n != (ssize_t)sizeof result) {
 		g_warning("Failed to read PAM result from pipe");
 		self->authenticating = FALSE;
 		self->auth_failed = TRUE;
@@ -608,9 +622,17 @@ on_pam_result(int fd, uint32_t mask, void *data)
 		return 0;
 	}
 
+	/* The lock this answers has been released since -- an
+	 * administrative unlock while PAM was thinking.  Whatever holds
+	 * the session now, it is not what this password was typed into. */
+	if (!self->is_locked || result.lock_serial != self->lock_serial) {
+		g_debug("Dropped a PAM result for a lock already released");
+		return 0;
+	}
+
 	self->authenticating = FALSE;
 
-	if (result == 1) {
+	if (result.success) {
 		/* Authentication succeeded -- unlock */
 		self->auth_failed = FALSE;
 		self->failed_attempts = 0;
@@ -673,6 +695,7 @@ screenlock_start_auth(GowlModuleScreenlock *self)
 	auth->username = g_strdup(user);
 	auth->pam_service = g_strdup(self->pam_service);
 	auth->write_fd = self->auth_pipe[1];
+	auth->lock_serial = self->lock_serial;
 
 	/* Zero the module's password buffer */
 	explicit_bzero(self->password_buf, self->password_alloc);
@@ -739,26 +762,29 @@ screenlock_append_char(
  * on_idle_lock_timeout:
  *
  * Timer callback fired when the auto-lock timeout elapses.
- * Triggers the lock via the module manager.
+ *
+ * Locks the way everything else does, through
+ * gowl_compositor_lock_session(): `lock-command' when there is one, this
+ * module otherwise, and nothing at all when the session is already
+ * locked by either.
  */
 static int
 on_idle_lock_timeout(void *data)
 {
 	GowlModuleScreenlock *self;
-	GowlModuleManager *mgr;
-
+	GowlCompositor *comp;
 	GowlIdleManager *idle;
 
 	self = (GowlModuleScreenlock *)data;
+	comp = (GowlCompositor *)self->compositor;
 
-	if (self->is_locked)
+	if (gowl_compositor_is_locked(comp))
 		return 0;
 
 	/* A video player holding an idle inhibitor is exactly the case
 	 * auto-lock must not fire in.  Look again a little later rather
 	 * than at the next keypress: the film ends eventually. */
-	idle = gowl_compositor_get_idle_manager(
-		(GowlCompositor *)self->compositor);
+	idle = gowl_compositor_get_idle_manager(comp);
 	if (idle != NULL && gowl_idle_manager_is_inhibited(idle)) {
 		if (self->idle_timer != NULL && self->auto_lock_timeout > 0)
 			wl_event_source_timer_update(self->idle_timer,
@@ -766,12 +792,38 @@ on_idle_lock_timeout(void *data)
 		return 0;
 	}
 
-	mgr = gowl_compositor_get_module_manager(
-		(GowlCompositor *)self->compositor);
-	if (mgr != NULL)
-		gowl_module_manager_dispatch_lock(mgr, self->compositor);
+	gowl_compositor_lock_session(comp);
+
+	/* A lock program takes the lock when it has started, so the
+	 * session is still open here.  Look again shortly: one that died on
+	 * the way is tried again, and when lock_session() has used up its
+	 * attempts it falls back to this module. */
+	if (!gowl_compositor_is_locked(comp) && self->idle_timer != NULL
+	    && self->auto_lock_timeout > 0)
+		wl_event_source_timer_update(self->idle_timer,
+			MIN(self->auto_lock_timeout, 10) * 1000);
 
 	return 0;
+}
+
+/*
+ * The session opened, whoever held the lock: count idle time from now.
+ * A lock client's unlock reaches no lock handler, so without this the
+ * timer stayed off until the next key or pointer event.
+ */
+static void
+screenlock_on_lock_changed(
+	GowlCompositor *compositor,
+	gboolean        locked,
+	gpointer        user_data
+){
+	GowlModuleScreenlock *self;
+
+	(void)compositor;
+	self = GOWL_MODULE_SCREENLOCK(user_data);
+	if (!locked && self->idle_timer != NULL && self->auto_lock_timeout > 0)
+		wl_event_source_timer_update(self->idle_timer,
+			self->auto_lock_timeout * 1000);
 }
 
 /* ----------------------------------------------------------------
@@ -797,7 +849,9 @@ screenlock_on_lock(
 	self = GOWL_MODULE_SCREENLOCK(handler);
 	comp = (GowlCompositor *)compositor;
 
-	if (self->is_locked)
+	/* One lock at a time, and this may be somebody else's: a prompt
+	 * drawn now would sit over theirs and never see a key. */
+	if (self->is_locked || gowl_compositor_is_locked(comp))
 		return;
 
 	/* Remember the compositor so render_lock_surface() can consult its
@@ -805,6 +859,7 @@ screenlock_on_lock(
 	self->compositor = compositor;
 
 	self->is_locked = TRUE;
+	self->lock_serial++;
 	self->auth_failed = FALSE;
 	self->authenticating = FALSE;
 
@@ -904,12 +959,6 @@ screenlock_on_unlock(
 	/* Tell the compositor to unlock */
 	gowl_compositor_set_locked(
 		(GowlCompositor *)compositor, FALSE);
-
-	/* Reset the idle timer */
-	if (self->idle_timer != NULL && self->auto_lock_timeout > 0) {
-		wl_event_source_timer_update(self->idle_timer,
-			self->auto_lock_timeout * 1000);
-	}
 
 	g_info("Screen unlocked");
 }
@@ -1170,6 +1219,10 @@ screenlock_on_startup(
 		self->renderer_replaced_id = g_signal_connect_object(
 			compositor, "renderer-replaced",
 			G_CALLBACK(screenlock_on_renderer_replaced), self, 0);
+	if (self->lock_changed_id == 0)
+		self->lock_changed_id = g_signal_connect_object(
+			compositor, "lock-changed",
+			G_CALLBACK(screenlock_on_lock_changed), self, 0);
 
 	/* Set up PAM result pipe */
 	if (pipe(self->auth_pipe) == 0) {

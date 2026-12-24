@@ -212,6 +212,25 @@ typedef struct _GowlDecor GowlDecor;
  * alternative is a sealed session with no password prompt on it.  At
  * most this many attempts inside GOWL_LOCK_RESPAWN_WINDOW_US, so a lock
  * binary that crashes on startup gives up instead of spinning. */
+/*
+ * Who holds the session lock.
+ *
+ * There are two kinds of lock screen -- a lock-handler module drawing in
+ * this process, and a lock program speaking ext-session-lock-v1 -- and
+ * until they shared this one field neither knew about the other: a
+ * second lock could cover the first, take its keys, and its own unlock
+ * opened the session the first was still guarding.  The holder is
+ * whoever engaged first, and only the holder (or the administrative
+ * gowl_compositor_unlock_session()) releases it.
+ */
+typedef enum {
+	GOWL_LOCK_HOLDER_NONE,      /* not locked */
+	GOWL_LOCK_HOLDER_MODULE,    /* a lock-handler module */
+	GOWL_LOCK_HOLDER_CLIENT,    /* a lock client: cur_lock is set */
+	GOWL_LOCK_HOLDER_ORPHANED   /* a lock client that died: sealed, and
+	                             * the next lock client may take over */
+} GowlLockHolder;
+
 #define GOWL_LOCK_RESPAWN_MAX       (5)
 #define GOWL_LOCK_RESPAWN_WINDOW_US (G_USEC_PER_SEC * 60)
 
@@ -581,6 +600,9 @@ struct _GowlCompositor {
 
 	/* session lock state */
 	struct wlr_session_lock_v1 *cur_lock;
+	/* Who may open the session again (see GowlLockHolder).  Changed
+	 * together with `locked', and only where `locked' is. */
+	GowlLockHolder     lock_holder;
 	struct wl_listener lock_new_surface;
 	struct wl_listener lock_destroy;
 	struct wl_listener lock_unlock;
@@ -1783,6 +1805,10 @@ void     gowl_stage_announce_refused       (GowlCompositor *self, GowlClient *c)
 void     gowl_stage_client_unmapped        (GowlCompositor *self, GowlClient *c);
 void     gowl_compositor_emit_stage_changed(GowlCompositor *self, GowlClient *c,
                                             const gchar *what, const gchar *note);
+/* Commits a built frame, without tearing if the backend refuses it with:
+ * gowl-compositor.c. */
+gboolean gowl_monitor_commit_frame         (GowlMonitor *m,
+                                            struct wlr_output_state *state);
 /* Render a scene output once and read its pixels back (shared by the
  * output screenshot and the stage capture): gowl-compositor.c. */
 GBytes  *gowl_compositor_read_scene_output (GowlCompositor *self,

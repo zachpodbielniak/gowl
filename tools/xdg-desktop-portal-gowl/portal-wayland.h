@@ -60,6 +60,13 @@ typedef void (*PortalActivationFunc)(guint32  activation_id,
  * dropped and the client should re-query zones and reinstall. */
 typedef void (*PortalZonesChangedFunc)(guint32 zone_set, gpointer user_data);
 
+/* Lost callback: the connection to the compositor is gone for good --
+ * it exited, crashed, or ended the connection over a protocol error.
+ * Called once, from the main loop.  Nothing works after it and nothing
+ * reconnects, so the program is expected to end: D-Bus starts a fresh
+ * one for the next request. */
+typedef void (*PortalLostFunc)(gpointer user_data);
+
 PortalWayland * portal_wayland_new   (PortalEis *eis, GError **error);
 void            portal_wayland_free  (PortalWayland *self);
 
@@ -69,6 +76,9 @@ void portal_wayland_set_activation_callback (PortalWayland       *self,
 void portal_wayland_set_zones_changed_callback (PortalWayland          *self,
                                                 PortalZonesChangedFunc  cb,
                                                 gpointer                user_data);
+void portal_wayland_set_lost_callback (PortalWayland  *self,
+                                       PortalLostFunc  cb,
+                                       gpointer        user_data);
 
 /* InputCapture control (called from the D-Bus method handlers). */
 gboolean portal_wayland_get_zones    (PortalWayland *self,

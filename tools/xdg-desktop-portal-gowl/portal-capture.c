@@ -56,6 +56,8 @@ struct _PortalCapture {
 	struct wl_registry *registry;
 	struct wl_shm      *shm;
 	guint               fd_source;
+	PortalCaptureLostFunc lost_cb;
+	gpointer            lost_data;
 
 	struct ext_image_copy_capture_manager_v1 *copy_manager;
 	struct ext_output_image_capture_source_manager_v1 *output_sources;
@@ -366,8 +368,16 @@ on_wayland_fd(gint fd, GIOCondition cond, gpointer data)
 
 	(void)fd;
 	(void)cond;
-	if (wl_display_dispatch(self->display) < 0)
+	if (wl_display_dispatch(self->display) < 0) {
+		/* Returning G_SOURCE_REMOVE destroys the source, so the id is
+		 * dead from here: portal_capture_free() must not remove it. */
+		self->fd_source = 0;
+		g_message("portal: lost the capture connection to the "
+		          "compositor");
+		if (self->lost_cb != NULL)
+			self->lost_cb(self->lost_data);
 		return G_SOURCE_REMOVE;
+	}
 	wl_display_flush(self->display);
 	return G_SOURCE_CONTINUE;
 }
@@ -430,6 +440,17 @@ portal_capture_new(GError **error)
 	self->fd_source = g_unix_fd_add(wl_display_get_fd(self->display),
 	                                G_IO_IN, on_wayland_fd, self);
 	return self;
+}
+
+void
+portal_capture_set_lost_callback(PortalCapture *self,
+                                 PortalCaptureLostFunc cb,
+                                 gpointer user_data)
+{
+	g_return_if_fail(self != NULL);
+
+	self->lost_cb = cb;
+	self->lost_data = user_data;
 }
 
 void

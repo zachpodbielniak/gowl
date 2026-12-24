@@ -3031,7 +3031,9 @@ is a drop-in.
 
 Everything that locks goes through =lock-command=: the =lock= keybind
 action (=Super+Shift+l= by default), =gowl-msg lock=, the =screenlock=
-module's idle timer, and a suspend. Because it is a *compositor* bind it
+module's idle timer, and a suspend. One lock is up at a time: while a
+lock program has the session the =screenlock= module stays out of it, and
+the other way round, and only the one that is up can open it. Because it is a *compositor* bind it
 works on any tag and whatever window has the keyboard --- which an editor
 command cannot, since it needs the editor focused.
 

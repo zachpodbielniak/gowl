@@ -943,6 +943,11 @@ gboolean gowl_compositor_is_locked    (GowlCompositor *self);
  * Sets the compositor lock state.  Used by built-in lock handler
  * modules.  External lock clients use the ext-session-lock-v1
  * protocol instead.
+ *
+ * One lock holds the session at a time.  Locking an already locked
+ * session does nothing, so a module checks gowl_compositor_is_locked()
+ * before it draws anything; unlocking is refused, with a warning,
+ * unless a module took the lock.
  */
 void     gowl_compositor_set_locked   (GowlCompositor *self,
                                         gboolean        locked);

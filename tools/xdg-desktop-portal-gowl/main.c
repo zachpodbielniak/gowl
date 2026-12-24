@@ -50,6 +50,22 @@ on_activation(guint32 activation_id, double x, double y, guint32 barrier_id,
 		g_print("DEACTIVATED id=%u\n", activation_id);
 }
 
+/*
+ * The compositor is gone, and this program with it.
+ *
+ * It holds nothing without one: every session it served was the
+ * compositor's.  It is started by D-Bus activation and by nothing else,
+ * so leaving is what gets a working portal back -- the next request
+ * starts a new one, against whatever compositor is running then.
+ * Staying meant owning the bus name and failing every call on it.
+ */
+static void
+on_compositor_lost(gpointer user_data)
+{
+	(void)user_data;
+	g_main_loop_quit(main_loop);
+}
+
 static gboolean
 on_signal(gpointer data)
 {
@@ -112,6 +128,7 @@ run_self_test(void)
 		"Ctrl-C to quit.\n");
 
 	main_loop = g_main_loop_new(NULL, FALSE);
+	portal_wayland_set_lost_callback(wl, on_compositor_lost, NULL);
 	g_unix_signal_add(SIGINT, on_signal, NULL);
 	g_unix_signal_add(SIGTERM, on_signal, NULL);
 	g_main_loop_run(main_loop);
@@ -151,6 +168,9 @@ main(int argc, char *argv[])
 	dbus = portal_dbus_new(wl, eis);
 
 	main_loop = g_main_loop_new(NULL, FALSE);
+	portal_wayland_set_lost_callback(wl, on_compositor_lost, NULL);
+	if (dbus != NULL)
+		portal_dbus_set_lost_callback(dbus, on_compositor_lost, NULL);
 	g_unix_signal_add(SIGINT, on_signal, NULL);
 	g_unix_signal_add(SIGTERM, on_signal, NULL);
 	g_main_loop_run(main_loop);

@@ -19,6 +19,7 @@
 #include "gowl-module-manager.h"
 #include <gio/gio.h>
 
+#include "core/gowl-compositor.h"
 #include "interfaces/gowl-layout-provider.h"
 #include "interfaces/gowl-keybind-handler.h"
 #include "interfaces/gowl-mouse-handler.h"
@@ -1228,8 +1229,11 @@ gowl_module_manager_dispatch_wallpaper_output_destroy(
  * @self: a #GowlModuleManager
  * @compositor: (nullable): the compositor instance
  *
- * Broadcasts a lock event to all registered lock handlers.
- * Called when the session should be locked (keybind or idle timeout).
+ * Asks the registered lock handlers, in order, to lock the session,
+ * and stops at the first that did: one lock holds the session at a
+ * time, and a second handler's prompt would cover the first one's.
+ * Nothing is asked when the session is already locked.  Prefer
+ * gowl_compositor_lock_session(), which runs `lock-command' first.
  */
 void
 gowl_module_manager_dispatch_lock(
@@ -1248,6 +1252,9 @@ gowl_module_manager_dispatch_lock(
 
 		if (!gowl_module_get_is_active(GOWL_MODULE(handler)))
 			continue;
+		if (compositor != NULL
+		    && gowl_compositor_is_locked((GowlCompositor *)compositor))
+			return;
 
 		gowl_lock_handler_on_lock(handler, compositor);
 	}

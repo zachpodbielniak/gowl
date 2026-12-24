@@ -471,6 +471,10 @@ tests. These assert invariants no unit test can reach:
   (`menu-choose`, answered with `menu-pick`). It sets `GOWL_SOCKET` to
   the headless compositor's socket: inherited, it would open the card on
   the developer's live desktop
+- `test-portal-exit.sh` -- the portal exits, cleanly and at once, when its
+  compositor is gone, on a private bus against a headless one
+- `test-key-log-guard.sh` -- nothing on the key path logs a keysym or a
+  keycode: a password is typed there
 - `test-cube-guard.sh` -- the `cube` module still claims ONLY its own
   reveal (it sorts ahead of every other effect module, so a `client_event`
   that started returning TRUE broadly would silently switch window

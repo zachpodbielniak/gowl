@@ -645,10 +645,11 @@ ext-workspace-v1-client-protocol.h:
 
 # test-lock-input is a real ext-session-lock-v1 client in a headless
 # compositor: it takes the lock and has to receive an injected key.
-$(OUTDIR)/test-lock-input: $(OBJDIR)/tests/ext-session-lock-v1-protocol.o
+# The screenlock module is the other kind of lock it is tried against.
+$(OUTDIR)/test-lock-input: $(OBJDIR)/tests/ext-session-lock-v1-protocol.o $(OUTDIR)/modules/screenlock.so
 $(OBJDIR)/tests/test-lock-input.o: ext-session-lock-v1-client-protocol.h
 $(OUTDIR)/test-lock-input: TEST_LDFLAGS += $(OBJDIR)/tests/ext-session-lock-v1-protocol.o $(shell $(PKG_CONFIG) --libs wayland-client)
-$(OBJDIR)/tests/test-lock-input.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client)
+$(OBJDIR)/tests/test-lock-input.o: TEST_CFLAGS += $(shell $(PKG_CONFIG) --cflags wayland-client) -DGOWL_TEST_MODULE_DIR='"$(abspath $(OUTDIR)/modules)"'
 
 # test-capture-lock is a screen-share client in a headless compositor:
 # it captures a window over ext-image-copy-capture, the session locks,

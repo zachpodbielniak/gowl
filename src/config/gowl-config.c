@@ -2683,29 +2683,49 @@ output_profile_free(gpointer data)
  * @key: the member to read
  *
  * yaml_mapping_get_double_member() for the config reader.  yaml-glib
- * parses `nan' and `inf' like any number, and CLAMP() passes NaN
- * straight through: `scroll-column-width: nan' made INT_MIN-wide
- * columns, `magnifier-step: nan' stuck the magnifier, and a NaN shader
- * uniform draws garbage.  A non-finite value is a problem and reads as
- * 0.0, which every reader then clamps to its lowest value or refuses
- * (a scale, a refresh and the like must be above it).
+ * reads `.nan' and `.inf' as numbers (an old one `nan' and `inf' too),
+ * and CLAMP() passes NaN straight through: `scroll-column-width: .nan'
+ * made INT_MIN-wide columns, `magnifier-step: .nan' stuck the magnifier,
+ * and a NaN shader uniform draws garbage.  Text that is no number at all
+ * it gives as 0.0 without a word.  Both are a problem and read as 0.0,
+ * which every reader then clamps to its lowest value or refuses (a
+ * scale, a refresh and the like must be above it).
  *
  * Most readers call it inside CLAMP(), a macro that evaluates its
  * argument up to three times, so the same member is reported once:
  * the last one reported is remembered (and forgotten at the start of
  * every load, gowl_config_apply_mapping()).
  *
- * Returns: the value, or 0.0 when it is not finite
+ * Returns: the value, or 0.0 when it is not a finite number
  */
 static YamlMapping *config_double_last_mapping;
 static const gchar *config_double_last_key;
+
+/* Whether the scalar @text, which was read as zero, spells one. */
+static gboolean
+config_text_is_zero(const gchar *text)
+{
+	gchar *end = NULL;
+
+	/* Nothing written (`key:', `~') has always meant zero here. */
+	if (text == NULL || *text == '\0')
+		return TRUE;
+	if (g_str_equal(text, "~") || g_ascii_strcasecmp(text, "null") == 0)
+		return TRUE;
+	/* YAML's octal, which strtod does not know. */
+	if (g_str_has_prefix(text, "0o"))
+		return text[2] != '\0' && strspn(text + 2, "0") == strlen(text + 2);
+	return g_ascii_strtod(text, &end) == 0.0 && end != text && *end == '\0';
+}
 
 static gdouble
 config_double(GowlConfig *self, YamlMapping *mapping, const gchar *key)
 {
 	gdouble v = yaml_mapping_get_double_member(mapping, key);
 
-	if (isfinite(v))
+	if (isfinite(v)
+	    && (v != 0.0 || config_text_is_zero(
+			yaml_mapping_get_string_member(mapping, key))))
 		return v;
 	if (mapping == config_double_last_mapping
 	    && g_strcmp0(key, config_double_last_key) == 0)

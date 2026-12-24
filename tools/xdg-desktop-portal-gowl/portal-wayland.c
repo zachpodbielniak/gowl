@@ -45,6 +45,8 @@ struct _PortalWayland {
 	gpointer                         activation_data;
 	PortalZonesChangedFunc           zones_changed_cb;
 	gpointer                         zones_changed_data;
+	PortalLostFunc                   lost_cb;
+	gpointer                         lost_data;
 };
 
 /* ---------------------------------------------------------------
@@ -284,8 +286,15 @@ on_wayland_fd(gint fd, GIOCondition cond, gpointer data)
 	(void)fd;
 	(void)cond;
 
-	if (wl_display_dispatch(self->display) < 0)
+	if (wl_display_dispatch(self->display) < 0) {
+		/* Returning G_SOURCE_REMOVE destroys the source, so the id is
+		 * dead from here: portal_wayland_free() must not remove it. */
+		self->fd_source = 0;
+		g_message("portal: lost the connection to the compositor");
+		if (self->lost_cb != NULL)
+			self->lost_cb(self->lost_data);
 		return G_SOURCE_REMOVE;
+	}
 	wl_display_flush(self->display);
 	return G_SOURCE_CONTINUE;
 }
@@ -339,6 +348,16 @@ portal_wayland_new(PortalEis *eis, GError **error)
 	self->fd_source = g_unix_fd_add(fd, G_IO_IN, on_wayland_fd, self);
 
 	return self;
+}
+
+void
+portal_wayland_set_lost_callback(PortalWayland *self, PortalLostFunc cb,
+                                 gpointer user_data)
+{
+	g_return_if_fail(self != NULL);
+
+	self->lost_cb = cb;
+	self->lost_data = user_data;
 }
 
 void

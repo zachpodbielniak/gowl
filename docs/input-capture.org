@@ -400,6 +400,8 @@ set by the KVM client, not the user.
   compositor without image-copy-capture). See /Screen Sharing/ in
   [[file:architecture.org][architecture.org]].
 - =org.freedesktop.impl.portal.desktop.gowl.service= -- D-Bus activation.
+  The process exits when its compositor does; the next request starts a new
+  one, on the compositor there is then (=tests/test-portal-exit.sh=).
 
 - =org.freedesktop.impl.portal.Secret= is pinned to =oo7-portal;gnome-keyring=.
   It is the only interface here that gowl does not implement itself, and it

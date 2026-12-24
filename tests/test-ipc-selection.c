@@ -491,6 +491,48 @@ test_answer_for_a_closed_connection(void)
 	fx_down(&f);
 }
 
+/* A client that sends its request and shuts its sending side -- `printf
+ * ... | gowl-msg --pipe', socat -- still gets an answer that comes later.
+ * With nothing queued at that moment it was taken for finished and
+ * disconnected, and the answer had nowhere to go. */
+static void
+test_half_close_waits_for_the_answer(void)
+{
+	static const gchar ask[] = "{\"jsonrpc\":\"2.0\",\"id\":3,"
+		"\"method\":\"window.selection\"}\n";
+	Fx f;
+	GError *error = NULL;
+	JsonNode *n;
+	g_autofree gchar *rest = NULL;
+
+	field_reset();
+	rig_text_cursor = 0;
+	rig_text_anchor = 5;
+	if (!fx_up(&f))
+		return;
+	g_assert_true(g_output_stream_write_all(f.out, ask, strlen(ask), NULL,
+	                                        NULL, &error));
+	g_assert_no_error(error);
+	g_socket_shutdown(g_socket_connection_get_socket(f.conn), FALSE, TRUE,
+	                  &error);
+	g_assert_no_error(error);
+	pump(&f.rig, SELECTION_PUMP_MS);
+	n = read_json(&f);
+	g_assert_cmpint(json_object_get_int_member(
+	                    json_node_get_object(n), "id"), ==, 3);
+	g_assert_cmpstr(json_object_get_string_member(
+	                    result_of(json_node_get_object(n)), "text"), ==,
+	                "hello");
+	json_node_unref(n);
+
+	/* Answered, and nothing else to come: now it is closed. */
+	pump(&f.rig, 50);
+	rest = g_data_input_stream_read_line_utf8(f.in, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_null(rest);
+	fx_down(&f);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -510,6 +552,8 @@ main(int argc, char *argv[])
 	                test_in_process_cannot_wait);
 	g_test_add_func("/ipc-selection/answers-carry-their-ids",
 	                test_answers_carry_their_ids);
+	g_test_add_func("/ipc-selection/half-close-waits-for-the-answer",
+	                test_half_close_waits_for_the_answer);
 	g_test_add_func("/ipc-selection/answer-for-a-closed-connection",
 	                test_answer_for_a_closed_connection);
 	return g_test_run();

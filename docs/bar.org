@@ -1248,7 +1248,7 @@ gowl bar-widgets                    # the laid-out bar, per slot and region
 gowl bar-plugins                    # what is registered
 gowl bar-plugin-load ~/x/thing.c    # load one now, by path
 gowl bar-plugin-load weather        # ...or by name, through the search path
-gowl bar-plugin-reload pomodoro     # recompile and swap in an edit
+gowl bar-plugin-reload pomodoro     # recompile and swap in an edit, in place
 gowl bar-plugin-unload pomodoro     # drop it
 gowl bar-quarantined                # what is being held back, and why
 gowl bar-plugin-clear pomodoro      # let a held-back plugin load again
@@ -1302,9 +1302,13 @@ A =.c= file is compiled to a cached shared object keyed on a hash of its content
 #define CRISPY_PARAMS "$(pkg-config --cflags --libs json-glib-1.0)"
 #+end_src
 
+Compiling takes seconds and happens in the background, one plugin after another, with the desktop running. =bar-plugin-load= and =bar-plugin-reload= of a =.c= file therefore answer =building ...= and the result comes later: the plugin on the bar, or a toast and a line in the log with the compiler's message. A widget list that names a plugin still being built keeps its place for it. A reload leaves the running plugin alone until the new one has compiled, and puts the new one where the old one was.
+
+A =.so= can be reloaded too, once you have built it again. Replace the file, as a linker, =install= or =mv= does; writing over it in place (=cp=) changes the code of the plugin that is running.
+
 Unloading removes the plugin from the registry and drops every instance of it, but the shared object itself *stays mapped*. Unmapping code that a queued worker or a pending callback may still point into is how a hot-unload turns into a crash somewhere else entirely, and the memory saved is a few tens of kilobytes.
 
-That is also why the vtable form is the one to use: a =GType= cannot be unregistered, so a plugin that defines its own class can be dropped from the bar but a recompiled version of it cannot re-register the same class name.
+That is also why the vtable form is the one to use: a =GType= cannot be unregistered, so a plugin that defines its own class can be dropped from the bar but a recompiled version of it cannot re-register the same class name. Loading or reloading a changed file whose plugin has a =factory= is refused with an error saying so, and the one that was loaded stays; restart the session to use the new one.
 
 ** When a widget does not appear
 :PROPERTIES:

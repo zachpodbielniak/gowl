@@ -734,7 +734,8 @@ x11_deliver(
 		wlr_seat_keyboard_notify_modifiers(self->wlr_seat,
 		                                   &kb->modifiers);
 	if (!ok)
-		g_info("deliver: Xwayland never processed key %u", keycode);
+		/* Not which key: it is what somebody typed. */
+		g_info("deliver: Xwayland never processed a key");
 	return ok;
 }
 

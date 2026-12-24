@@ -19,9 +19,14 @@
 #include "barkit/gowl-bar-registry.h"
 #include "barkit/gowl-bar-guard.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <gio/gio.h>
+#include <glib/gstdio.h>
 #include <gmodule.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <crispy.h>
 
@@ -63,6 +68,8 @@ typedef struct {
 	const GowlBarPluginVTable *vtable;    /* borrowed from the module */
 
 	gchar                *source_path;    /* the .so/.c on disk */
+	gchar                *so_path;        /* what was opened for it */
+	gchar                *so_id;          /* and which file that was */
 	GModule              *module;         /* NULL for built-ins */
 	gboolean              builtin;
 } RegistryEntry;
@@ -81,7 +88,10 @@ struct _GowlBarRegistry {
 	GPtrArray  *search_path;   /* gchar*, owned */
 
 	/* The crispy toolchain, created lazily: a session that never
-	   loads a .c plugin should not pay for probing gcc. */
+	   loads a .c plugin should not pay for probing gcc.  Under
+	   build_lock: gowl_bar_registry_build_file() runs on any thread,
+	   and is the only thing here that does. */
+	GMutex             build_lock;
 	CrispyGccCompiler *compiler;
 	CrispyFileCache   *cache;
 	gboolean           compiler_failed;
@@ -118,6 +128,8 @@ registry_entry_free(gpointer data)
 	g_free(entry->description);
 	g_free(entry->version);
 	g_free(entry->source_path);
+	g_free(entry->so_path);
+	g_free(entry->so_id);
 	/* entry->module is deliberately not closed; see
 	   gowl_bar_registry_unload(). */
 	g_free(entry);
@@ -140,6 +152,7 @@ gowl_bar_registry_finalize(GObject *object)
 	g_clear_pointer(&self->search_path, g_ptr_array_unref);
 	g_free(self->state_dir);
 	g_free(self->journal_path);
+	g_mutex_clear(&self->build_lock);
 
 	G_OBJECT_CLASS(gowl_bar_registry_parent_class)->finalize(object);
 }
@@ -193,6 +206,7 @@ gowl_bar_registry_class_init(GowlBarRegistryClass *klass)
 static void
 gowl_bar_registry_init(GowlBarRegistry *self)
 {
+	g_mutex_init(&self->build_lock);
 	self->entries = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                      g_free, registry_entry_free);
 	self->aliases = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -968,6 +982,166 @@ registry_compile(GowlBarRegistry *self, const gchar *source_path,
 	return so_path;
 }
 
+/* ----------------------------------------------------------------
+ * What is mapped
+ *
+ * A plugin's shared object is never unmapped, and dlopen() of a path
+ * that is mapped answers with the mapping whatever the file now holds:
+ * a rebuilt .so was "reloaded" into the code it already had.  So what
+ * was opened under each path is remembered, for the process as the
+ * mappings are, and a changed file is opened through a copy.
+ * ---------------------------------------------------------------- */
+
+typedef struct {
+	gchar   *id;       /* registry_file_id() of what was opened */
+	GModule *module;
+} MappedObject;
+
+/* Which file @path is now, or NULL when there is none.  Enough to tell
+   a rebuilt one: a linker writes a new inode, a copy a new time. */
+static gchar *
+registry_file_id(const gchar *path)
+{
+	struct stat st;
+
+	if (stat(path, &st) != 0)
+		return NULL;
+	return g_strdup_printf("%" G_GUINT64_FORMAT ":%" G_GUINT64_FORMAT
+	                       ":%" G_GINT64_FORMAT ":%" G_GINT64_FORMAT
+	                       ".%ld", (guint64)st.st_dev,
+	                       (guint64)st.st_ino, (gint64)st.st_size,
+	                       (gint64)st.st_mtim.tv_sec,
+	                       (glong)st.st_mtim.tv_nsec);
+}
+
+static GMutex      mapped_lock;
+static GHashTable *mapped;     /* gchar* path -> MappedObject*, for good */
+
+/* FALSE when @so_path is mapped from a file that is not @id any more.
+   @module is set when it is mapped from this one. */
+static gboolean
+registry_mapped_find(const gchar *so_path, const gchar *id,
+                     GModule **module)
+{
+	MappedObject *m;
+	gboolean same = TRUE;
+
+	*module = NULL;
+	g_mutex_lock(&mapped_lock);
+	m = mapped != NULL ? g_hash_table_lookup(mapped, so_path) : NULL;
+	if (m != NULL) {
+		same = strcmp(m->id, id) == 0;
+		if (same)
+			*module = m->module;
+	}
+	g_mutex_unlock(&mapped_lock);
+	return same;
+}
+
+static void
+registry_mapped_note(const gchar *so_path, const gchar *id,
+                     GModule *module)
+{
+	MappedObject *m;
+
+	g_mutex_lock(&mapped_lock);
+	if (mapped == NULL)
+		mapped = g_hash_table_new_full(g_str_hash, g_str_equal,
+		                               g_free, NULL);
+	m = g_hash_table_lookup(mapped, so_path);
+	if (m == NULL) {
+		m = g_new0(MappedObject, 1);
+		g_hash_table_insert(mapped, g_strdup(so_path), m);
+	}
+	if (g_strcmp0(m->id, id) != 0) {
+		g_free(m->id);
+		m->id = g_strdup(id);
+	}
+	m->module = module;
+	g_mutex_unlock(&mapped_lock);
+}
+
+/* A copy of @so_path under a name nothing has been opened by.  In the
+   plugin cache, which code is already run from. */
+static gchar *
+registry_copy_object(const gchar *so_path, GError **error)
+{
+	g_autofree gchar *data = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *copy = NULL;
+	gsize len, done;
+	gint fd;
+
+	if (!g_file_get_contents(so_path, &data, &len, error))
+		return NULL;
+	dir = g_build_filename(g_get_user_cache_dir(), "gowl",
+	                       "bar-plugins", NULL);
+	g_mkdir_with_parents(dir, 0700);
+	copy = g_build_filename(dir, "reload-XXXXXX.so", NULL);
+	fd = g_mkstemp_full(copy, O_RDWR | O_CLOEXEC, 0700);
+	if (fd < 0) {
+		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+		            "cannot make a copy of '%s' in %s: %s", so_path,
+		            dir, g_strerror(errno));
+		return NULL;
+	}
+	for (done = 0; done < len; ) {
+		gssize n = write(fd, data + done, len - done);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0) {
+			g_set_error(error, G_IO_ERROR,
+			            g_io_error_from_errno(errno),
+			            "cannot write %s: %s", copy,
+			            g_strerror(errno));
+			close(fd);
+			g_unlink(copy);
+			return NULL;
+		}
+		done += (gsize)n;
+	}
+	close(fd);
+	return g_steal_pointer(&copy);
+}
+
+/*
+ * Whether loading @so_path as @path's plugins can work, given what came
+ * from @path before.
+ *
+ * Not when one of them has a factory and the object has changed: a
+ * factory makes instances of a GType, the type is registered for as long
+ * as the process lives, and the new code could not register its own.
+ */
+static gboolean
+registry_may_replace(GowlBarRegistry *self, const gchar *path,
+                     const gchar *so_path, GError **error)
+{
+	g_autofree gchar *id = registry_file_id(so_path);
+	GHashTableIter iter;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, self->entries);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		RegistryEntry *entry = value;
+
+		if (entry->builtin || entry->vtable != NULL
+		    || entry->factory == NULL
+		    || g_strcmp0(entry->source_path, path) != 0)
+			continue;
+		if (g_strcmp0(entry->so_path, so_path) == 0
+		    && g_strcmp0(entry->so_id, id) == 0)
+			continue;
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+		            "'%s' is made by a factory (a GType), which "
+		            "cannot be replaced in a running session; the "
+		            "one that was loaded is kept -- restart to use "
+		            "the new one", entry->name);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /* Register everything one opened module publishes. */
 static gint
 registry_take_descs(GowlBarRegistry *self, GModule *module,
@@ -1041,6 +1215,8 @@ registry_take_descs(GowlBarRegistry *self, GModule *module,
 		entry->factory     = desc->factory;
 		entry->module      = module;
 		entry->source_path = g_strdup(source_path);
+		entry->so_path     = g_strdup(so_path);
+		entry->so_id       = registry_file_id(so_path);
 		entry->builtin     = FALSE;
 		registry_insert(self, entry);
 		registered++;
@@ -1058,7 +1234,9 @@ registry_take_descs(GowlBarRegistry *self, GModule *module,
 typedef struct {
 	GowlBarRegistry *registry;
 	const gchar     *source_path;
-	gchar           *so_path;
+	const gchar     *so_path;
+	const gchar     *open_path;   /* @so_path, or a copy of it */
+	GModule         *module;      /* mapped already, or opened here */
 	gint             registered;
 	GError          *error;
 } LoadCtx;
@@ -1067,20 +1245,24 @@ static void
 registry_load_body(gpointer data)
 {
 	LoadCtx *ctx = data;
-	GModule *module;
 
-	module = g_module_open(ctx->so_path, G_MODULE_BIND_LAZY);
-	if (module == NULL) {
-		g_set_error(&ctx->error, G_IO_ERROR, G_IO_ERROR_FAILED,
-		            "could not open '%s': %s", ctx->so_path,
-		            g_module_error());
-		return;
+	if (ctx->module == NULL) {
+		GModule *module;
+
+		module = g_module_open(ctx->open_path, G_MODULE_BIND_LAZY);
+		if (module == NULL) {
+			g_set_error(&ctx->error, G_IO_ERROR, G_IO_ERROR_FAILED,
+			            "could not open '%s': %s", ctx->so_path,
+			            g_module_error());
+			return;
+		}
+
+		/* Resident on purpose.  See gowl_bar_registry_unload(). */
+		g_module_make_resident(module);
+		ctx->module = module;
 	}
 
-	/* Resident on purpose.  See gowl_bar_registry_unload(). */
-	g_module_make_resident(module);
-
-	ctx->registered = registry_take_descs(ctx->registry, module,
+	ctx->registered = registry_take_descs(ctx->registry, ctx->module,
 	                                      ctx->source_path,
 	                                      ctx->so_path, &ctx->error);
 }
@@ -1172,15 +1354,67 @@ gboolean
 gowl_bar_registry_load_file(GowlBarRegistry *self, const gchar *path,
                             GError **error)
 {
+	g_autofree gchar *so_path = NULL;
+
+	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), FALSE);
+	g_return_val_if_fail(path != NULL, FALSE);
+
+	so_path = gowl_bar_registry_build_file(self, path, error);
+	if (so_path == NULL)
+		return FALSE;
+	return gowl_bar_registry_load_built(self, path, so_path, error);
+}
+
+/**
+ * gowl_bar_registry_build_file:
+ * @self: a registry
+ * @path: a `.so' or `.c' plugin
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the shared object to load
+ */
+gchar *
+gowl_bar_registry_build_file(GowlBarRegistry *self, const gchar *path,
+                             GError **error)
+{
+	gchar *so_path;
+
+	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), NULL);
+	g_return_val_if_fail(path != NULL, NULL);
+
+	if (!g_str_has_suffix(path, ".c"))
+		return g_strdup(path);
+
+	g_mutex_lock(&self->build_lock);
+	so_path = registry_compile(self, path, FALSE, error);
+	g_mutex_unlock(&self->build_lock);
+	return so_path;
+}
+
+/**
+ * gowl_bar_registry_load_built:
+ * @self: a registry
+ * @path: the plugin file, as the user named it
+ * @so_path: what gowl_bar_registry_build_file() returned for it
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: %TRUE when at least one plugin was registered
+ */
+gboolean
+gowl_bar_registry_load_built(GowlBarRegistry *self, const gchar *path,
+                             const gchar *so_path, GError **error)
+{
 	g_autofree gchar *basename = NULL;
 	g_autofree gchar *stem = NULL;
-	g_autofree gchar *so_path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *copy = NULL;
 	LoadCtx ctx;
 	gint signo;
 	gboolean survived;
 
 	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), FALSE);
 	g_return_val_if_fail(path != NULL, FALSE);
+	g_return_val_if_fail(so_path != NULL, FALSE);
 
 	basename = g_path_get_basename(path);
 	if (g_str_has_suffix(basename, ".so"))
@@ -1196,26 +1430,34 @@ gowl_bar_registry_load_file(GowlBarRegistry *self, const gchar *path,
 		            gowl_bar_registry_quarantine_reason(self, stem));
 		return FALSE;
 	}
+	if (!registry_may_replace(self, path, so_path, error))
+		return FALSE;
 
-	if (g_str_has_suffix(path, ".c")) {
-		so_path = registry_compile(self, path, FALSE, error);
-		if (so_path == NULL)
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.registry    = self;
+	ctx.source_path = path;
+	ctx.so_path     = so_path;
+	ctx.open_path   = so_path;
+	id = registry_file_id(so_path);
+	if (id != NULL && !registry_mapped_find(so_path, id, &ctx.module)) {
+		/* Mapped, and the file has changed since */
+		copy = registry_copy_object(so_path, error);
+		if (copy == NULL)
 			return FALSE;
-	} else {
-		so_path = g_strdup(path);
+		ctx.open_path = copy;
 	}
 
 	/* From here to journal_end, a crash is attributable to this
 	   plugin.  That window is the whole reason the journal exists. */
 	journal_begin(self, stem, path);
 
-	memset(&ctx, 0, sizeof(ctx));
-	ctx.registry    = self;
-	ctx.source_path = path;
-	ctx.so_path     = so_path;
-
 	survived = gowl_bar_guard_call(registry_load_body, &ctx, &signo,
 	                               "a bar plugin load");
+	/* The mapping keeps the file; its name was only for dlopen() */
+	if (copy != NULL)
+		g_unlink(copy);
+	if (id != NULL && ctx.module != NULL)
+		registry_mapped_note(so_path, id, ctx.module);
 	if (!survived) {
 		g_autofree gchar *reason = NULL;
 
@@ -1249,32 +1491,22 @@ gowl_bar_registry_load_file(GowlBarRegistry *self, const gchar *path,
 }
 
 /**
- * gowl_bar_registry_load_directory:
- * @self: a registry
- * @dir_path: a directory to scan
+ * gowl_bar_registry_list_directory:
+ * @dir_path: (nullable): a directory to scan
  *
- * Returns: how many files loaded successfully
+ * Returns: (transfer full) (array zero-terminated=1): the plugin files
  */
-gint
-gowl_bar_registry_load_directory(GowlBarRegistry *self, const gchar *dir_path)
+gchar **
+gowl_bar_registry_list_directory(const gchar *dir_path)
 {
 	g_autoptr(GDir) dir = NULL;
-	g_autoptr(GPtrArray) files = NULL;
+	GPtrArray *files;
 	const gchar *name;
-	guint i;
-	gint loaded;
 
-	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), 0);
-
-	if (dir_path == NULL)
-		return 0;
-
-	dir = g_dir_open(dir_path, 0, NULL);
-	if (dir == NULL)
-		return 0;
-
-	files = g_ptr_array_new_with_free_func(g_free);
-	while ((name = g_dir_read_name(dir)) != NULL) {
+	files = g_ptr_array_new();
+	if (dir_path != NULL)
+		dir = g_dir_open(dir_path, 0, NULL);
+	while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
 		if (!g_str_has_suffix(name, ".so") &&
 		    !g_str_has_suffix(name, ".c"))
 			continue;
@@ -1285,17 +1517,36 @@ gowl_bar_registry_load_directory(GowlBarRegistry *self, const gchar *dir_path)
 	   two plugins claiming one name must resolve the same way every
 	   start, not according to readdir. */
 	g_ptr_array_sort(files, registry_cmp_names);
+	g_ptr_array_add(files, NULL);
+	return (gchar **)g_ptr_array_free(files, FALSE);
+}
 
+/**
+ * gowl_bar_registry_load_directory:
+ * @self: a registry
+ * @dir_path: a directory to scan
+ *
+ * Returns: how many files loaded successfully
+ */
+gint
+gowl_bar_registry_load_directory(GowlBarRegistry *self, const gchar *dir_path)
+{
+	g_auto(GStrv) files = NULL;
+	guint i;
+	gint loaded;
+
+	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), 0);
+
+	files = gowl_bar_registry_list_directory(dir_path);
 	loaded = 0;
-	for (i = 0; i < files->len; i++) {
+	for (i = 0; files[i] != NULL; i++) {
 		g_autoptr(GError) error = NULL;
-		const gchar *file = g_ptr_array_index(files, i);
 
-		if (gowl_bar_registry_load_file(self, file, &error)) {
+		if (gowl_bar_registry_load_file(self, files[i], &error)) {
 			loaded++;
 		} else {
-			g_warning("gowl-bar: could not load '%s': %s", file,
-			          error->message);
+			g_warning("gowl-bar: could not load '%s': %s",
+			          files[i], error->message);
 		}
 	}
 	return loaded;
@@ -1346,28 +1597,78 @@ gboolean
 gowl_bar_registry_reload(GowlBarRegistry *self, const gchar *name,
                          GError **error)
 {
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *so_path = NULL;
+
+	path = gowl_bar_registry_dup_source(self, name, error);
+	if (path == NULL)
+		return FALSE;
+	so_path = gowl_bar_registry_build_file(self, path, error);
+	if (so_path == NULL)
+		return FALSE;
+	return gowl_bar_registry_reload_built(self, name, so_path, error);
+}
+
+/**
+ * gowl_bar_registry_dup_source:
+ * @self: a registry
+ * @name: a registered name
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the file @name is reloaded from
+ */
+gchar *
+gowl_bar_registry_dup_source(GowlBarRegistry *self, const gchar *name,
+                             GError **error)
+{
 	RegistryEntry *entry;
-	g_autofree gchar *source_path = NULL;
 	const gchar *resolved;
 
-	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), FALSE);
-	g_return_val_if_fail(name != NULL, FALSE);
+	g_return_val_if_fail(GOWL_IS_BAR_REGISTRY(self), NULL);
+	g_return_val_if_fail(name != NULL, NULL);
 
 	resolved = registry_resolve(self, name);
 	entry = g_hash_table_lookup(self->entries, resolved);
 	if (entry == NULL) {
 		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
 		            "no bar plugin named '%s'", name);
-		return FALSE;
+		return NULL;
 	}
 	if (entry->builtin || entry->source_path == NULL) {
 		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
 		            "'%s' is built in and has no file to reload",
 		            resolved);
-		return FALSE;
+		return NULL;
 	}
+	return g_strdup(entry->source_path);
+}
 
-	source_path = g_strdup(entry->source_path);
+/**
+ * gowl_bar_registry_reload_built:
+ * @self: a registry
+ * @name: a registered name
+ * @so_path: what gowl_bar_registry_build_file() returned for its source
+ * @error: (nullable): return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+gowl_bar_registry_reload_built(GowlBarRegistry *self, const gchar *name,
+                               const gchar *so_path, GError **error)
+{
+	g_autofree gchar *path = NULL;
+	const gchar *resolved;
+
+	g_return_val_if_fail(so_path != NULL, FALSE);
+
+	path = gowl_bar_registry_dup_source(self, name, error);
+	if (path == NULL)
+		return FALSE;
+	/* Asked before anything is dropped: a plugin that cannot be
+	   replaced is left running */
+	if (!registry_may_replace(self, path, so_path, error))
+		return FALSE;
+	resolved = registry_resolve(self, name);
 
 	/* Drop the entry first so live instances are released before the
 	   replacement registers; the reload then looks exactly like a
@@ -1376,5 +1677,5 @@ gowl_bar_registry_reload(GowlBarRegistry *self, const gchar *name,
 	              resolved);
 	g_hash_table_remove(self->entries, resolved);
 
-	return gowl_bar_registry_load_file(self, source_path, error);
+	return gowl_bar_registry_load_built(self, path, so_path, error);
 }

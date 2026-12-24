@@ -196,6 +196,197 @@ test_a_c_plugin_compiles_loads_and_runs(void)
 	g_assert_false(gowl_bar_registry_has(registry, "tiny"));
 }
 
+/* Build @source and put the object at @so_path as a linker does: a new
+   file under the old name.  FALSE when nothing can be built here. */
+static gboolean
+install_object(GowlBarRegistry *registry, const gchar *dir,
+               const gchar *source, const gchar *so_path)
+{
+	g_autofree gchar *c_path = write_plugin(dir, "made.c", source);
+	g_autofree gchar *built = NULL;
+	g_autofree gchar *staged = g_strconcat(so_path, ".new", NULL);
+	g_autofree gchar *data = NULL;
+	g_autoptr(GError) error = NULL;
+	gsize len;
+
+	built = gowl_bar_registry_build_file(registry, c_path, &error);
+	g_unlink(c_path);
+	if (built == NULL) {
+		g_test_skip(error->message);
+		return FALSE;
+	}
+	g_assert_true(g_file_get_contents(built, &data, &len, NULL));
+	g_assert_true(g_file_set_contents(staged, data, (gssize)len, NULL));
+	g_assert_cmpint(g_rename(staged, so_path), ==, 0);
+	return TRUE;
+}
+
+static void
+assert_tiny_says(GowlBarRegistry *registry, const gchar *want)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *label = NULL;
+	GowlBarPlugin *plugin;
+
+	plugin = gowl_bar_registry_instantiate(registry, "tiny", &error);
+	g_assert_no_error(error);
+	gowl_bar_plugin_poll(plugin);
+	label = gowl_bar_plugin_dup_label(plugin);
+	g_assert_cmpstr(label, ==, want);
+	g_object_unref(plugin);
+}
+
+/*
+ * A rebuilt `.so' is what a reload runs.  The first one stays mapped,
+ * and dlopen() answers a path it has mapped with the mapping: the
+ * reload said it worked and ran the old code.
+ */
+static void
+test_a_rebuilt_so_is_reloaded(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *third = NULL;
+	g_autoptr(GowlBarRegistry) registry = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (g_find_program_in_path("gcc") == NULL) {
+		g_test_skip("no compiler, so there is nothing to load");
+		return;
+	}
+	dir = g_dir_make_tmp("gowl-bar-so-XXXXXX", NULL);
+	path = g_build_filename(dir, "tiny.so", NULL);
+	first = g_strdup_printf(plugin_source, "so one");
+	second = g_strdup_printf(plugin_source, "so two");
+	third = g_strdup_printf(plugin_source, "so three");
+	registry = gowl_bar_registry_new(dir);
+
+	if (!install_object(registry, dir, first, path))
+		return;
+	g_assert_true(gowl_bar_registry_load_file(registry, path, &error));
+	assert_tiny_says(registry, "so one");
+
+	/* Nothing changed: the same code, without a second mapping */
+	g_assert_true(gowl_bar_registry_reload(registry, "tiny", &error));
+	assert_tiny_says(registry, "so one");
+
+	g_assert_true(install_object(registry, dir, second, path));
+	g_assert_true(gowl_bar_registry_reload(registry, "tiny", &error));
+	g_assert_no_error(error);
+	assert_tiny_says(registry, "so two");
+
+	/* And the one after that, and by loading it instead */
+	g_assert_true(install_object(registry, dir, third, path));
+	g_assert_true(gowl_bar_registry_load_file(registry, path, &error));
+	assert_tiny_says(registry, "so three");
+	g_assert_true(gowl_bar_registry_reload(registry, "tiny", &error));
+	assert_tiny_says(registry, "so three");
+}
+
+static const gchar *factory_source =
+	"#include <gowl/barkit/gowl-bar-plugin.h>\n"
+	"#include <gowl/barkit/gowl-bar-registry.h>\n"
+	"\n"
+	"static GowlBarPlugin *\n"
+	"make(const gchar *name, const gchar *param, gpointer data)\n"
+	"{\n"
+	"\t(void)name; (void)param; (void)data;\n"
+	"\treturn NULL;\n"
+	"}\n"
+	"\n"
+	"static const GowlBarPluginDesc descs[] = {\n"
+	"\t{ GOWL_BAR_PLUGIN_ABI, \"typed\", \"Typed\", NULL, \"%s\",\n"
+	"\t  NULL, make, { NULL, NULL, NULL, NULL } }\n"
+	"};\n"
+	"\n"
+	"G_MODULE_EXPORT const GowlBarPluginDesc *\n"
+	"gowl_bar_plugin_query(guint *n_descs)\n"
+	"{\n"
+	"\t*n_descs = G_N_ELEMENTS(descs);\n"
+	"\treturn descs;\n"
+	"}\n";
+
+static void
+count_unloads(GowlBarRegistry *registry, const gchar *name, gpointer data)
+{
+	(void)registry; (void)name;
+	(*(guint *)data)++;
+}
+
+/* A plugin whose type is registered for good is not said to have been
+   reloaded, and keeps running. */
+static void
+test_a_changed_factory_plugin_is_refused(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *one = NULL;
+	g_autofree gchar *two = NULL;
+	g_autoptr(GowlBarRegistry) registry = NULL;
+	g_autoptr(GError) error = NULL;
+	guint unloads = 0;
+
+	if (g_find_program_in_path("gcc") == NULL) {
+		g_test_skip("no compiler, so there is nothing to load");
+		return;
+	}
+	dir = g_dir_make_tmp("gowl-bar-type-XXXXXX", NULL);
+	one = g_strdup_printf(factory_source, "1");
+	two = g_strdup_printf(factory_source, "2");
+	path = write_plugin(dir, "typed.c", one);
+	registry = gowl_bar_registry_new(dir);
+	if (!gowl_bar_registry_load_file(registry, path, &error)) {
+		g_test_skip(error->message);
+		return;
+	}
+	g_signal_connect(registry, "plugin-unloaded",
+	                 G_CALLBACK(count_unloads), &unloads);
+
+	/* Unchanged: the same object, and nothing to register again */
+	g_assert_true(gowl_bar_registry_reload(registry, "typed", &error));
+	g_assert_cmpuint(unloads, ==, 1);
+
+	g_assert_true(g_file_set_contents(path, two, -1, NULL));
+	g_assert_false(gowl_bar_registry_reload(registry, "typed", &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+	g_assert_nonnull(strstr(error->message, "restart"));
+	g_clear_error(&error);
+	g_assert_false(gowl_bar_registry_load_file(registry, path, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+	g_assert_true(gowl_bar_registry_has(registry, "typed"));
+	g_assert_cmpuint(unloads, ==, 1);
+}
+
+/* An edit that does not compile leaves the plugin that does. */
+static void
+test_a_broken_edit_keeps_the_plugin(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(GowlBarRegistry) registry = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (g_find_program_in_path("gcc") == NULL) {
+		g_test_skip("no compiler, so .c plugins cannot be built");
+		return;
+	}
+	dir = g_dir_make_tmp("gowl-bar-broken-XXXXXX", NULL);
+	body = g_strdup_printf(plugin_source, "kept");
+	path = write_plugin(dir, "tiny.c", body);
+	registry = gowl_bar_registry_new(dir);
+	if (!gowl_bar_registry_load_file(registry, path, &error)) {
+		g_test_skip(error->message);
+		return;
+	}
+	g_assert_true(g_file_set_contents(path, "not C at all;\n", -1, NULL));
+	g_assert_false(gowl_bar_registry_reload(registry, "tiny", &error));
+	g_assert_nonnull(error);
+	assert_tiny_says(registry, "kept");
+}
+
 static void
 test_a_wrong_abi_plugin_is_refused(void)
 {
@@ -414,6 +605,12 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/bar-plugin-load/c-script-round-trip",
 	                test_a_c_plugin_compiles_loads_and_runs);
+	g_test_add_func("/bar-plugin-load/rebuilt-so-is-reloaded",
+	                test_a_rebuilt_so_is_reloaded);
+	g_test_add_func("/bar-plugin-load/changed-factory-refused",
+	                test_a_changed_factory_plugin_is_refused);
+	g_test_add_func("/bar-plugin-load/broken-edit-keeps-the-plugin",
+	                test_a_broken_edit_keeps_the_plugin);
 	g_test_add_func("/bar-plugin-load/wrong-abi-refused",
 	                test_a_wrong_abi_plugin_is_refused);
 	g_test_add_func("/bar-plugin-load/junk-refused",

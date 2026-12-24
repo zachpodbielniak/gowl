@@ -139,8 +139,20 @@ typedef void (*PortalCaptureStoppedFunc)(PortalCaptureStream *stream,
 typedef void (*PortalCaptureFailedFunc)(PortalCaptureStream *stream,
                                         gpointer             user_data);
 
+/**
+ * PortalCaptureLostFunc:
+ * @user_data: as given to portal_capture_set_lost_callback()
+ *
+ * The connection to the compositor is gone for good.  Called once, from
+ * the main loop.
+ */
+typedef void (*PortalCaptureLostFunc)(gpointer user_data);
+
 PortalCapture *portal_capture_new  (GError **error);
 void           portal_capture_free (PortalCapture *self);
+void           portal_capture_set_lost_callback (PortalCapture         *self,
+                                                 PortalCaptureLostFunc  cb,
+                                                 gpointer               user_data);
 
 /**
  * portal_capture_available:

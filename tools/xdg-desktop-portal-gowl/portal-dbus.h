@@ -37,6 +37,12 @@ typedef struct _PortalDbus PortalDbus;
 PortalDbus * portal_dbus_new  (PortalWayland *wl, PortalEis *eis);
 void         portal_dbus_free (PortalDbus *self);
 
+/* Called once when the capture connection this owns loses the
+ * compositor; see PortalLostFunc. */
+void         portal_dbus_set_lost_callback (PortalDbus     *self,
+                                            PortalLostFunc  cb,
+                                            gpointer        user_data);
+
 G_END_DECLS
 
 #endif /* PORTAL_DBUS_H */

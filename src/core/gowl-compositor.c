@@ -3291,6 +3291,9 @@ lock_restore_input(GowlCompositor *self)
  *
  * This is used by built-in lock handler modules.  External session
  * lock clients use the ext-session-lock-v1 protocol instead.
+ *
+ * Locking a session that is already locked does nothing, and unlocking
+ * one that a lock client holds is refused: see GowlLockHolder.
  */
 void
 gowl_compositor_set_locked(
@@ -3301,6 +3304,16 @@ gowl_compositor_set_locked(
 
 	if (self->locked == locked)
 		return;
+
+	/* Only a module's own lock is a module's to release.  A lock
+	 * client, or the one that died and left the session sealed, is
+	 * released by its own unlock request or by
+	 * gowl_compositor_unlock_session(), never from here. */
+	if (!locked && self->lock_holder != GOWL_LOCK_HOLDER_MODULE) {
+		g_warning("a lock module asked to release a lock it does not "
+		          "hold; the session stays locked");
+		return;
+	}
 
 	if (locked) {
 		/* Enable locked background */
@@ -3330,6 +3343,7 @@ gowl_compositor_set_locked(
 		 * as sent to a client would never be cleared. */
 		gowl_text_input_forget_presses(self);
 		self->locked = TRUE;
+		self->lock_holder = GOWL_LOCK_HOLDER_MODULE;
 		/* The pointer too: see lock_take_pointer(). */
 		lock_take_pointer(self);
 		/* The backdrop is what hides the desktop behind the module's
@@ -3339,6 +3353,7 @@ gowl_compositor_set_locked(
 		g_debug("Session locked (built-in)");
 	} else {
 		self->locked = FALSE;
+		self->lock_holder = GOWL_LOCK_HOLDER_NONE;
 		/* Disable locked background */
 		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
 		/* Restore the keyboard (a launcher's grab first) and the
@@ -3912,6 +3927,7 @@ gowl_compositor_unlock_session(GowlCompositor *self)
 	 * only be recovered from another VT.
 	 */
 	self->locked = FALSE;
+	self->lock_holder = GOWL_LOCK_HOLDER_NONE;
 	if (self->locked_bg != NULL)
 		wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
 	lock_restore_input(self);
@@ -10395,6 +10411,32 @@ monitor_effect_wake_arm(GowlMonitor *m, gint64 now_us)
 	wl_event_source_timer_update(m->effect_wake, delay_ms);
 }
 
+/*
+ * Commit a finished frame, dropping the tearing request if the backend
+ * will not have it.
+ *
+ * Tearing is a wish: drivers refuse an async page flip for reasons that
+ * come and go with the frame -- the format, a cursor or overlay plane, a
+ * gamma change or an adaptive-sync flip in the same commit -- and some
+ * never do it.  wlroots passes the refusal on as a failed commit, so a
+ * fullscreen game that asked for tearing on such an output got no frames
+ * at all.  Asked first with a test, and tried again without it if the
+ * commit itself still failed.
+ */
+gboolean
+gowl_monitor_commit_frame(GowlMonitor *m, struct wlr_output_state *state)
+{
+	if (state->tearing_page_flip
+	    && !wlr_output_test_state(m->wlr_output, state))
+		state->tearing_page_flip = false;
+	if (wlr_output_commit_state(m->wlr_output, state))
+		return TRUE;
+	if (!state->tearing_page_flip)
+		return FALSE;
+	state->tearing_page_flip = false;
+	return wlr_output_commit_state(m->wlr_output, state);
+}
+
 static void
 on_monitor_frame(struct wl_listener *listener, void *data)
 {
@@ -10502,7 +10544,7 @@ on_monitor_frame(struct wl_listener *listener, void *data)
 			m->gamma_dirty = FALSE;
 		}
 
-		if (!wlr_output_commit_state(m->wlr_output, &state))
+		if (!gowl_monitor_commit_frame(m, &state))
 			monitor_frame_failed(m, "the output refused the frame");
 		else
 			m->commit_failures = 0;
@@ -13825,10 +13867,11 @@ compositor_handle_key(
 		recording_note(self, &rec);
 	}
 
-	if (nsyms > 0 && state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		g_info("on_kb_key: keycode=%u sym=0x%04x mods=0x%x clean=0x%x",
-		       keycode, (guint)syms[0], mods, GOWL_CLEANMASK(mods));
-	}
+	/* The key itself is never logged, at any level: this runs before
+	 * the lock branch, so a log of keys is a log of the lock screen's
+	 * password -- and unlocked it is still every password typed into a
+	 * window.  The input recorder above is the way to see keys, and it
+	 * withholds those.  tests/test-key-log-guard.sh refuses a log here. */
 
 	/* Notify idle system of activity -- not for a key a program
 	 * injected (gowl_compositor_note_input_activity() says why). */
@@ -14055,11 +14098,6 @@ compositor_handle_key(
 			                                  keycode);
 			n_raw = xkb_keymap_key_get_syms_by_level(
 				kb->keymap, keycode, layout, 0, &raw_syms);
-
-			if (n_raw > 0) {
-				g_debug("on_kb_key: level-0 fallback sym=0x%04x (n=%d)",
-				        (guint)raw_syms[0], n_raw);
-			}
 
 			for (i = 0; i < n_raw; i++) {
 				if (dispatch_key(self, mods, (guint)raw_syms[i],
@@ -19591,6 +19629,19 @@ layer_focus_on_click(
 		layer_grant_keyboard(self, ls, FALSE);
 }
 
+/*
+ * The scene layer a layer surface's popups belong in: its own, but at
+ * least the TOP one, so a background or bottom surface's menu is not
+ * under the windows.
+ */
+static struct wlr_scene_tree *
+layer_popup_parent(GowlCompositor *self, enum zwlr_layer_shell_v1_layer layer)
+{
+	if (layer < ZWLR_LAYER_SHELL_V1_LAYER_TOP)
+		return self->layers[GOWL_SCENE_LAYER_TOP];
+	return self->layers[layermap(layer)];
+}
+
 /**
  * on_new_layer_surface:
  *
@@ -19648,11 +19699,9 @@ on_new_layer_surface(struct wl_listener *listener, void *data)
 	 * surface's data (dwl's createlayersurface() does the same).
 	 * Nothing set it, so a layer surface's popup -- a bar's menu, a
 	 * launcher's completion list -- was never put in the scene: it
-	 * mapped and was never seen.  At least the TOP layer, so a
-	 * background or bottom surface's menu is not under the windows. */
-	ls->popups = wlr_scene_tree_create(
-		wlr_layer_surface->pending.layer < ZWLR_LAYER_SHELL_V1_LAYER_TOP
-		? self->layers[GOWL_SCENE_LAYER_TOP] : scene_layer);
+	 * mapped and was never seen. */
+	ls->popups = wlr_scene_tree_create(layer_popup_parent(self,
+		wlr_layer_surface->pending.layer));
 	wlr_layer_surface->surface->data = ls->popups;
 	/* NOTE: do NOT set ls->scene->node.data here.  The xytonode()
 	 * tree walk casts all non-NULL node.data as GowlClient*, so
@@ -19721,6 +19770,12 @@ on_layer_commit(struct wl_listener *listener, void *data)
 		ls->wlr_layer_surface->current.layer)];
 	if (target_layer != ls->scene->node.parent) {
 		wlr_scene_node_reparent(&ls->scene->node, target_layer);
+		/* Its open menus with it: left behind, a bar moved to the
+		 * overlay layer had them drawn, and clicked, underneath. */
+		if (ls->popups != NULL)
+			wlr_scene_node_reparent(&ls->popups->node,
+				layer_popup_parent(self,
+					ls->wlr_layer_surface->current.layer));
 		ls->layer = (gint)ls->wlr_layer_surface->current.layer;
 	}
 
@@ -19908,6 +19963,12 @@ on_destroy_decoration(struct wl_listener *listener, void *data)
  * Enables the locked background, unfocuses all clients, and listens
  * for lock surface creation and unlock events.
  * Ported from dwl's locksession().
+ *
+ * Refused while another lock holds the session, a lock client's or a
+ * module's: it would cover the prompt that is up, take its keys, and
+ * its unlock would open a session it never locked.  One whose lock
+ * client died may be taken over, which is how a restarted lock program
+ * gets its prompt back on the sealed screen.
  */
 static void
 on_new_session_lock(struct wl_listener *listener, void *data)
@@ -19918,14 +19979,17 @@ on_new_session_lock(struct wl_listener *listener, void *data)
 	self = wl_container_of(listener, self, new_session_lock);
 	session_lock = (struct wlr_session_lock_v1 *)data;
 
-	/* Enable locked background */
-	wlr_scene_node_set_enabled(&self->locked_bg->node, TRUE);
-
-	/* Reject if already locked */
-	if (self->cur_lock != NULL) {
+	/* Reject if already locked; the client is told `finished'. */
+	if (self->lock_holder == GOWL_LOCK_HOLDER_CLIENT
+	    || self->lock_holder == GOWL_LOCK_HOLDER_MODULE) {
+		g_message("lock: refused a second lock client; the session is "
+		          "already locked");
 		wlr_session_lock_v1_destroy(session_lock);
 		return;
 	}
+
+	/* Enable locked background */
+	wlr_scene_node_set_enabled(&self->locked_bg->node, TRUE);
 
 	/* Drop any layer-surface keyboard grab before unfocusing: the
 	 * lock client owns input from here, and a grab left standing
@@ -19944,6 +20008,7 @@ on_new_session_lock(struct wl_listener *listener, void *data)
 	/* Store lock reference */
 	self->cur_lock = session_lock;
 	self->locked = TRUE;
+	self->lock_holder = GOWL_LOCK_HOLDER_CLIENT;
 
 	/* The pointer leaves the desktop with the keyboard. */
 	lock_take_pointer(self);
@@ -20153,6 +20218,7 @@ on_session_lock_destroy(struct wl_listener *listener, void *data)
 	wl_list_remove(&self->lock_unlock.link);
 
 	self->cur_lock = NULL;
+	self->lock_holder = GOWL_LOCK_HOLDER_ORPHANED;
 
 	/*
 	 * The session stays locked.  That is the protocol's central
@@ -20202,6 +20268,7 @@ on_session_unlock(struct wl_listener *listener, void *data)
 
 	self->cur_lock = NULL;
 	self->locked = FALSE;
+	self->lock_holder = GOWL_LOCK_HOLDER_NONE;
 
 	wlr_scene_node_set_enabled(&self->locked_bg->node, FALSE);
 

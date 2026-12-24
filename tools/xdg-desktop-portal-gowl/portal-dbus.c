@@ -78,6 +78,8 @@ struct _PortalDbus {
 	 * Wayland connection binding ext-image-copy-capture, NULL when the
 	 * compositor cannot be reached for it. */
 	PortalCapture    *capture;
+	PortalLostFunc    lost_cb;      /* told when that connection dies */
+	gpointer          lost_data;
 	/* Screenshot needs only that, not PipeWire.  NULL when the
 	 * compositor offers no image-copy-capture: the interface is then
 	 * not exported and the frontend routes elsewhere. */
@@ -1126,6 +1128,15 @@ static const GDBusInterfaceVTable rd_vtable = {
  * --------------------------------------------------------------- */
 
 static void
+on_capture_lost(gpointer user_data)
+{
+	PortalDbus *self = user_data;
+
+	if (self->lost_cb != NULL)
+		self->lost_cb(self->lost_data);
+}
+
+static void
 on_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer user_data)
 {
 	PortalDbus *self = user_data;
@@ -1152,6 +1163,9 @@ on_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer user_data)
 			g_message("portal: no screen capture: %s",
 				cap_error != NULL ? cap_error->message : "?");
 			g_clear_error(&cap_error);
+		} else {
+			portal_capture_set_lost_callback(self->capture,
+				on_capture_lost, self);
 		}
 	}
 	if (self->capture != NULL) {
@@ -1259,6 +1273,16 @@ portal_dbus_new(PortalWayland *wl, PortalEis *eis)
 		on_bus_acquired, on_name_acquired, on_name_lost, self, NULL);
 
 	return self;
+}
+
+void
+portal_dbus_set_lost_callback(PortalDbus *self, PortalLostFunc cb,
+                              gpointer user_data)
+{
+	g_return_if_fail(self != NULL);
+
+	self->lost_cb = cb;
+	self->lost_data = user_data;
 }
 
 void

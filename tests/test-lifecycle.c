@@ -48,7 +48,9 @@
  *    its mirrors and its wlroots pointers at once (wlroots aborted on
  *    the mirror's listener left on the freed surface);
  *  - a geometry past any output cannot overflow the core's arithmetic;
- *  - stopping a locked compositor does not start the lock program.
+ *  - stopping a locked compositor does not start the lock program;
+ *  - a layer surface that changes layer takes its open popups along;
+ *  - an output that refuses to tear still gets its frames.
  */
 
 #define _GNU_SOURCE
@@ -63,6 +65,7 @@
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
 #include <wlr/backend/multi.h>
+#include <wlr/interfaces/wlr_output.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
@@ -223,7 +226,7 @@ on_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface,
 			&ext_session_lock_manager_v1_interface, 1);
 	else if (g_strcmp0(iface, zwlr_layer_shell_v1_interface.name) == 0)
 		c->layer_shell = wl_registry_bind(reg, name,
-			&zwlr_layer_shell_v1_interface, 1);
+			&zwlr_layer_shell_v1_interface, 2);
 }
 static void on_global_remove(void *d, struct wl_registry *r, uint32_t n)
 { (void)d; (void)r; (void)n; }
@@ -754,6 +757,8 @@ test_layer_popup_is_shown(void)
 	struct wlr_scene_node *n;
 	struct wlr_scene_buffer *buf;
 	struct wlr_scene_surface *ss;
+	GowlLayerSurface *ls;
+	GList *l;
 	gdouble sx, sy;
 
 	if (!rig_up(&r, "1")) {
@@ -809,6 +814,35 @@ test_layer_popup_is_shown(void)
 	g_assert_nonnull(ss);
 	g_assert_cmpint(wl_resource_get_id(ss->surface->resource), ==,
 	                wl_proxy_get_id((struct wl_proxy *)ps));
+
+	/* The bar goes to another layer with its menu open, and the menu
+	 * goes with it: it stayed behind, and the bar was drawn over it and
+	 * took its clicks.  Down to the bottom layer it stops at TOP. */
+	ls = NULL;
+	for (l = r.comp->monitors; l != NULL && ls == NULL; l = l->next) {
+		GowlMonitor *m = (GowlMonitor *)l->data;
+
+		if (m->layer_surfaces != NULL)
+			ls = (GowlLayerSurface *)m->layer_surfaces->data;
+	}
+	g_assert_nonnull(ls);
+	g_assert_true(ls->popups->node.parent
+	              == r.comp->layers[GOWL_SCENE_LAYER_TOP]);
+	zwlr_layer_surface_v1_set_layer(layer,
+		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	g_assert_true(ls->scene->node.parent
+	              == r.comp->layers[GOWL_SCENE_LAYER_OVERLAY]);
+	g_assert_true(ls->popups->node.parent == ls->scene->node.parent);
+	zwlr_layer_surface_v1_set_layer(layer,
+		ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM);
+	wl_surface_commit(c->surface);
+	pump(&r, 50);
+	g_assert_true(ls->scene->node.parent
+	              == r.comp->layers[GOWL_SCENE_LAYER_BOTTOM]);
+	g_assert_true(ls->popups->node.parent
+	              == r.comp->layers[GOWL_SCENE_LAYER_TOP]);
 
 	xdg_popup_destroy(popup);
 	xdg_surface_destroy(pxs);
@@ -1832,6 +1866,89 @@ test_token_and_renderer_hold_weakly(void)
 	gowl_focus_token_free(token);
 }
 
+/* An output whose driver will not flip asynchronously: the real one with
+ * its test and commit refusing any state that asks to tear. */
+static const struct wlr_output_impl *real_impl;
+static gboolean refuse_in_test;
+
+/* The backend knows its outputs by their implementation, so it is put
+   back for the call. */
+static bool
+on_real_output(struct wlr_output *output, const struct wlr_output_state *state,
+               bool (*call)(struct wlr_output *,
+                            const struct wlr_output_state *))
+{
+	const struct wlr_output_impl *ours = output->impl;
+	bool ok;
+
+	if (call == NULL)
+		return true;
+	output->impl = real_impl;
+	ok = call(output, state);
+	output->impl = ours;
+	return ok;
+}
+
+static bool
+no_tear_test(struct wlr_output *output, const struct wlr_output_state *state)
+{
+	if (refuse_in_test && state->tearing_page_flip)
+		return false;
+	return on_real_output(output, state, real_impl->test);
+}
+
+static bool
+no_tear_commit(struct wlr_output *output, const struct wlr_output_state *state)
+{
+	if (state->tearing_page_flip)
+		return false;
+	return on_real_output(output, state, real_impl->commit);
+}
+
+/*
+ * A frame that asked to tear on an output that will not is shown without
+ * tearing.  The refusal failed the whole commit and nothing asked again,
+ * so a fullscreen game got no frames.  Refused up front by the test, as
+ * a driver that knows does, and only at the commit, as one that does not.
+ */
+static void
+test_tearing_refused_still_commits(void)
+{
+	Rig r;
+	GowlMonitor *m;
+	struct wlr_output_impl impl;
+	gint pass;
+
+	if (!rig_up(&r, "1")) {
+		rig_down(&r);
+		return;
+	}
+	m = (GowlMonitor *)r.comp->monitors->data;
+	real_impl = m->wlr_output->impl;
+	impl = *real_impl;
+	impl.test = no_tear_test;
+	impl.commit = no_tear_commit;
+	m->wlr_output->impl = &impl;
+
+	for (pass = 0; pass < 2; pass++) {
+		struct wlr_output_state state;
+		guint32 seq = m->wlr_output->commit_seq;
+
+		refuse_in_test = pass == 0;
+		wlr_output_state_init(&state);
+		g_assert_true(wlr_scene_output_build_state(m->scene_output,
+		                                           &state, NULL));
+		state.tearing_page_flip = true;
+		g_assert_true(gowl_monitor_commit_frame(m, &state));
+		g_assert_false(state.tearing_page_flip);
+		g_assert_cmpuint(m->wlr_output->commit_seq, >, seq);
+		wlr_output_state_finish(&state);
+		pump(&r, 30);
+	}
+	m->wlr_output->impl = real_impl;
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1845,6 +1962,8 @@ main(int argc, char *argv[])
 	                test_window_mapped_without_output);
 	g_test_add_func("/lifecycle/output-switched-off",
 	                test_output_switched_off);
+	g_test_add_func("/lifecycle/tearing-refused-still-commits",
+	                test_tearing_refused_still_commits);
 	g_test_add_func("/lifecycle/layer-popup-is-shown",
 	                test_layer_popup_is_shown);
 	g_test_add_func("/lifecycle/unplug-skips-dark-output",

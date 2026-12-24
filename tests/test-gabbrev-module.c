@@ -1288,6 +1288,76 @@ test_text_input_fallback(
 	g_mutex_unlock(&b->r.client.lock);
 }
 
+/* A thread of this process named @name is still running. */
+static gboolean
+thread_named(const gchar *name)
+{
+	g_autoptr(GDir) dir = g_dir_open("/proc/self/task", 0, NULL);
+	const gchar *id;
+
+	while (dir != NULL && (id = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *comm = NULL;
+
+		path = g_build_filename("/proc/self/task", id, "comm", NULL);
+		if (g_file_get_contents(path, &comm, NULL, NULL)
+		    && g_strcmp0(g_strstrip(comm), name) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * The compositor goes down while a `c' variable is compiling.  The
+ * worker held the module's address and posted its result there: a lock
+ * and a queue in freed memory.  In a subprocess with freed memory filled
+ * with garbage, so that it is a crash or a hang and not a matter of luck.
+ */
+static void
+test_c_build_outlives_module(void)
+{
+	Bench b;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *add = NULL;
+	gint64 deadline;
+
+	if (!g_test_subprocess()) {
+		/* Without the per-thread cache, which skips the filling */
+		g_setenv("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0",
+		         TRUE);
+		g_setenv("MALLOC_PERTURB_", "165", TRUE);
+		g_test_trap_subprocess(NULL, 60 * G_USEC_PER_SEC,
+		                       G_TEST_SUBPROCESS_DEFAULT);
+		g_unsetenv("MALLOC_PERTURB_");
+		g_unsetenv("GLIBC_TUNABLES");
+		g_test_trap_assert_passed();
+		return;
+	}
+	bench_up(&b, NULL);
+	if (!b.up)
+		return;
+	/* Extra flags go through a shell, which is a way to be slow */
+	mark = g_build_filename(xdg_scratch, "building", NULL);
+	add = g_strdup_printf("gabbrev-add --name slow {matches: ["
+		"{trigger: ';slow', replace: '{{v}}', vars: "
+		"[{name: v, type: c, params: {cflags: '$(touch %s; sleep 1)', "
+		"code: 'return g_strdup(\"late\");'}}]}]}", mark);
+	command_ok(&b, add);
+	type(&b, ";slow");
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (!g_file_test(mark, G_FILE_TEST_EXISTS)
+	       && g_get_monotonic_time() < deadline)
+		pump(&b.r, 10);
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+
+	bench_down(&b, NULL);
+	g_assert_true(thread_named("gabbrev-cc"));
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (thread_named("gabbrev-cc") && g_get_monotonic_time() < deadline)
+		g_usleep(20000);
+	g_assert_false(thread_named("gabbrev-cc"));
+}
+
 #define ADD(name, fn) \
 	g_test_add(name, Bench, NULL, bench_up, fn, bench_down)
 
@@ -1325,6 +1395,8 @@ main(int argc, char **argv)
 	ADD("/gabbrev/module/text-input-fallback", test_text_input_fallback);
 	g_test_add("/gabbrev/module/macro-variables", Bench, NULL,
 	           bench_up_macro, test_macro_variables, bench_down_macro);
+	g_test_add_func("/gabbrev/module/c-build-outlives-module",
+	                test_c_build_outlives_module);
 	rc = g_test_run();
 	forget_state();
 	/* The clipboard history's files, and the directories */

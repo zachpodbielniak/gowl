@@ -22,6 +22,11 @@
  * at the wrong size, which is the protocol making sure a lock screen
  * cannot be a hole.  Committing one here is also what makes this a test
  * of the whole path rather than of a listener.
+ *
+ * And the two kinds of lock against each other.  The built-in module and
+ * a lock client did not know about one another: whichever came second
+ * covered the first, and its unlock opened the session the first was
+ * still guarding.  Both orders are tried here with the real module.
  */
 
 #include <glib.h>
@@ -67,6 +72,8 @@ typedef struct {
 
 	/* Read by the test thread. */
 	gint locked;       /* the compositor confirmed the lock */
+	gint finished;     /* the compositor refused or ended it */
+	gint unlock;       /* set by the test: unlock, then go */
 	gint keys;         /* key events received */
 	gint entered;      /* keyboard focus arrived (enters so far) */
 	gint stop;
@@ -133,6 +140,7 @@ lock_locked(void *data, struct ext_session_lock_v1 *lock)
 static void
 lock_finished(void *data, struct ext_session_lock_v1 *lock)
 {
+	g_atomic_int_set(&((Client *)data)->finished, 1);
 	g_atomic_int_set(&((Client *)data)->stop, 1);
 }
 
@@ -308,6 +316,13 @@ client_thread(gpointer data)
 	 * read() waiting for an event that is never coming. */
 	while (!g_atomic_int_get(&c->stop)) {
 		struct pollfd pfd;
+
+		if (g_atomic_int_get(&c->unlock) != 0) {
+			ext_session_lock_v1_unlock_and_destroy(c->lock);
+			c->lock = NULL;
+			wl_display_roundtrip(c->display);
+			break;
+		}
 
 		while (wl_display_prepare_read(c->display) != 0) {
 			if (wl_display_dispatch_pending(c->display) < 0)
@@ -552,6 +567,196 @@ lock_keyboard_survives_unplug(void)
 	rig_down(&r);
 }
 
+/* ── One lock at a time ──────────────────────────────────────────── */
+
+/* Loads the real screenlock module into @r, the way main() does, with
+ * @timeout seconds of idle before it locks by itself. */
+static GowlModule *
+load_screenlock(Rig *r, const gchar *timeout)
+{
+	g_autofree gchar *path = NULL;
+	g_autoptr(GHashTable) settings = NULL;
+	GError *error = NULL;
+	GowlModule *mod;
+
+	path = g_build_filename(GOWL_TEST_MODULE_DIR, "screenlock.so", NULL);
+	if (!gowl_module_manager_load_module(r->modules, path, &error))
+		g_error("%s", error->message);
+	gowl_module_manager_activate_all(r->modules);
+	mod = gowl_module_manager_find_module(r->modules, "screenlock");
+	g_assert_nonnull(mod);
+	settings = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(settings, (gpointer)"auto-lock-timeout",
+	                    (gpointer)timeout);
+	gowl_module_configure(mod, settings);
+	gowl_module_manager_dispatch_startup(r->modules, r->compositor);
+	return mod;
+}
+
+/* What the block layer holds: the module's prompts and a lock client's
+ * surfaces both live there. */
+static gint
+prompts(Rig *r)
+{
+	return wl_list_length(
+		&r->compositor->layers[GOWL_SCENE_LAYER_BLOCK]->children);
+}
+
+/* The module has the lock: a lock client is refused, draws nothing,
+ * gets no key, and nothing it does opens the session. */
+static void
+lock_module_then_client(void)
+{
+	Rig      r;
+	Client   c;
+	GThread *thread;
+	gint     bare, up;
+
+	if (!rig_up(&r, 1))
+		return;
+	load_screenlock(&r, "0");
+	bare = prompts(&r);
+
+	gowl_compositor_lock_session(r.compositor);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+	up = prompts(&r);
+	g_assert_cmpint(up, >, bare);
+
+	memset(&c, 0, sizeof c);
+	c.socket = r.compositor->socket_name;
+	thread = g_thread_new("lock-client", client_thread, &c);
+	g_assert_true(await(&r, &c.finished));
+	pump(&r, 100);
+	g_thread_join(thread);
+
+	g_assert_cmpint(g_atomic_int_get(&c.locked), ==, 0);
+	g_assert_null(r.compositor->cur_lock);
+	g_assert_cmpint(prompts(&r), ==, up);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+
+	/* The holder's own release still works. */
+	gowl_module_manager_dispatch_unlock(r.modules, r.compositor);
+	g_assert_false(gowl_compositor_is_locked(r.compositor));
+	g_assert_cmpint(prompts(&r), ==, bare);
+
+	gowl_module_manager_dispatch_shutdown(r.modules, r.compositor);
+	rig_down(&r);
+}
+
+/* A lock client has the lock: the module does not draw over it, does not
+ * take its keys, and cannot release it.  Nor once the client has died --
+ * the session is sealed until a lock client unlocks it. */
+static void
+lock_client_then_module(void)
+{
+	Rig      r;
+	Client   c, d;
+	GThread *thread;
+	gint     up, before;
+
+	if (!rig_up(&r, 1))
+		return;
+	load_screenlock(&r, "0");
+
+	memset(&c, 0, sizeof c);
+	c.socket = r.compositor->socket_name;
+	thread = g_thread_new("lock-client", client_thread, &c);
+	g_assert_true(await(&r, &c.locked));
+	g_assert_true(await(&r, &c.entered));
+	up = prompts(&r);
+
+	/* Every way a module can be asked: the shared entry point, the
+	 * dispatch the idle timer used to make, and the state itself. */
+	gowl_compositor_lock_session(r.compositor);
+	gowl_module_manager_dispatch_lock(r.modules, r.compositor);
+	gowl_compositor_set_locked(r.compositor, TRUE);
+	g_assert_cmpint(prompts(&r), ==, up);
+	before = g_atomic_int_get(&c.keys);
+	gowl_compositor_inject_key(r.compositor, KEY_A, TRUE);
+	gowl_compositor_inject_key(r.compositor, KEY_A, FALSE);
+	pump(&r, 200);
+	g_assert_cmpint(g_atomic_int_get(&c.keys), >, before);
+
+	gowl_module_manager_dispatch_unlock(r.modules, r.compositor);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+	g_assert_nonnull(r.compositor->cur_lock);
+
+	/* It dies.  Sealed still, for the module too. */
+	g_atomic_int_set(&c.stop, 1);
+	pump(&r, 200);
+	g_thread_join(thread);
+	g_assert_null(r.compositor->cur_lock);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+	gowl_compositor_set_locked(r.compositor, FALSE);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+
+	/* A restarted lock program takes the sealed session over, and its
+	 * unlock is what opens it. */
+	memset(&d, 0, sizeof d);
+	d.socket = r.compositor->socket_name;
+	thread = g_thread_new("lock-client", client_thread, &d);
+	g_assert_true(await(&r, &d.locked));
+	g_atomic_int_set(&d.unlock, 1);
+	pump(&r, 200);
+	g_thread_join(thread);
+	g_assert_false(gowl_compositor_is_locked(r.compositor));
+
+	/* And after that the module may lock again. */
+	gowl_compositor_lock_session(r.compositor);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+	g_assert_null(r.compositor->cur_lock);
+	gowl_compositor_unlock_session(r.compositor);
+	g_assert_false(gowl_compositor_is_locked(r.compositor));
+
+	gowl_module_manager_dispatch_shutdown(r.modules, r.compositor);
+	rig_down(&r);
+}
+
+/* Going idle runs `lock-command', as every other way of locking does,
+ * and falls back to the module only when that has no attempts left. */
+static void
+lock_idle_uses_lock_command(void)
+{
+	Rig      r;
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *cmd = NULL;
+	gint64   deadline;
+	gint     i;
+
+	if (!rig_up(&r, 1))
+		return;
+	marker = g_build_filename(r.runtime, "lock-command-ran", NULL);
+	cmd = g_strdup_printf("touch %s", marker);
+	gowl_config_set_lock_command(r.config, cmd);
+	load_screenlock(&r, "1");
+
+	/* This lock program never takes the lock, so what is seen here is
+	 * only that it was started and that the module kept out of it. */
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (!g_file_test(marker, G_FILE_TEST_EXISTS)
+	       && !gowl_compositor_is_locked(r.compositor)
+	       && g_get_monotonic_time() < deadline)
+		pump(&r, 20);
+	g_assert_true(g_file_test(marker, G_FILE_TEST_EXISTS));
+	g_assert_false(gowl_compositor_is_locked(r.compositor));
+
+	/* The attempts are used up: now it has to be the module. */
+	for (i = 0; i < GOWL_LOCK_RESPAWN_MAX; i++)
+		r.compositor->lock_respawns[i] = g_get_monotonic_time();
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (!gowl_compositor_is_locked(r.compositor)
+	       && g_get_monotonic_time() < deadline)
+		pump(&r, 20);
+	g_assert_true(gowl_compositor_is_locked(r.compositor));
+
+	gowl_compositor_unlock_session(r.compositor);
+	gowl_module_manager_dispatch_shutdown(r.modules, r.compositor);
+	g_unlink(marker);
+	rig_down(&r);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -559,5 +764,9 @@ main(int argc, char **argv)
 	g_test_add_func("/lock/client-receives-keys", lock_client_receives_keys);
 	g_test_add_func("/lock/keyboard-survives-unplug",
 	                lock_keyboard_survives_unplug);
+	g_test_add_func("/lock/module-then-client", lock_module_then_client);
+	g_test_add_func("/lock/client-then-module", lock_client_then_module);
+	g_test_add_func("/lock/idle-uses-lock-command",
+	                lock_idle_uses_lock_command);
 	return g_test_run();
 }

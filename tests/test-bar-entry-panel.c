@@ -249,6 +249,29 @@ configure_bar(Rig *r, GHashTable *bar_settings)
 	g_hash_table_destroy(outer);
 }
 
+static gchar *
+bar_command(Rig *r, const gchar *command, const gchar *args)
+{
+	return gowl_ipc_handler_handle_command(GOWL_IPC_HANDLER(r->bar),
+	                                       command, args);
+}
+
+/* Run the loop until @command's reply has @text, or half a minute. */
+static gboolean
+wait_reply(Rig *r, const gchar *command, const gchar *text)
+{
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (g_get_monotonic_time() < deadline) {
+		g_autofree gchar *reply = bar_command(r, command, NULL);
+
+		if (strstr(reply, text) != NULL)
+			return TRUE;
+		settle(r, 20);
+	}
+	return FALSE;
+}
+
 static gboolean
 rig_up(Rig *r)
 {
@@ -321,10 +344,11 @@ rig_up(Rig *r)
 		configure_bar(r, settings);
 		g_hash_table_destroy(settings);
 	}
-	settle(r, 1500);
-
 	r->bar = gowl_module_manager_find_module(r->modules, "bar");
 	g_assert_nonnull(r->bar);
+	/* Built in the background, and on the bar when that is done */
+	g_assert_true(wait_reply(r, "bar-widgets", " probe "));
+	settle(r, 500);
 	return TRUE;
 }
 
@@ -635,6 +659,101 @@ test_a_canvas_is_painted(void)
 	rig_down(&r);
 }
 
+/* Where @spec is in the `bar-widgets' reply. */
+static const gchar *
+widget_at(const gchar *reply, const gchar *spec)
+{
+	g_autofree gchar *needle = g_strdup_printf(" %s ", spec);
+	const gchar *at = strstr(reply, needle);
+
+	g_assert_nonnull(at);
+	return at;
+}
+
+/*
+ * A `.c' plugin is compiled with the compositor running, not by it: the
+ * command that names it returns first, the widget comes when the build
+ * does, and it goes where its list has it.  The same for a reload, which
+ * used to leave the bar without the widget.
+ */
+static void
+test_a_c_plugin_is_built_in_the_background(void)
+{
+	Rig r;
+	GHashTable *settings;
+	GString *source;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *again = NULL;
+	gint pass;
+
+	if (!rig_up(&r))
+		return;
+
+	path = g_build_filename(r.plugin_dir, "other.c", NULL);
+	source = g_string_new(probe_source);
+	g_string_replace(source, "\"probe\"", "\"other\"", 0);
+	g_assert_true(g_file_set_contents(path, source->str, -1, NULL));
+
+	settings = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                 g_free, g_free);
+	g_hash_table_insert(settings, g_strdup("plugins"), g_strdup("other"));
+	g_hash_table_insert(settings, g_strdup("widgets-right"),
+	                    g_strdup("user other host"));
+	configure_bar(&r, settings);
+	g_hash_table_destroy(settings);
+	before = bar_command(&r, "bar-widgets", NULL);
+	g_assert_null(strstr(before, " other "));
+	g_assert_true(widget_at(before, "user") < widget_at(before, "host"));
+
+	for (pass = 0; pass < 2; pass++) {
+		g_assert_true(wait_reply(&r, "bar-widgets", " other "));
+		g_free(after);
+		after = bar_command(&r, "bar-widgets", NULL);
+		g_assert_true(widget_at(after, "user")
+		              < widget_at(after, "other"));
+		g_assert_true(widget_at(after, "other")
+		              < widget_at(after, "host"));
+		if (pass > 0)
+			break;
+
+		g_string_replace(source, "\"1.0.0\"", "\"2.0.0\"", 0);
+		g_assert_true(g_file_set_contents(path, source->str, -1,
+		                                  NULL));
+		reply = bar_command(&r, "bar-plugin-reload", "other");
+		g_assert_true(g_str_has_prefix(reply, "building "));
+		/* The old one is there until the new one is */
+		again = bar_command(&r, "bar-widgets", NULL);
+		g_assert_nonnull(strstr(again, " other "));
+		g_assert_true(wait_reply(&r, "bar-plugins", "2.0.0"));
+	}
+	g_string_free(source, TRUE);
+	rig_down(&r);
+}
+
+/* The session ends while a plugin is compiling. */
+static void
+test_the_bar_goes_during_a_build(void)
+{
+	Rig r;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *reply = NULL;
+
+	if (!rig_up(&r))
+		return;
+	path = g_build_filename(r.plugin_dir, "late.c", NULL);
+	/* New every time, so that it is never in the cache */
+	body = g_strdup_printf("%s/* %" G_GINT64_FORMAT " */\n", probe_source,
+	                       g_get_real_time());
+	g_assert_true(g_file_set_contents(path, body, -1, NULL));
+	reply = bar_command(&r, "bar-plugin-load", path);
+	g_assert_true(g_str_has_prefix(reply, "building "));
+	rig_down(&r);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -656,6 +775,10 @@ main(int argc, char *argv[])
 	                test_paste_arrives_through_the_loop);
 	g_test_add_func("/bar-entry-panel/canvas-painted",
 	                test_a_canvas_is_painted);
+	g_test_add_func("/bar-entry-panel/c-plugin-built-in-background",
+	                test_a_c_plugin_is_built_in_the_background);
+	g_test_add_func("/bar-entry-panel/bar-goes-during-a-build",
+	                test_the_bar_goes_during_a_build);
 
 	return g_test_run();
 }

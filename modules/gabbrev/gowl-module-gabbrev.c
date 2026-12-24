@@ -264,9 +264,21 @@ typedef struct {
 	GDestroyNotify destroy;
 } Posted;
 
-/* A compiled `c' variable build in progress, and who waits for it. */
+/* Where continuations are left for the event loop.  Counted, because a
+   compile worker can outlive the module: it holds this and never the
+   module.  Closed (no fd) before startup and once the display is gone. */
 typedef struct {
-	GowlModuleGabbrev *self;
+	gint    refs;
+	GMutex  lock;
+	gint    fd;                /* an eventfd the loop watches, or -1 */
+	GQueue *queue;             /* Posted* */
+} PostBox;
+
+/* A compiled `c' variable build in progress, and who waits for it.  The
+   worker reads @spec and @cache_dir and sets the result; @waiters is the
+   event loop's. */
+typedef struct {
+	PostBox           *post;         /* ref */
 	gchar             *key;
 	GabbrevCvarSpec    spec;
 	gchar             *cache_dir;
@@ -347,14 +359,13 @@ struct _GowlModuleGabbrev {
 	                                        their job or the module */
 
 	/* posting from any thread */
-	GMutex              post_lock;
-	GQueue             *posted;          /* Posted* */
-	gint                post_fd;
+	PostBox            *post;            /* ref; shared with builds */
 	struct wl_event_source *post_source;
 
 	/* `c' variables */
 	GHashTable         *cvar_funcs;      /* key -> GabbrevCvarFunc */
-	GHashTable         *cvar_builds;     /* key -> CvarBuild* (in flight) */
+	GHashTable         *cvar_builds;     /* key -> CvarBuild* (in flight,
+	                                        borrowed) */
 	GHashTable         *cvar_faulted;    /* key -> reason */
 
 	/* `macro' variables waiting for their run to end */
@@ -862,18 +873,63 @@ apply_keys(GowlModuleGabbrev *self)
 
 /* ── Posting from any thread ───────────────────────────────────────── */
 
+static void
+posted_free(gpointer p)
+{
+	Posted *posted = p;
+
+	if (posted->destroy != NULL && posted->data != NULL)
+		posted->destroy(posted->data);
+	g_free(posted);
+}
+
+static PostBox *
+post_box_new(void)
+{
+	PostBox *box = g_new0(PostBox, 1);
+
+	box->refs = 1;
+	g_mutex_init(&box->lock);
+	box->fd = -1;
+	box->queue = g_queue_new();
+	return box;
+}
+
+static PostBox *
+post_box_ref(PostBox *box)
+{
+	g_atomic_int_inc(&box->refs);
+	return box;
+}
+
+/* The last reference goes when the module and every build are done with
+   it; the queue is empty by then (post_close, and a closed box takes
+   nothing) */
+static void
+post_box_unref(PostBox *box)
+{
+	if (!g_atomic_int_dec_and_test(&box->refs))
+		return;
+	g_queue_free_full(box->queue, posted_free);
+	g_mutex_clear(&box->lock);
+	g_free(box);
+}
+
 /*
- * Runs @func(@self, @data) on the compositor's event loop, soon.  Safe
+ * Runs @func(module, @data) on the compositor's event loop, soon.  Safe
  * from any thread: an answer from Lisp (Emacs's thread), a compile
  * worker, a provider's own thread.  Before startup, or after the
  * display is gone, it runs nothing and frees @data.
+ *
+ * It takes the box and not the module, so a worker that finishes after
+ * the module is gone still has something to post to.
  */
 static void
-post(
-	GowlModuleGabbrev *self,
-	void             (*func) (GowlModuleGabbrev *self, gpointer data),
-	gpointer           data,
-	GDestroyNotify     destroy
+post_to(
+	PostBox        *box,
+	void          (*func) (GowlModuleGabbrev *self, gpointer data),
+	gpointer        data,
+	GDestroyNotify  destroy
 ){
 	Posted *p;
 	guint64 one = 1;
@@ -883,21 +939,31 @@ post(
 	p->func = func;
 	p->data = data;
 	p->destroy = destroy;
-	g_mutex_lock(&self->post_lock);
-	live = self->post_fd >= 0;
-	if (live)
-		g_queue_push_tail(self->posted, p);
-	g_mutex_unlock(&self->post_lock);
-	if (!live) {
-		if (destroy != NULL && data != NULL)
-			destroy(data);
-		g_free(p);
-		return;
+	g_mutex_lock(&box->lock);
+	live = box->fd >= 0;
+	if (live) {
+		g_queue_push_tail(box->queue, p);
+		/* Under the lock: post_close() takes it before it closes the
+		   fd, so this never writes to a number reused since.  A full
+		   counter (it never is) still wakes the loop */
+		if (write(box->fd, &one, sizeof one) < 0 && errno != EAGAIN)
+			g_warning("gabbrev: cannot wake the event loop: %s",
+			          g_strerror(errno));
 	}
-	/* A full counter (it never is) still wakes the loop */
-	if (write(self->post_fd, &one, sizeof one) < 0 && errno != EAGAIN)
-		g_warning("gabbrev: cannot wake the event loop: %s",
-		          g_strerror(errno));
+	g_mutex_unlock(&box->lock);
+	/* Last: @data may hold the box's last reference */
+	if (!live)
+		posted_free(p);
+}
+
+static void
+post(
+	GowlModuleGabbrev *self,
+	void             (*func) (GowlModuleGabbrev *self, gpointer data),
+	gpointer           data,
+	GDestroyNotify     destroy
+){
+	post_to(self->post, func, data, destroy);
 }
 
 static void
@@ -906,15 +972,13 @@ drain_posted(GowlModuleGabbrev *self)
 	for (;;) {
 		Posted *p;
 
-		g_mutex_lock(&self->post_lock);
-		p = g_queue_pop_head(self->posted);
-		g_mutex_unlock(&self->post_lock);
+		g_mutex_lock(&self->post->lock);
+		p = g_queue_pop_head(self->post->queue);
+		g_mutex_unlock(&self->post->lock);
 		if (p == NULL)
 			return;
 		p->func(self, p->data);
-		if (p->destroy != NULL && p->data != NULL)
-			p->destroy(p->data);
-		g_free(p);
+		posted_free(p);
 	}
 }
 
@@ -956,39 +1020,49 @@ post_open(GowlModuleGabbrev *self)
 		close(fd);
 		return;
 	}
-	g_mutex_lock(&self->post_lock);
-	self->post_fd = fd;
-	g_mutex_unlock(&self->post_lock);
-}
-
-static void
-posted_free(gpointer p)
-{
-	Posted *posted = p;
-
-	if (posted->destroy != NULL && posted->data != NULL)
-		posted->destroy(posted->data);
-	g_free(posted);
+	g_mutex_lock(&self->post->lock);
+	self->post->fd = fd;
+	g_mutex_unlock(&self->post->lock);
 }
 
 static void
 post_close(GowlModuleGabbrev *self)
 {
+	PostBox *box = self->post;
+	GHashTableIter iter;
+	gpointer build;
+	Posted *p;
 	gint fd;
 
-	g_mutex_lock(&self->post_lock);
-	fd = self->post_fd;
-	self->post_fd = -1;
-	g_mutex_unlock(&self->post_lock);
+	/* The builds under way answer nobody now.  Their waiters are let go
+	   here, on this thread; the build itself is freed by whoever holds
+	   it, the queue below or its own thread */
+	g_hash_table_iter_init(&iter, self->cvar_builds);
+	while (g_hash_table_iter_next(&iter, NULL, &build)) {
+		g_ptr_array_set_size(((CvarBuild *)build)->waiters, 0);
+		g_hash_table_iter_remove(&iter);
+	}
+
+	g_mutex_lock(&box->lock);
+	fd = box->fd;
+	box->fd = -1;
+	g_mutex_unlock(&box->lock);
 	if (self->post_source != NULL) {
 		wl_event_source_remove(self->post_source);
 		self->post_source = NULL;
 	}
 	if (fd >= 0)
 		close(fd);
-	g_mutex_lock(&self->post_lock);
-	g_queue_clear_full(self->posted, posted_free);
-	g_mutex_unlock(&self->post_lock);
+	/* Nothing is added once it is closed.  Freed without the lock: what
+	   is freed may post */
+	for (;;) {
+		g_mutex_lock(&box->lock);
+		p = g_queue_pop_head(box->queue);
+		g_mutex_unlock(&box->lock);
+		if (p == NULL)
+			break;
+		posted_free(p);
+	}
 }
 
 /* ── Usage statistics ──────────────────────────────────────────────── */
@@ -4012,14 +4086,17 @@ resolve_search(
 /* --- `c' --- */
 
 static void
-cvar_build_free(CvarBuild *b)
+cvar_build_free(gpointer data)
 {
+	CvarBuild *b = data;
+
 	g_free(b->key);
 	gabbrev_cvar_spec_clear(&b->spec);
 	g_free(b->cache_dir);
 	g_free(b->so_path);
 	g_clear_error(&b->error);
 	g_ptr_array_unref(b->waiters);
+	post_box_unref(b->post);
 	g_free(b);
 }
 
@@ -4056,7 +4133,7 @@ cvar_built(
 	g_autoptr(GError) error = NULL;
 	guint i;
 
-	g_hash_table_steal(self->cvar_builds, b->key);
+	g_hash_table_remove(self->cvar_builds, b->key);
 	if (b->so_path != NULL)
 		func = gabbrev_cvar_open(b->so_path, &error);
 	else
@@ -4072,7 +4149,6 @@ cvar_built(
 		else
 			gowl_gabbrev_request_return_error(req, error->message);
 	}
-	cvar_build_free(b);
 }
 
 static gpointer
@@ -4081,7 +4157,8 @@ cvar_thread(gpointer data)
 	CvarBuild *b = data;
 
 	b->so_path = gabbrev_cvar_build(&b->spec, b->cache_dir, &b->error);
-	post(b->self, cvar_built, b, NULL);
+	/* The module may be gone: @b is freed then, here */
+	post_to(b->post, cvar_built, b, cvar_build_free);
 	return NULL;
 }
 
@@ -4137,8 +4214,14 @@ resolve_c(
 		g_ptr_array_add(b->waiters, gowl_gabbrev_request_ref(req));
 		return;
 	}
+	if (self->post_source == NULL) {
+		gabbrev_cvar_spec_clear(&spec);
+		gowl_gabbrev_request_return_error(req, "c: the compositor is "
+		                                  "going away");
+		return;
+	}
 	b = g_new0(CvarBuild, 1);
-	b->self = self;
+	b->post = post_box_ref(self->post);
 	b->key = g_strdup(key);
 	b->spec = spec;
 	b->cache_dir = g_strdup(self->cache_dir);
@@ -5947,8 +6030,7 @@ gowl_module_gabbrev_finalize(GObject *object)
 	g_free(self->learned_file);
 	post_close(self);
 	g_queue_free(self->steps);
-	g_queue_free(self->posted);
-	g_mutex_clear(&self->post_lock);
+	post_box_unref(self->post);
 	if (self->config != NULL && self->reloaded_handler != 0)
 		g_signal_handler_disconnect(self->config, self->reloaded_handler);
 	g_clear_object(&self->config);
@@ -6007,9 +6089,7 @@ gowl_module_gabbrev_init(GowlModuleGabbrev *self)
 	self->jobs = g_ptr_array_new_with_free_func((GDestroyNotify)job_unref);
 	self->reads = g_ptr_array_new();
 	self->steps = g_queue_new();
-	self->posted = g_queue_new();
-	g_mutex_init(&self->post_lock);
-	self->post_fd = -1;
+	self->post = post_box_new();
 	self->swallowed = g_hash_table_new(g_direct_hash, g_direct_equal);
 	self->cvar_funcs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                         NULL);
